@@ -1,0 +1,30 @@
+# Prints the linkage kinematics of the Chrono Audi at the design pose, one name line then one value
+# line. tools/draw_car_diagram.py reads the output into assets/vehicles/chrono_audi/derived/linkage.json.
+#
+# Run: flow run examples/assets/kin_report.flow
+import vehicle.params.chronoaudi { caKin }
+import vehicle.kinematics { KinMetrics, kinMetrics }
+
+function report(tag: string, m: KinMetrics) -> void {
+    println(tag + ".camber") println(m.camber)
+    println(tag + ".toe") println(m.toe)
+    println(tag + ".caster") println(m.caster)
+    println(tag + ".kpi") println(m.kpi)
+    println(tag + ".scrub") println(m.scrub)
+    println(tag + ".trail") println(m.trail)
+    println(tag + ".rcHeight") println(m.rcHeight)
+    println(tag + ".rcMigration") println(m.rcMigration)
+    println(tag + ".motionRatio") println(m.motionRatio)
+    println(tag + ".bumpSteer") println(m.bumpSteer)
+    println(tag + ".camberGain") println(m.camberGain)
+    println(tag + ".steerRatio") println(m.steerRatio)
+    println(tag + ".antiDive") println(m.antiDive)
+    println(tag + ".antiSquat") println(m.antiSquat)
+    println(tag + ".springLength") println(m.springLength)
+}
+
+function main() -> i32 {
+    report("front", kinMetrics(caKin(0), 0.0, 0.0))
+    report("rear", kinMetrics(caKin(2), 0.0, 0.0))
+    return 0
+}

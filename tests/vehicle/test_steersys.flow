@@ -1,0 +1,86 @@
+import vehicle.steersys { SteerSys, SteerState, stsDefault, stsInit, stsStep, stsRack, stsAssistTorque }
+import vehicle.vmath { absd }
+
+function main() -> i32 {
+    let dt: f64 = 0.001
+    # 1. No load: the pinion follows a slow ramp with a lag set by friction only. Rack ratio check.
+    let p: SteerSys = stsDefault(false)
+    let mut s: SteerState = stsInit()
+    let target: f64 = 1.0
+    for i in 0 to 4000 {
+        s = stsStep(p, s, target, 0.0, 0.0, 0.0, dt)
+    }
+    # Smoothed Coulomb friction vanishes at rest, so the pinion reaches the wheel angle.
+    let offset: f64 = target - s.pinion
+    println("residual wind-up at rest (urad):")
+    println(offset * 1.0e6)
+    if absd(offset) > 1.0e-5 {
+        println("FAIL pinion does not reach the wheel angle")
+        return 1
+    }
+    println("rack position for 1 rad pinion (mm):")
+    println(stsRack(p, s) * 1000.0)
+    # 2. Constant rack load F: wind-up (T_c = r (F + F_c)) closed form.
+    let load: f64 = 800.0
+    let mut s2: SteerState = stsInit()
+    for i in 0 to 6000 {
+        s2 = stsStep(p, s2, 0.3, 0.0, load, 0.0, dt)
+    }
+    let tcWant: f64 = p.rackRatio * (load + p.friction * tanh(0.0))
+    println("column torque (N m) against r F:")
+    println(s2.columnTorque)
+    println(tcWant)
+    if absd(s2.columnTorque - tcWant) > 0.03 * tcWant {
+        println("FAIL column torque under load")
+        return 2
+    }
+    # 3. Assist lowers the column torque at the same load.
+    let pa: SteerSys = stsDefault(true)
+    let mut s3: SteerState = stsInit()
+    for i in 0 to 6000 {
+        s3 = stsStep(pa, s3, 0.3, 0.0, load, 0.0, dt)
+    }
+    println("column torque with assist (N m):")
+    println(s3.columnTorque)
+    if s3.columnTorque > 0.8 * s2.columnTorque {
+        println("FAIL assist did not reduce column torque")
+        return 3
+    }
+    # 4. Step response natural frequency from the zero crossings of a column oscillation.
+    let mut s4: SteerState = stsInit()
+    let mut prev: f64 = 0.1
+    let mut crossings: i32 = 0
+    let mut firstT: f64 = 0.0
+    let mut lastT: f64 = 0.0
+    let pn: SteerSys = SteerSys { rackRatio: p.rackRatio, columnStiffness: p.columnStiffness, columnDamping: 0.05, inertia: p.inertia,
+                                  rackMass: p.rackMass, friction: 0.0, assist: false, boost: 0.0, deadband: 0.0, saturation: 0.0,
+                                  speedGain: 0.0, rackLimit: 1.0 }
+    for i in 0 to 6000 {
+        s4 = stsStep(pn, s4, 0.1, 0.0, 0.0, 0.0, dt)
+        let e: f64 = 0.1 - s4.pinion
+        if (e > 0.0 and prev < 0.0) or (e < 0.0 and prev > 0.0) {
+            crossings = crossings + 1
+            if crossings == 1 {
+                firstT = (i as f64) * dt
+            }
+            lastT = (i as f64) * dt
+        }
+        prev = e
+    }
+    let jt: f64 = pn.inertia + pn.rackMass * pn.rackRatio * pn.rackRatio
+    let wn: f64 = sqrt(pn.columnStiffness / jt)
+    if crossings < 4 {
+        println("FAIL no oscillation")
+        return 4
+    }
+    let period: f64 = 2.0 * (lastT - firstT) / ((crossings - 1) as f64)
+    println("column frequency (Hz) measured, closed form:")
+    println(1.0 / period)
+    println(wn / 6.283185307179586)
+    if absd(1.0 / period - wn / 6.283185307179586) > 0.02 * wn / 6.283185307179586 {
+        println("FAIL column frequency")
+        return 5
+    }
+    println("PASS steersys")
+    return 0
+}

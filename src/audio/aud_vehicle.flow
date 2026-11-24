@@ -1,0 +1,66 @@
+# @module audio.aud_vehicle
+# Interface to the vehicle model for the live drive example. One call per audio block:
+#
+#     aud_drive_block(st, prm, car, state, pedal, lis_x, lis_y, lis_z, lis_yaw, interior, n, out_l, out_r)
+#
+# reads the engine speed, gear and motion from the vehicle state and the pedal from the driver
+# input, fills the block parameters, and renders n samples (any n; 441 samples is 10 ms, five
+# 2 ms vehicle steps). out_l and out_r receive the sound pressure in Pa at the listener.
+#
+# Mapping (all assumptions where stated):
+#  - rpm: the mapped engine's crank speed.
+#  - throttle: the driver pedal in 0..1 (the audio model's throttle plate position follows the pedal).
+#  - gearbox ratio: gearRatio(car.drive, gear) / finalDrive, and 0 (clutch open, no driveline
+#    whine) while the model is shifting.
+#  - fuel: 0 when the pedal is below 0.02 and the engine runs above idle + 400 rpm (overrun fuel cut,
+#    an assumption about the control strategy of the car) or above 99.5 percent of the redline
+#    (rev limiter); 1 otherwise.
+#  - vehicle position and velocity: world axes of the vehicle model are x, y up, z; the audio
+#    model uses x, y, z up, so audio (x, y, z) = vehicle (x, z, y). Heading is the direction of the
+#    body x axis projected on the ground.
+# The table is clamped at its highest speed (6500 rpm); the preset car's redline is 7200 rpm, so
+# above 6500 rpm the source is the 6500 rpm curve.
+
+import herbie.engine { angularVelocityToRpm }
+import vehicle.vmath { Vec3d, vec, qrotate }
+import vehicle.vehicle { VehicleParams, VehicleState, forwardSpeed }
+import vehicle.driveline { DrivelineParams, gearRatio }
+import audio.aud_render { AudState, AudParams, aud_render_block }
+
+export function aud_params_from_vehicle(prm: ptr<AudParams>, car: VehicleParams, s: VehicleState, pedal: f64, lis_x: f64, lis_y: f64, lis_z: f64, lis_yaw: f64, interior: i32) -> void {
+    let d: DrivelineParams = car.drive
+    let rpm: f64 = angularVelocityToRpm(s.drive.engine.angularVelocity)
+    prm.rpm = rpm
+    prm.throttle = pedal
+    prm.fuel = 1.0
+    if pedal < 0.02 and rpm > d.idleRpm + 400.0 {
+        prm.fuel = 0.0
+    }
+    if rpm > 0.995 * d.redlineRpm {
+        prm.fuel = 0.0
+    }
+    let v: f64 = forwardSpeed(s)
+    prm.speed = v
+    prm.box_ratio = 0.0
+    if s.drive.shiftTimer <= 0.0 and s.drive.gear >= 1 {
+        prm.box_ratio = gearRatio(d, s.drive.gear) / d.finalDrive
+    }
+    prm.veh_x = s.position.x
+    prm.veh_y = s.position.z
+    prm.veh_z = s.position.y
+    prm.veh_vx = s.velocity.x
+    prm.veh_vy = s.velocity.z
+    prm.veh_vz = s.velocity.y
+    let f: Vec3d = qrotate(s.orientation, vec(1.0, 0.0, 0.0))
+    prm.yaw = atan2(f.z, f.x)
+    prm.lis_x = lis_x
+    prm.lis_y = lis_y
+    prm.lis_z = lis_z
+    prm.lis_yaw = lis_yaw
+    prm.interior = interior
+}
+
+export function aud_drive_block(st: ptr<AudState>, prm: ptr<AudParams>, car: VehicleParams, s: VehicleState, pedal: f64, lis_x: f64, lis_y: f64, lis_z: f64, lis_yaw: f64, interior: i32, n: i32, out_l: ptr<f64>, out_r: ptr<f64>) -> void {
+    aud_params_from_vehicle(prm, car, s, pedal, lis_x, lis_y, lis_z, lis_yaw, interior)
+    aud_render_block(st, prm, n, out_l, out_r)
+}

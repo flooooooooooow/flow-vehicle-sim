@@ -1,0 +1,128 @@
+# @module thermal.tcorr
+# Property and correlation helpers for the vehicle thermal models. Prefix tc_.
+# Units are SI unless a name says otherwise. Temperatures are kelvin.
+#
+# Sources
+#   Air density: ideal gas, p / (R T), R = 287.05 J/(kg K).
+#   Air viscosity and conductivity: Sutherland laws (White, Viscous Fluid Flow; reference values
+#   mu0 = 1.716e-5 Pa s, S = 110.4 K at 273.15 K and k0 = 0.0241 W/(m K), S = 194 K at 273.15 K).
+#   Flat plate: Bergman and Lavine, Fundamentals of Heat and Mass Transfer 7th ed., eq 7.30
+#   (laminar, Nu = 0.664 Re^1/2 Pr^1/3) and eq 7.41 (mixed, Nu = (0.037 Re^4/5 - 871) Pr^1/3,
+#   critical Re = 5e5).
+#   Rotating disc: Nu_r = 0.33 Re^1/2 laminar and 0.015 Re^0.8 turbulent with Re = omega r^2 / nu.
+#   These coefficients are recalled from the free rotating disc literature (Cobb and Saunders 1956
+#   for the turbulent one) and have not been checked against the papers here. Treat them as
+#   assumptions of the right form. The transition is taken at Re = 2.4e5.
+#   Oil viscosity: Walther equation of ASTM D341, log10 log10 (nu + 0.7) = A - B log10 T.
+#   Radiation constant: sigma = 5.670374419e-8 W/(m^2 K^4).
+
+extern {
+    function pow(x: f64, y: f64) -> f64
+    function log10(x: f64) -> f64
+}
+
+export function tc_sigma() -> f64 {
+    return 5.670374419e-8
+}
+
+export function tc_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+export function tc_min(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+export function tc_max(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+export function tc_abs(a: f64) -> f64 {
+    if a < 0.0 {
+        return -a
+    }
+    return a
+}
+
+# Smooth step from 0 at x <= 0 to 1 at x >= 1 with zero slope at both ends.
+export function tc_smooth(x: f64) -> f64 {
+    let t: f64 = tc_clamp(x, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+export function tc_air_density(t: f64, p: f64) -> f64 {
+    return p / (287.05 * t)
+}
+
+export function tc_air_mu(t: f64) -> f64 {
+    return 1.716e-5 * pow(t / 273.15, 1.5) * (273.15 + 110.4) / (t + 110.4)
+}
+
+export function tc_air_k(t: f64) -> f64 {
+    return 0.0241 * pow(t / 273.15, 1.5) * (273.15 + 194.0) / (t + 194.0)
+}
+
+export function tc_air_cp() -> f64 {
+    return 1005.0
+}
+
+export function tc_air_pr(t: f64) -> f64 {
+    return tc_air_mu(t) * tc_air_cp() / tc_air_k(t)
+}
+
+# Mean film coefficient over a flat plate of length l [m] in air at speed v [m/s] and film
+# temperature t [K], atmospheric pressure. Floor of 5 W/(m^2 K) stands in for natural convection
+# (assumption).
+export function tc_h_plate(v: f64, l: f64, t: f64) -> f64 {
+    let rho: f64 = tc_air_density(t, 101325.0)
+    let re: f64 = rho * tc_abs(v) * l / tc_air_mu(t)
+    let pr13: f64 = pow(tc_air_pr(t), 1.0 / 3.0)
+    let mut nu: f64 = 0.664 * sqrt(re) * pr13
+    if re > 5.0e5 {
+        nu = (0.037 * pow(re, 0.8) - 871.0) * pr13
+    }
+    return tc_max(5.0, nu * tc_air_k(t) / l)
+}
+
+# Film coefficient on a free rotating disc of outer radius r [m] at angular speed omega [rad/s].
+# Assumed correlation, see the header.
+export function tc_h_disc(omega: f64, r: f64, t: f64) -> f64 {
+    let rho: f64 = tc_air_density(t, 101325.0)
+    let nu_k: f64 = tc_air_mu(t) / rho
+    let re: f64 = tc_abs(omega) * r * r / nu_k
+    let mut nu: f64 = 0.33 * sqrt(re)
+    if re > 2.4e5 {
+        nu = 0.015 * pow(re, 0.8)
+    }
+    return tc_max(5.0, nu * tc_air_k(t) / r)
+}
+
+# Walther constants A and B (for T in kelvin and nu in mm^2/s) from two kinematic viscosities.
+export struct TcWalther {
+    a: f64,
+    b: f64
+}
+
+export function tc_walther_fit(t1: f64, nu1: f64, t2: f64, nu2: f64) -> TcWalther {
+    let w1: f64 = log10(log10(nu1 + 0.7))
+    let w2: f64 = log10(log10(nu2 + 0.7))
+    let b: f64 = (w1 - w2) / (log10(t2) - log10(t1))
+    return TcWalther { a: w1 + b * log10(t1), b: b }
+}
+
+# Kinematic viscosity [mm^2/s] at temperature t [K].
+export function tc_walther_nu(w: TcWalther, t: f64) -> f64 {
+    return pow(10.0, pow(10.0, w.a - w.b * log10(t))) - 0.7
+}

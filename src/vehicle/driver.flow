@@ -1,0 +1,194 @@
+# @module vehicle.driver
+# Speed control (herbie.control PID) and pure-pursuit steering for a path.
+
+import herbie.control { PIDParameters, PIDState, PIDResult, pidStep }
+import vehicle.vmath { Vec3d, vec, vsub, vdot, vlen, clampd, absd, maxd, mind, qrotate, Quatd }
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+}
+
+export struct Pedals {
+    throttle: f64,
+    brake: f64
+}
+
+export struct PedalResult {
+    state: PIDState,
+    pedals: Pedals
+}
+
+export function speedPidParams() -> PIDParameters {
+    return PIDParameters {
+        kp: 0.45, ki: 0.18, kd: 0.0,
+        outputMinimum: -1.0, outputMaximum: 1.0,
+        integralMinimum: -4.0, integralMaximum: 4.0
+    }
+}
+
+export function speedPidInit() -> PIDState {
+    return PIDState { integral: 0.0, previousMeasurement: 0.0, initialized: false }
+}
+
+# PID output above zero is throttle, below zero is brake.
+export function speedController(s: PIDState, p: PIDParameters, target: f64, speed: f64, dt: f64) -> PedalResult {
+    let r: PIDResult = pidStep(s, p, target, speed, dt)
+    let mut pedals: Pedals = Pedals { throttle: r.output, brake: 0.0 }
+    if r.output < 0.0 {
+        pedals = Pedals { throttle: 0.0, brake: -r.output }
+    }
+    return PedalResult { state: r.state, pedals: pedals }
+}
+
+# A closed or open polyline path sampled at points, with curvature and a speed profile.
+export struct Path {
+    x: ptr<f64>,
+    z: ptr<f64>,
+    curvature: ptr<f64>,
+    speed: ptr<f64>,
+    count: i32,
+    closed: bool,
+    spacing: f64
+}
+
+export function pathNew(count: i32, closed: bool, spacing: f64) -> Path {
+    let x: ptr<f64> = malloc((count * 8) as i64) as ptr<f64>
+    let z: ptr<f64> = malloc((count * 8) as i64) as ptr<f64>
+    let k: ptr<f64> = malloc((count * 8) as i64) as ptr<f64>
+    let v: ptr<f64> = malloc((count * 8) as i64) as ptr<f64>
+    for i in 0 to count {
+        x[i] = 0.0
+        z[i] = 0.0
+        k[i] = 0.0
+        v[i] = 0.0
+    }
+    return Path { x: x, z: z, curvature: k, speed: v, count: count, closed: closed, spacing: spacing }
+}
+
+function wrapIndex(p: Path, i: i32) -> i32 {
+    let mut k: i32 = i
+    while k >= p.count {
+        k = k - p.count
+    }
+    while k < 0 {
+        k = k + p.count
+    }
+    return k
+}
+
+# Signed curvature (left positive) at each node from the circle through three neighbours,
+# then smoothed with a short moving average.
+export function pathComputeCurvature(p: Path) -> void {
+    let raw: ptr<f64> = malloc((p.count * 8) as i64) as ptr<f64>
+    for i in 0 to p.count {
+        let a: i32 = wrapIndex(p, i - 2)
+        let b: i32 = i
+        let c: i32 = wrapIndex(p, i + 2)
+        let ax: f64 = p.x[a]
+        let az: f64 = p.z[a]
+        let bx: f64 = p.x[b]
+        let bz: f64 = p.z[b]
+        let cx: f64 = p.x[c]
+        let cz: f64 = p.z[c]
+        let abx: f64 = bx - ax
+        let abz: f64 = bz - az
+        let bcx: f64 = cx - bx
+        let bcz: f64 = cz - bz
+        let acx: f64 = cx - ax
+        let acz: f64 = cz - az
+        # In the XZ plane with Y up, a left turn (positive yaw about +Y) turns +X toward -Z.
+        let cross: f64 = abx * bcz - abz * bcx
+        let la: f64 = sqrt(abx * abx + abz * abz)
+        let lb: f64 = sqrt(bcx * bcx + bcz * bcz)
+        let lc: f64 = sqrt(acx * acx + acz * acz)
+        let denom: f64 = la * lb * lc
+        raw[i] = 0.0
+        if denom > 1.0e-9 {
+            raw[i] = -2.0 * cross / denom
+        }
+    }
+    for i in 0 to p.count {
+        let mut sum: f64 = 0.0
+        for k in -3 to 4 {
+            sum = sum + raw[wrapIndex(p, i + k)]
+        }
+        p.curvature[i] = sum / 7.0
+    }
+}
+
+# Speed profile: cornering limit sqrt(aLat / |k|) capped at vMax, then forward and
+# backward passes so acceleration and braking limits hold along the path.
+export function pathSpeedProfile(p: Path, vMax: f64, aLat: f64, aAccel: f64, aBrake: f64) -> void {
+    for i in 0 to p.count {
+        let k: f64 = absd(p.curvature[i])
+        let mut v: f64 = vMax
+        if k > 1.0e-6 {
+            v = mind(vMax, sqrt(aLat / k))
+        }
+        p.speed[i] = v
+    }
+    for pass in 0 to 3 {
+        for i in 0 to p.count * 2 {
+            let a: i32 = wrapIndex(p, i)
+            let b: i32 = wrapIndex(p, i + 1)
+            let lim: f64 = sqrt(p.speed[a] * p.speed[a] + 2.0 * aAccel * p.spacing)
+            if p.speed[b] > lim {
+                p.speed[b] = lim
+            }
+        }
+        for i in 0 to p.count * 2 {
+            let a: i32 = wrapIndex(p, p.count * 2 - i)
+            let b: i32 = wrapIndex(p, p.count * 2 - i - 1)
+            let lim: f64 = sqrt(p.speed[a] * p.speed[a] + 2.0 * aBrake * p.spacing)
+            if p.speed[b] > lim {
+                p.speed[b] = lim
+            }
+        }
+    }
+}
+
+# Index of the node nearest to (x, z), searching a window of nodes around the hint.
+export function pathNearest(p: Path, x: f64, z: f64, hint: i32, window: i32) -> i32 {
+    let mut best: i32 = wrapIndex(p, hint)
+    let mut bestD: f64 = 1.0e30
+    for k in -window to window + 1 {
+        let i: i32 = wrapIndex(p, hint + k)
+        let dx: f64 = p.x[i] - x
+        let dz: f64 = p.z[i] - z
+        let d: f64 = dx * dx + dz * dz
+        if d < bestD {
+            bestD = d
+            best = i
+        }
+    }
+    return best
+}
+
+export struct Pursuit {
+    steer: f64,
+    targetIndex: i32,
+    crossTrack: f64
+}
+
+# Pure pursuit: steer = atan(2 L sin(alpha) / Ld) toward the path point one look-ahead
+# distance ahead of the nearest node. alpha is measured from the car heading, left positive.
+export function purePursuit(p: Path, x: f64, z: f64, heading: Vec3d, speed: f64, wheelbase: f64, nearest: i32,
+                            lookBase: f64, lookGain: f64) -> Pursuit {
+    let ld: f64 = lookBase + lookGain * speed
+    let steps: i32 = (ld / p.spacing) as i32 + 1
+    let ti: i32 = wrapIndex(p, nearest + steps)
+    let dx: f64 = p.x[ti] - x
+    let dz: f64 = p.z[ti] - z
+    # Heading angle: forward = (cos h, -sin h) for yaw h about +Y.
+    let hx: f64 = heading.x
+    let hz: f64 = heading.z
+    # Left positive: positive when the target lies toward -Z of the heading's right-hand side.
+    let cross: f64 = hx * dz - hz * dx
+    let dot: f64 = hx * dx + hz * dz
+    let alpha: f64 = atan2(-cross, dot)
+    let dist: f64 = sqrt(dx * dx + dz * dz)
+    let steer: f64 = atan(2.0 * wheelbase * sin(alpha) / maxd(dist, 1.0))
+    let nx: f64 = p.x[nearest] - x
+    let nz: f64 = p.z[nearest] - z
+    return Pursuit { steer: steer, targetIndex: ti, crossTrack: sqrt(nx * nx + nz * nz) }
+}

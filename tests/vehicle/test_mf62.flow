@@ -1,0 +1,235 @@
+import vehicle.mf62 { MfParams, MfScale, MfForces, MfLat, MfLong, MfStiff, mfPassenger205, mfScaleOne, mfSteady, mfLatCoef, mfFy0Dual, mfFy0, mfFx0, mfLongCoef, mfCorneringStiffnessAD, mfSlipStiffness }
+import vehicle.numeric { NmDual }
+import vehicle.vmath { absd }
+
+struct Pk {
+    hi: f64,
+    lo: f64
+}
+
+# Largest and smallest value of Fy over a slip angle sweep (kappa 0).
+function sweepFy(p: MfParams, fz: f64, pr: f64, gamma: f64, sc: MfScale) -> Pk {
+    let mut hi: f64 = -1.0e30
+    let mut lo: f64 = 1.0e30
+    for i in 0 to 2400 {
+        let a: f64 = -0.6 + 0.0005 * (i as f64)
+        let f: MfForces = mfSteady(p, 0.0, a, gamma, fz, pr, 16.7, sc)
+        if f.fy0 > hi {
+            hi = f.fy0
+        }
+        if f.fy0 < lo {
+            lo = f.fy0
+        }
+    }
+    return Pk { hi: hi, lo: lo }
+}
+
+function sweepFx(p: MfParams, fz: f64, pr: f64, sc: MfScale) -> Pk {
+    let mut hi: f64 = -1.0e30
+    let mut lo: f64 = 1.0e30
+    for i in 0 to 2400 {
+        let k: f64 = -0.6 + 0.0005 * (i as f64)
+        let f: MfForces = mfSteady(p, k, 0.0, 0.0, fz, pr, 16.7, sc)
+        if f.fx0 > hi {
+            hi = f.fx0
+        }
+        if f.fx0 < lo {
+            lo = f.fx0
+        }
+    }
+    return Pk { hi: hi, lo: lo }
+}
+
+function check(name: i32, err: f64, band: f64) -> i32 {
+    if err > band {
+        println("FAIL check number, error, band:")
+        println(name)
+        println(err)
+        println(band)
+        return 1
+    }
+    return 0
+}
+
+function main() -> i32 {
+    let p: MfParams = mfPassenger205()
+    let sc: MfScale = mfScaleOne()
+    let fz0: f64 = 4000.0
+    let pr0: f64 = 220000.0
+    let mut bad: i32 = 0
+    # 1. Peak friction coefficients at nominal load and pressure. With the sine-arctangent form
+    #    the mean of the positive and negative peaks is D, so the reference is PDY1 and PDX1.
+    let py: Pk = sweepFy(p, fz0, pr0, 0.0, sc)
+    let muy: f64 = 0.5 * (py.hi - py.lo) / fz0
+    println("peak Fy/Fz mean, PDY1 x1e6:")
+    println(muy * 1.0e6)
+    println(p.pdy1 * 1.0e6)
+    println("peak Fy/Fz hi, lo x1e6:")
+    println(py.hi / fz0 * 1.0e6)
+    println(py.lo / fz0 * 1.0e6)
+    bad = bad + check(1, absd(muy - p.pdy1) / p.pdy1, 0.002)
+    let px: Pk = sweepFx(p, fz0, pr0, sc)
+    let mux: f64 = 0.5 * (px.hi - px.lo) / fz0
+    println("peak Fx/Fz mean, PDX1 x1e6:")
+    println(mux * 1.0e6)
+    println(p.pdx1 * 1.0e6)
+    bad = bad + check(2, absd(mux - p.pdx1) / p.pdx1, 0.002)
+    # 3. Cornering stiffness: closed form, autodiff, finite difference.
+    let kcf: f64 = p.pky1 * fz0 * sin(p.pky4 * atan(1.0 / p.pky2))
+    let st: MfStiff = mfSlipStiffness(p, 0.0, fz0, pr0, sc)
+    println("Ky closed form, model (N/rad):")
+    println(kcf)
+    println(st.ky)
+    bad = bad + check(3, absd(st.ky - kcf) / absd(kcf), 1.0e-9)
+    let lat: MfLat = mfLatCoef(p, 0.0, fz0, pr0, 0.0, sc, 0.0)
+    let atShift: NmDual = mfFy0Dual(lat, NmDual { v: 0.0 - lat.shy, d: 1.0 })
+    println("autodiff slope at alpha_y = 0 against B C D, relative error x1e12:")
+    println(absd(atShift.d - st.ky) / absd(st.ky) * 1.0e12)
+    bad = bad + check(4, absd(atShift.d - st.ky) / absd(st.ky), 1.0e-9)
+    let ad0: f64 = mfCorneringStiffnessAD(p, 0.0, fz0, pr0, sc)
+    let h: f64 = 1.0e-6
+    let fp: f64 = mfFy0(lat, h)
+    let fm: f64 = mfFy0(lat, -h)
+    let fd: f64 = (fp - fm) / (2.0 * h)
+    println("slope at alpha = 0: autodiff, finite difference (N/rad):")
+    println(ad0)
+    println(fd)
+    bad = bad + check(5, absd(ad0 - fd) / absd(fd), 1.0e-6)
+    println("Ky per Fz nominal (1/rad), Ky per Fz in degrees:")
+    println(st.ky / fz0)
+    println(st.ky / fz0 * 0.017453292519943295)
+    # 4. Load sensitivity of the peak friction coefficient against (PDY1 + PDY2 dfz).
+    let pLow: Pk = sweepFy(p, 2000.0, pr0, 0.0, sc)
+    let pHigh: Pk = sweepFy(p, 8000.0, pr0, 0.0, sc)
+    let mLow: f64 = 0.5 * (pLow.hi - pLow.lo) / 2000.0
+    let mHigh: f64 = 0.5 * (pHigh.hi - pHigh.lo) / 8000.0
+    let eLow: f64 = p.pdy1 + p.pdy2 * (-0.5)
+    let eHigh: f64 = p.pdy1 + p.pdy2 * 1.0
+    println("mu_y at 2 kN, 8 kN, formula:")
+    println(mLow)
+    println(mHigh)
+    println(eLow)
+    println(eHigh)
+    bad = bad + check(6, absd(mLow - eLow) / eLow, 0.002)
+    bad = bad + check(7, absd(mHigh - eHigh) / eHigh, 0.002)
+    # 5. Camber thrust at zero slip angle, first-order reference Kygamma0 sin(gamma).
+    let g: f64 = 0.05
+    let f0: MfForces = mfSteady(p, 0.0, 0.0, 0.0, fz0, pr0, 16.7, sc)
+    let fg: MfForces = mfSteady(p, 0.0, 0.0, g, fz0, pr0, 16.7, sc)
+    let latg: MfLat = mfLatCoef(p, sin(g), fz0, pr0, 0.0, sc, 0.0)
+    let thrust: f64 = fg.fy - f0.fy
+    let ref: f64 = latg.kyg0 * sin(g)
+    println("camber thrust at 0.05 rad, Kygamma0 sin(gamma) (N):")
+    println(thrust)
+    println(ref)
+    println("camber thrust relative error x1e6:")
+    println(absd(thrust - ref) / absd(ref) * 1.0e6)
+    bad = bad + check(8, absd(thrust - ref) / absd(ref), 0.06)
+    # 6. Pneumatic trail at small slip against R0 QDZ1 (nominal load, zero camber).
+    let fs: MfForces = mfSteady(p, 0.0, 0.002, 0.0, fz0, pr0, 16.7, sc)
+    let t0: f64 = p.r0 * p.qdz1
+    println("pneumatic trail at 0.002 rad, R0 QDZ1 (mm):")
+    println(fs.trail * 1000.0)
+    println(t0 * 1000.0)
+    bad = bad + check(9, absd(fs.trail - t0) / t0, 0.05)
+    # Mz sign: positive for positive alpha (Fy negative).
+    let fa: MfForces = mfSteady(p, 0.0, 0.04, 0.0, fz0, pr0, 16.7, sc)
+    println("Mz, Fy at 0.04 rad:")
+    println(fa.mz)
+    println(fa.fy)
+    if fa.mz * fa.fy >= 0.0 {
+        println("FAIL Mz has the same sign as Fy")
+        bad = bad + 1
+    }
+    # 7. Pressure: cornering stiffness against the closed form with dpi = 0.2, and the Fx peak.
+    let pr1: f64 = pr0 * 1.2
+    let dpi: f64 = 0.2
+    let kp: f64 = mfCorneringStiffnessAD(p, 0.0, fz0, pr1, sc)
+    let kpCf: f64 = p.pky1 * fz0 * (1.0 + p.ppy1 * dpi) * sin(p.pky4 * atan(1.0 / (p.pky2 * (1.0 + p.ppy2 * dpi))))
+    println("Ky at +20 percent pressure, closed form (N/rad):")
+    println(st.ky)
+    println(kpCf)
+    bad = bad + check(10, absd(mfSlipStiffness(p, 0.0, fz0, pr1, sc).ky - kpCf) / absd(kpCf), 1.0e-9)
+    let pxp: Pk = sweepFx(p, fz0, pr1, sc)
+    let muxp: f64 = 0.5 * (pxp.hi - pxp.lo) / fz0
+    let muxCf: f64 = p.pdx1 * (1.0 + p.ppx3 * dpi + p.ppx4 * dpi * dpi)
+    println("mu_x at +20 percent pressure, closed form:")
+    println(muxp)
+    println(muxCf)
+    bad = bad + check(11, absd(muxp - muxCf) / muxCf, 0.002)
+    # 8. Scaling factors.
+    let scs: MfScale = MfScale {
+        lfzo: 1.0, lcx: 1.0, lmux: 1.0, lex: 1.0, lkx: 1.0, lhx: 1.0, lvx: 1.0,
+        lcy: 1.0, lmuy: 0.8, ley: 1.0, lky: 1.2, lkyc: 1.0, lkzc: 1.0, lhy: 1.0, lvy: 1.0,
+        ltr: 1.0, lres: 1.0, lxal: 1.0, lyka: 1.0, lvyka: 1.0, ls: 1.0,
+        lmx: 1.0, lvmx: 1.0, lmy: 1.0, lmuv: 0.0
+    }
+    let pS: Pk = sweepFy(p, fz0, pr0, 0.0, scs)
+    let muS: f64 = 0.5 * (pS.hi - pS.lo) / fz0
+    println("scaled mu_y (LMUY 0.8) over nominal:")
+    println(muS / muy)
+    bad = bad + check(12, absd(muS / muy - 0.8), 0.002)
+    let kS: f64 = mfSlipStiffness(p, 0.0, fz0, pr0, scs).ky
+    bad = bad + check(13, absd(kS / st.ky - 1.2), 1.0e-9)
+    # 9. Friction ellipse. Reference ellipse from the pure-slip peaks; sample the combined force.
+    let fxm: f64 = 0.5 * (px.hi - px.lo)
+    let fym: f64 = 0.5 * (py.hi - py.lo)
+    let mut worst: f64 = 0.0
+    let mut worstSat: f64 = 0.0
+    let mut least: f64 = 10.0
+    for i in 0 to 41 {
+        for j in 0 to 41 {
+            let k: f64 = -0.4 + 0.02 * (i as f64)
+            let a: f64 = -0.4 + 0.02 * (j as f64)
+            let f: MfForces = mfSteady(p, k, a, 0.0, fz0, pr0, 16.7, sc)
+            let e: f64 = (f.fx / fxm) * (f.fx / fxm) + (f.fy / fym) * (f.fy / fym)
+            if e > worst {
+                worst = e
+            }
+            # Saturated samples: both pure forces past 90 percent of their peaks.
+            let sx: f64 = absd(f.fx0) / fxm
+            let sy: f64 = absd(f.fy0) / fym
+            if sx > 0.9 and sy > 0.9 {
+                if e > worstSat {
+                    worstSat = e
+                }
+                if e < least {
+                    least = e
+                }
+            }
+        }
+    }
+    println("ellipse metric (Fx/Fxmax)^2 + (Fy/Fymax)^2: worst over grid, saturated worst, saturated least:")
+    println(worst)
+    println(worstSat)
+    println(least)
+    # The MF combined slip is empirical and only approximates an ellipse. The upper band of 1.10
+    # is a regression bound chosen after the first run (measured 1.079), not a derived limit.
+    if worst > 1.10 {
+        println("FAIL ellipse upper band 1.10")
+        bad = bad + 1
+    }
+    # 10. Asymmetry from the shifts: Fy(a) + Fy(-a) and Fx(k) + Fx(-k) as a share of the peak.
+    let a1: MfForces = mfSteady(p, 0.0, 0.1, 0.0, fz0, pr0, 16.7, sc)
+    let a2: MfForces = mfSteady(p, 0.0, -0.1, 0.0, fz0, pr0, 16.7, sc)
+    let k1: MfForces = mfSteady(p, 0.1, 0.0, 0.0, fz0, pr0, 16.7, sc)
+    let k2: MfForces = mfSteady(p, -0.1, 0.0, 0.0, fz0, pr0, 16.7, sc)
+    println("Fy asymmetry share of peak, Fx asymmetry share of peak:")
+    println((a1.fy + a2.fy) / fym)
+    println((k1.fx + k2.fx) / fxm)
+    bad = bad + check(14, absd((a1.fy + a2.fy) / fym), 0.05)
+    bad = bad + check(15, absd((k1.fx + k2.fx) / fxm), 0.05)
+    # 11. Zero load gives zero force.
+    let z: MfForces = mfSteady(p, 0.1, 0.1, 0.0, 0.0, pr0, 16.7, sc)
+    if z.fx != 0.0 or z.fy != 0.0 {
+        println("FAIL zero load")
+        bad = bad + 1
+    }
+    if bad > 0 {
+        println("FAIL mf62 checks failed:")
+        println(bad)
+        return 1
+    }
+    println("PASS mf62")
+    return 0
+}

@@ -1,0 +1,537 @@
+# @module engine.eng_thermo
+# Thermodynamic properties of the working fluid.
+#
+# Species data are NASA 7-coefficient polynomials (McBride, Gordon and Reno, NASA TM-4513, 1993).
+# Burned gas is a chemical equilibrium of ten species (N2 O2 CO2 H2O CO H2 OH H O NO) found by the
+# element-potential Newton method of Gordon and McBride (NASA RP-1311, 1994, section 2). The
+# equilibrium result is tabulated once over temperature, pressure and equivalence ratio, and the
+# engine code reads the table with trilinear interpolation.
+#
+# Fuel is iso-octane, C8H18, as a vapour. Air is 20.95 percent O2 and 79.05 percent N2 by mole
+# (argon is counted as nitrogen; this raises the gas constant of air by 0.4 percent).
+#
+# Units: SI. Per-mole quantities are J/mol, per-mass quantities J/kg. Temperature K, pressure Pa.
+
+import engine.eng_util { ENG_RU, ENG_P0, eng_alloc, eng_abs, eng_max, eng_min, eng_solve, eng_uidx }
+import engine.eng_species { ENG_NSP, ENG_NCOEF, eng_species_fill }
+
+export const ENG_SP_N2: i32 = 0
+export const ENG_SP_O2: i32 = 1
+export const ENG_SP_CO2: i32 = 2
+export const ENG_SP_H2O: i32 = 3
+export const ENG_SP_CO: i32 = 4
+export const ENG_SP_H2: i32 = 5
+export const ENG_SP_OH: i32 = 6
+export const ENG_SP_H: i32 = 7
+export const ENG_SP_O: i32 = 8
+export const ENG_SP_NO: i32 = 9
+export const ENG_SP_FUEL: i32 = 10
+
+export const ENG_X_O2_AIR: f64 = 0.2095
+export const ENG_X_N2_AIR: f64 = 0.7905
+
+export struct EngThermo {
+    c: ptr<f64>,
+    elem: ptr<f64>,
+    mw: ptr<f64>
+}
+
+export function eng_th_new() -> EngThermo {
+    let c: ptr<f64> = eng_alloc(ENG_NSP * ENG_NCOEF)
+    let elem: ptr<f64> = eng_alloc(ENG_NSP * 4)
+    let mw: ptr<f64> = eng_alloc(ENG_NSP)
+    eng_species_fill(c, elem)
+    for j in 0 to ENG_NSP {
+        mw[j] = (12.011 * elem[j * 4] + 1.008 * elem[j * 4 + 1] + 15.999 * elem[j * 4 + 2] + 14.007 * elem[j * 4 + 3]) * 0.001
+    }
+    return EngThermo { c: c, elem: elem, mw: mw }
+}
+
+# Offset of the coefficient set for species i at temperature T.
+function eng_sp_off(th: EngThermo, i: i32, T: f64) -> i32 {
+    let b: i32 = i * ENG_NCOEF
+    if T > th.c[b + 1] {
+        return b + 3
+    }
+    return b + 10
+}
+
+# Molar heat capacity at constant pressure, J/(mol K).
+export function eng_sp_cp(th: EngThermo, i: i32, T: f64) -> f64 {
+    let o: i32 = eng_sp_off(th, i, T)
+    let a: ptr<f64> = th.c
+    return ENG_RU * (a[o] + T * (a[o + 1] + T * (a[o + 2] + T * (a[o + 3] + T * a[o + 4]))))
+}
+
+# Molar absolute enthalpy (includes the heat of formation at 298.15 K), J/mol.
+export function eng_sp_h(th: EngThermo, i: i32, T: f64) -> f64 {
+    let o: i32 = eng_sp_off(th, i, T)
+    let a: ptr<f64> = th.c
+    return ENG_RU * T * (a[o] + T * (a[o + 1] / 2.0 + T * (a[o + 2] / 3.0 + T * (a[o + 3] / 4.0 + T * a[o + 4] / 5.0))) + a[o + 5] / T)
+}
+
+# Molar entropy at the standard pressure of 1 bar, J/(mol K).
+export function eng_sp_s0(th: EngThermo, i: i32, T: f64) -> f64 {
+    let o: i32 = eng_sp_off(th, i, T)
+    let a: ptr<f64> = th.c
+    return ENG_RU * (a[o] * log(T) + T * (a[o + 1] + T * (a[o + 2] / 2.0 + T * (a[o + 3] / 3.0 + T * a[o + 4] / 4.0))) + a[o + 6])
+}
+
+# Dimensionless standard-state Gibbs energy g0/(R T).
+export function eng_sp_g_rt(th: EngThermo, i: i32, T: f64) -> f64 {
+    return (eng_sp_h(th, i, T) - T * eng_sp_s0(th, i, T)) / (ENG_RU * T)
+}
+
+# Per-mass cp, h, u of one species.
+export function eng_sp_cp_mass(th: EngThermo, i: i32, T: f64) -> f64 {
+    return eng_sp_cp(th, i, T) / th.mw[i]
+}
+
+export function eng_sp_h_mass(th: EngThermo, i: i32, T: f64) -> f64 {
+    return eng_sp_h(th, i, T) / th.mw[i]
+}
+
+# ---- Fuel and air -------------------------------------------------------------------------
+
+# Moles of O2 per mole of fuel for complete combustion of C8H18 (8 + 18/4).
+export const ENG_O2_STOICH: f64 = 12.5
+
+# Mass of air per mass of fuel at stoichiometric (lambda = 1).
+export function eng_afr_stoich(th: EngThermo) -> f64 {
+    let mair: f64 = ENG_X_O2_AIR * th.mw[ENG_SP_O2] + ENG_X_N2_AIR * th.mw[ENG_SP_N2]
+    let nair: f64 = ENG_O2_STOICH / ENG_X_O2_AIR
+    return nair * mair / th.mw[ENG_SP_FUEL]
+}
+
+# Mean molar mass of air, kg/mol.
+export function eng_mw_air(th: EngThermo) -> f64 {
+    return ENG_X_O2_AIR * th.mw[ENG_SP_O2] + ENG_X_N2_AIR * th.mw[ENG_SP_N2]
+}
+
+# Specific enthalpy of air at T, J/kg.
+export function eng_air_h(th: EngThermo, T: f64) -> f64 {
+    let h: f64 = ENG_X_O2_AIR * eng_sp_h(th, ENG_SP_O2, T) + ENG_X_N2_AIR * eng_sp_h(th, ENG_SP_N2, T)
+    return h / eng_mw_air(th)
+}
+
+export function eng_air_cp(th: EngThermo, T: f64) -> f64 {
+    let c: f64 = ENG_X_O2_AIR * eng_sp_cp(th, ENG_SP_O2, T) + ENG_X_N2_AIR * eng_sp_cp(th, ENG_SP_N2, T)
+    return c / eng_mw_air(th)
+}
+
+# Lower heating value of the vapour fuel at 298.15 K, J/kg: complete combustion to CO2 and H2O
+# (gas) with reactants and products at 298.15 K.
+export function eng_lhv(th: EngThermo) -> f64 {
+    let t0: f64 = 298.15
+    let hr: f64 = eng_sp_h(th, ENG_SP_FUEL, t0) + ENG_O2_STOICH * eng_sp_h(th, ENG_SP_O2, t0)
+    let hp: f64 = 8.0 * eng_sp_h(th, ENG_SP_CO2, t0) + 9.0 * eng_sp_h(th, ENG_SP_H2O, t0)
+    return (hr - hp) / th.mw[ENG_SP_FUEL]
+}
+
+# Reactant basis for equivalence ratio phi, per kg of reactants: element moles b (C H O N) and
+# the mass fraction of fuel. Writes b[0..3] and returns the fuel mass fraction.
+export function eng_basis(th: EngThermo, phi: f64, b: ptr<f64>) -> f64 {
+    let nf: f64 = 1.0
+    let no2: f64 = ENG_O2_STOICH / phi
+    let nn2: f64 = no2 * ENG_X_N2_AIR / ENG_X_O2_AIR
+    let m0: f64 = nf * th.mw[ENG_SP_FUEL] + no2 * th.mw[ENG_SP_O2] + nn2 * th.mw[ENG_SP_N2]
+    b[0] = 8.0 * nf / m0
+    b[1] = 18.0 * nf / m0
+    b[2] = 2.0 * no2 / m0
+    b[3] = 2.0 * nn2 / m0
+    return nf * th.mw[ENG_SP_FUEL] / m0
+}
+
+# Reactant enthalpy per kg of the phi mixture at temperature T (unburned, frozen), J/kg.
+export function eng_react_h(th: EngThermo, phi: f64, T: f64) -> f64 {
+    let b: ptr<f64> = eng_alloc(4)
+    let yf: f64 = eng_basis(th, phi, b)
+    let nf: f64 = yf / th.mw[ENG_SP_FUEL]
+    let no2: f64 = b[2] / 2.0
+    let nn2: f64 = b[3] / 2.0
+    return nf * eng_sp_h(th, ENG_SP_FUEL, T) + no2 * eng_sp_h(th, ENG_SP_O2, T) + nn2 * eng_sp_h(th, ENG_SP_N2, T)
+}
+
+# ---- Chemical equilibrium -----------------------------------------------------------------
+
+# Equilibrium composition at fixed T and p for the element amounts b (mol of C, H, O, N atoms).
+# nj holds the ten-species-plus-fuel mole numbers (index 10, the fuel, is excluded and set to
+# zero). On entry a positive nj is a warm start; a non-positive nj[0] requests a cold start.
+# w is a scratch array of at least 128 doubles. Returns the iteration count, or -1 when the
+# iteration did not converge.
+export function eng_eq_solve(th: EngThermo, T: f64, p: f64, b: ptr<f64>, nj: ptr<f64>, w: ptr<f64>) -> i32 {
+    let ns: i32 = ENG_SP_NO + 1
+    let ne: i32 = 4
+    let m: i32 = ne + 1
+    let amat: ptr<f64> = w
+    let rhs: ptr<f64> = w + 25
+    let gj: ptr<f64> = w + 32
+    let mu: ptr<f64> = w + 44
+    let dln: ptr<f64> = w + 56
+    let lnn: ptr<f64> = w + 68
+    let tot: ptr<f64> = w + 80
+    nj[ENG_SP_FUEL] = 0.0
+    if nj[0] <= 0.0 {
+        for j in 0 to ns {
+            nj[j] = 0.1 / (ns as f64)
+        }
+    }
+    for j in 0 to ns {
+        gj[j] = eng_sp_g_rt(th, j, T)
+        lnn[j] = log(nj[j])
+    }
+    let mut n: f64 = 0.0
+    for j in 0 to ns {
+        n = n + nj[j]
+    }
+    let lnp: f64 = log(p / ENG_P0)
+    let mut it: i32 = 0
+    while it < 200 {
+        it = it + 1
+        let mut ntot: f64 = 0.0
+        for j in 0 to ns {
+            ntot = ntot + nj[j]
+        }
+        let lnN: f64 = log(n)
+        for j in 0 to ns {
+            mu[j] = gj[j] + lnn[j] - lnN + lnp
+        }
+        for r in 0 to m * m {
+            amat[r] = 0.0
+        }
+        for i in 0 to ne {
+            let mut rr: f64 = b[i]
+            for j in 0 to ns {
+                let aij: f64 = th.elem[j * 4 + i]
+                rr = rr + aij * nj[j] * (mu[j] - 1.0)
+                for k in 0 to ne {
+                    amat[i * m + k] = amat[i * m + k] + aij * th.elem[j * 4 + k] * nj[j]
+                }
+                amat[i * m + ne] = amat[i * m + ne] + aij * nj[j]
+            }
+            rhs[i] = rr
+        }
+        let mut rn: f64 = n - ntot
+        for j in 0 to ns {
+            rn = rn + nj[j] * mu[j]
+            for k in 0 to ne {
+                amat[ne * m + k] = amat[ne * m + k] + th.elem[j * 4 + k] * nj[j]
+            }
+        }
+        amat[ne * m + ne] = ntot - n
+        rhs[ne] = rn
+        if !eng_solve(amat, rhs, m) {
+            return -1
+        }
+        let dlnn: f64 = rhs[ne]
+        let mut maxd: f64 = 5.0 * eng_abs(dlnn)
+        let mut lam2: f64 = 1.0
+        for j in 0 to ns {
+            let mut s: f64 = dlnn - mu[j]
+            for i in 0 to ne {
+                s = s + th.elem[j * 4 + i] * rhs[i]
+            }
+            dln[j] = s
+            let frac: f64 = nj[j] / n
+            if frac > 1.0e-8 {
+                maxd = eng_max(maxd, eng_abs(s))
+            } else {
+                if s >= 0.0 {
+                    let l2: f64 = eng_abs(0.0 - lnn[j] + lnN - 9.2103404) / (s - dlnn + 1.0e-300)
+                    if l2 > 0.0 {
+                        lam2 = eng_min(lam2, l2)
+                    }
+                }
+            }
+        }
+        let mut lam: f64 = 1.0
+        if maxd > 2.0 {
+            lam = 2.0 / maxd
+        }
+        lam = eng_min(lam, lam2)
+        let mut conv: f64 = eng_abs(dlnn) * lam
+        for j in 0 to ns {
+            lnn[j] = lnn[j] + lam * dln[j]
+            nj[j] = exp(lnn[j])
+            let ch: f64 = nj[j] * eng_abs(dln[j]) * lam / n
+            if ch > conv {
+                conv = ch
+            }
+        }
+        n = exp(lnN + lam * dlnn)
+        if conv < 1.0e-11 and lam >= 1.0 {
+            let mut ntt: f64 = 0.0
+            for j in 0 to ns {
+                ntt = ntt + nj[j]
+            }
+            return it
+        }
+    }
+    return -1
+}
+
+# Enthalpy (J, absolute) and mole count of an equilibrium mixture nj at temperature T.
+export function eng_mix_h(th: EngThermo, T: f64, nj: ptr<f64>) -> f64 {
+    let mut h: f64 = 0.0
+    for j in 0 to ENG_SP_NO + 1 {
+        h = h + nj[j] * eng_sp_h(th, j, T)
+    }
+    return h
+}
+
+export function eng_mix_n(nj: ptr<f64>) -> f64 {
+    let mut n: f64 = 0.0
+    for j in 0 to ENG_SP_NO + 1 {
+        n = n + nj[j]
+    }
+    return n
+}
+
+# Adiabatic flame temperature at constant pressure (reactants at T0), by Newton iteration on T
+# with a fresh equilibrium at each step. Returns the temperature. Used by tests and by the
+# reference tables; the engine does not call it per step.
+export function eng_flame_temp_p(th: EngThermo, phi: f64, T0: f64, p: f64) -> f64 {
+    let b: ptr<f64> = eng_alloc(4)
+    eng_basis(th, phi, b)
+    let hr: f64 = eng_react_h(th, phi, T0)
+    let nj: ptr<f64> = eng_alloc(ENG_SP_NO + 2)
+    let w: ptr<f64> = eng_alloc(128)
+    let mut T: f64 = 2200.0
+    nj[0] = 0.0
+    for k in 0 to 40 {
+        eng_eq_solve(th, T, p, b, nj, w)
+        let hp: f64 = eng_mix_h(th, T, nj)
+        let hp2: f64 = eng_mix_h(th, T + 1.0, nj)
+        let mut dh: f64 = hp2 - hp
+        # Equilibrium shift makes the true derivative larger; the frozen cp is a safe Newton slope.
+        if dh < 1.0 {
+            dh = 1.0
+        }
+        let dT: f64 = (hr - hp) / dh
+        T = T + eng_max(-200.0, eng_min(200.0, dT))
+        if eng_abs(dT) < 1.0e-6 {
+            return T
+        }
+    }
+    return T
+}
+
+# ---- Burned-gas table ---------------------------------------------------------------------
+
+export struct EngBurned {
+    th: EngThermo,
+    nT: i32,
+    nP: i32,
+    nF: i32,
+    t0: f64,
+    dt: f64,
+    lnp0: f64,
+    dlnp: f64,
+    phi: ptr<f64>,
+    h: ptr<f64>,
+    n: ptr<f64>,
+    x: ptr<f64>
+}
+
+# Number of extra mole fractions kept in the table: O2 N2 CO2 H2O CO H2 OH H O NO (all ten).
+export const ENG_BT_NX: i32 = 10
+
+function eng_bt_phi_axis(a: ptr<f64>) -> i32 {
+    a[0] = 0.05
+    a[1] = 0.30
+    a[2] = 0.50
+    a[3] = 0.60
+    a[4] = 0.70
+    a[5] = 0.80
+    a[6] = 0.85
+    a[7] = 0.90
+    a[8] = 0.95
+    a[9] = 1.00
+    a[10] = 1.05
+    a[11] = 1.10
+    a[12] = 1.15
+    a[13] = 1.20
+    a[14] = 1.30
+    a[15] = 1.40
+    a[16] = 1.50
+    a[17] = 1.70
+    return 18
+}
+
+# Build the table. Temperature 250 to 3500 K in 25 K steps, pressure 0.5 to 128 bar in factors of
+# two, equivalence ratio on a 18 point axis from 0.05 to 1.7.
+export function eng_bt_new(th: EngThermo) -> EngBurned {
+    let nT: i32 = 131
+    let nP: i32 = 9
+    let phiAx: ptr<f64> = eng_alloc(24)
+    let nF: i32 = eng_bt_phi_axis(phiAx)
+    let h: ptr<f64> = eng_alloc(nT * nP * nF)
+    let n: ptr<f64> = eng_alloc(nT * nP * nF)
+    let x: ptr<f64> = eng_alloc(nT * nP * nF * ENG_BT_NX)
+    let bt: EngBurned = EngBurned { th: th, nT: nT, nP: nP, nF: nF, t0: 250.0, dt: 25.0, lnp0: log(0.5e5), dlnp: log(2.0), phi: phiAx, h: h, n: n, x: x }
+    let b: ptr<f64> = eng_alloc(4)
+    let nj: ptr<f64> = eng_alloc(ENG_SP_NO + 2)
+    let w: ptr<f64> = eng_alloc(128)
+    for f in 0 to nF {
+        eng_basis(th, phiAx[f], b)
+        for ip in 0 to nP {
+            let p: f64 = exp(bt.lnp0 + (ip as f64) * bt.dlnp)
+            nj[0] = 0.0
+            for it in 0 to nT {
+                let T: f64 = bt.t0 + (it as f64) * bt.dt
+                let rc: i32 = eng_eq_solve(th, T, p, b, nj, w)
+                if rc < 0 {
+                    nj[0] = 0.0
+                    eng_eq_solve(th, T, p, b, nj, w)
+                }
+                let idx: i32 = (f * nP + ip) * nT + it
+                let nn: f64 = eng_mix_n(nj)
+                h[idx] = eng_mix_h(th, T, nj)
+                n[idx] = nn
+                for s in 0 to ENG_BT_NX {
+                    x[idx * ENG_BT_NX + s] = nj[s] / nn
+                }
+            }
+        }
+    }
+    return bt
+}
+
+# Trilinear interpolation weights. Axis order: phi (index f), ln p (ip), T (it).
+export struct EngBtIdx {
+    f: i32,
+    ip: i32,
+    it: i32,
+    wf: f64,
+    wp: f64,
+    wt: f64
+}
+
+export function eng_bt_locate(bt: EngBurned, T: f64, p: f64, phi: f64) -> EngBtIdx {
+    let it: i32 = eng_uidx(T, bt.t0, bt.dt, bt.nT)
+    let mut wt: f64 = (T - (bt.t0 + (it as f64) * bt.dt)) / bt.dt
+    let lp: f64 = log(p)
+    let ip: i32 = eng_uidx(lp, bt.lnp0, bt.dlnp, bt.nP)
+    let mut wp: f64 = (lp - (bt.lnp0 + (ip as f64) * bt.dlnp)) / bt.dlnp
+    let mut f: i32 = 0
+    while f + 2 < bt.nF and phi > bt.phi[f + 1] {
+        f = f + 1
+    }
+    let mut wf: f64 = (phi - bt.phi[f]) / (bt.phi[f + 1] - bt.phi[f])
+    # Extrapolation is not allowed: hold the end value.
+    if wt < 0.0 {
+        wt = 0.0
+    }
+    if wt > 1.0 {
+        wt = 1.0
+    }
+    if wp < 0.0 {
+        wp = 0.0
+    }
+    if wp > 1.0 {
+        wp = 1.0
+    }
+    if wf < 0.0 {
+        wf = 0.0
+    }
+    if wf > 1.0 {
+        wf = 1.0
+    }
+    return EngBtIdx { f: f, ip: ip, it: it, wf: wf, wp: wp, wt: wt }
+}
+
+function eng_bt_tri(bt: EngBurned, a: ptr<f64>, stride: i32, off: i32, q: EngBtIdx) -> f64 {
+    let nP: i32 = bt.nP
+    let nT: i32 = bt.nT
+    let i000: i32 = ((q.f * nP + q.ip) * nT + q.it) * stride + off
+    let sT: i32 = stride
+    let sP: i32 = nT * stride
+    let sF: i32 = nP * nT * stride
+    let c00: f64 = a[i000] + (a[i000 + sT] - a[i000]) * q.wt
+    let c01: f64 = a[i000 + sP] + (a[i000 + sP + sT] - a[i000 + sP]) * q.wt
+    let c10: f64 = a[i000 + sF] + (a[i000 + sF + sT] - a[i000 + sF]) * q.wt
+    let c11: f64 = a[i000 + sF + sP] + (a[i000 + sF + sP + sT] - a[i000 + sF + sP]) * q.wt
+    let c0: f64 = c00 + (c01 - c00) * q.wp
+    let c1: f64 = c10 + (c11 - c10) * q.wp
+    return c0 + (c1 - c0) * q.wf
+}
+
+# Burned-gas absolute enthalpy per kg of gas, J/kg.
+export function eng_bt_h(bt: EngBurned, T: f64, p: f64, phi: f64) -> f64 {
+    let q: EngBtIdx = eng_bt_locate(bt, T, p, phi)
+    return eng_bt_tri(bt, bt.h, 1, 0, q)
+}
+
+# Moles of gas per kg of burned gas (the gas constant is this times Ru).
+export function eng_bt_n(bt: EngBurned, T: f64, p: f64, phi: f64) -> f64 {
+    let q: EngBtIdx = eng_bt_locate(bt, T, p, phi)
+    return eng_bt_tri(bt, bt.n, 1, 0, q)
+}
+
+# Mole fraction of species s (index as ENG_SP_*, 0 to 9).
+export function eng_bt_x(bt: EngBurned, T: f64, p: f64, phi: f64, s: i32) -> f64 {
+    let q: EngBtIdx = eng_bt_locate(bt, T, p, phi)
+    return eng_bt_tri(bt, bt.x, ENG_BT_NX, s, q)
+}
+
+# Specific gas constant of burned gas, J/(kg K).
+export function eng_bt_r(bt: EngBurned, T: f64, p: f64, phi: f64) -> f64 {
+    return ENG_RU * eng_bt_n(bt, T, p, phi)
+}
+
+# Internal energy, J/kg.
+export function eng_bt_u(bt: EngBurned, T: f64, p: f64, phi: f64) -> f64 {
+    let q: EngBtIdx = eng_bt_locate(bt, T, p, phi)
+    return eng_bt_tri(bt, bt.h, 1, 0, q) - ENG_RU * T * eng_bt_tri(bt, bt.n, 1, 0, q)
+}
+
+# Equilibrium heat capacity at constant pressure, J/(kg K), by a centred difference of the
+# tabulated enthalpy.
+export function eng_bt_cp(bt: EngBurned, T: f64, p: f64, phi: f64) -> f64 {
+    return (eng_bt_h(bt, T + 10.0, p, phi) - eng_bt_h(bt, T - 10.0, p, phi)) / 20.0
+}
+
+# Equilibrium heat capacity at constant volume (du/dT at constant p, plus the dilation term
+# is excluded: this is the derivative of u(T, p) along constant p divided out), J/(kg K).
+export function eng_bt_cv(bt: EngBurned, T: f64, p: f64, phi: f64) -> f64 {
+    return (eng_bt_u(bt, T + 10.0, p, phi) - eng_bt_u(bt, T - 10.0, p, phi)) / 20.0
+}
+
+# Effective ratio of specific heats cp/(cp - R).
+export function eng_bt_gamma(bt: EngBurned, T: f64, p: f64, phi: f64) -> f64 {
+    let cp: f64 = eng_bt_cp(bt, T, p, phi)
+    return cp / (cp - eng_bt_r(bt, T, p, phi))
+}
+
+# Fresh-charge (unburned air and vapour fuel at equivalence ratio phi) properties. The charge is
+# a frozen mixture of N2, O2 and C8H18, mole numbers per kg from eng_basis.
+export struct EngFresh {
+    nf: f64,
+    no2: f64,
+    nn2: f64,
+    yf: f64
+}
+
+export function eng_fresh_new(th: EngThermo, phi: f64) -> EngFresh {
+    let b: ptr<f64> = eng_alloc(4)
+    let yf: f64 = eng_basis(th, phi, b)
+    return EngFresh { nf: yf / th.mw[ENG_SP_FUEL], no2: b[2] / 2.0, nn2: b[3] / 2.0, yf: yf }
+}
+
+# Absolute enthalpy per kg of fresh charge, J/kg.
+export function eng_fresh_h(th: EngThermo, fr: EngFresh, T: f64) -> f64 {
+    return fr.nf * eng_sp_h(th, ENG_SP_FUEL, T) + fr.no2 * eng_sp_h(th, ENG_SP_O2, T) + fr.nn2 * eng_sp_h(th, ENG_SP_N2, T)
+}
+
+export function eng_fresh_cp(th: EngThermo, fr: EngFresh, T: f64) -> f64 {
+    return fr.nf * eng_sp_cp(th, ENG_SP_FUEL, T) + fr.no2 * eng_sp_cp(th, ENG_SP_O2, T) + fr.nn2 * eng_sp_cp(th, ENG_SP_N2, T)
+}
+
+# Specific gas constant of the fresh charge, J/(kg K).
+export function eng_fresh_r(fr: EngFresh) -> f64 {
+    return ENG_RU * (fr.nf + fr.no2 + fr.nn2)
+}
+
+export function eng_fresh_u(th: EngThermo, fr: EngFresh, T: f64) -> f64 {
+    return eng_fresh_h(th, fr, T) - eng_fresh_r(fr) * T
+}

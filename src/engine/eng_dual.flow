@@ -1,0 +1,88 @@
+# @module engine.eng_dual
+# Forward-mode automatic differentiation in f64.
+#
+# The standard library Dual (stdlib/autodiff.flow) holds f32 values, and its operator sugar casts
+# scalars to float, which is too coarse for combustion work integrals that are compared with
+# finite differences to a few digits. This module is a plain f64 dual number with named
+# operations. Each carries one tangent, here the derivative with respect to spark advance.
+
+export struct EngD {
+    v: f64,
+    d: f64
+}
+
+# Constant (zero tangent).
+export function eng_dc(x: f64) -> EngD {
+    return EngD { v: x, d: 0.0 }
+}
+
+# Independent variable (unit tangent).
+export function eng_dvar(x: f64) -> EngD {
+    return EngD { v: x, d: 1.0 }
+}
+
+export function eng_da(a: EngD, b: EngD) -> EngD {
+    return EngD { v: a.v + b.v, d: a.d + b.d }
+}
+
+export function eng_ds(a: EngD, b: EngD) -> EngD {
+    return EngD { v: a.v - b.v, d: a.d - b.d }
+}
+
+export function eng_dm(a: EngD, b: EngD) -> EngD {
+    return EngD { v: a.v * b.v, d: a.d * b.v + a.v * b.d }
+}
+
+export function eng_dq(a: EngD, b: EngD) -> EngD {
+    let inv: f64 = 1.0 / b.v
+    let q: f64 = a.v * inv
+    return EngD { v: q, d: (a.d - q * b.d) * inv }
+}
+
+# a * k and a + k for a constant k.
+export function eng_dk(a: EngD, k: f64) -> EngD {
+    return EngD { v: a.v * k, d: a.d * k }
+}
+
+export function eng_dp(a: EngD, k: f64) -> EngD {
+    return EngD { v: a.v + k, d: a.d }
+}
+
+export function eng_dneg(a: EngD) -> EngD {
+    return EngD { v: 0.0 - a.v, d: 0.0 - a.d }
+}
+
+export function eng_dexp(a: EngD) -> EngD {
+    let e: f64 = exp(a.v)
+    return EngD { v: e, d: e * a.d }
+}
+
+export function eng_dlog(a: EngD) -> EngD {
+    return EngD { v: log(a.v), d: a.d / a.v }
+}
+
+export function eng_dsqrt(a: EngD) -> EngD {
+    let s: f64 = sqrt(a.v)
+    return EngD { v: s, d: a.d / (2.0 * s) }
+}
+
+# a^k for a constant exponent k and a.v > 0.
+export function eng_dpow(a: EngD, k: f64) -> EngD {
+    let p: f64 = pow(a.v, k)
+    return EngD { v: p, d: k * p / a.v * a.d }
+}
+
+# max(a, k) for a constant k (the tangent is that of a where a wins).
+export function eng_dmaxk(a: EngD, k: f64) -> EngD {
+    if a.v >= k {
+        return a
+    }
+    return EngD { v: k, d: 0.0 }
+}
+
+export function eng_dmink(a: EngD, k: f64) -> EngD {
+    if a.v <= k {
+        return a
+    }
+    return EngD { v: k, d: 0.0 }
+}

@@ -1,0 +1,141 @@
+# Energy accounting for the electric car: battery terminal energy against kinetic energy plus losses.
+# Full throttle for 7 s, coast for 2.6 s, then regenerative braking for 2.4 s, so the ledger
+# also covers power flowing back into the battery.
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, StepDiag, WheelDiag, vehicleStep, vehicleAtRest, vehicleEnergy, getWheelDiag, forwardSpeed }
+import vehicle.presets { electricCar, electricDriveState }
+import vehicle.terrain { Terrain, terrainPlane }
+import vehicle.vmath { absd }
+
+function wheelLoss(d: StepDiag) -> f64 {
+    let mut sum: f64 = 0.0
+    for i in 0 to 4 {
+        let w: WheelDiag = getWheelDiag(d, i)
+        sum = sum + w.tireLoss + w.rollingLoss + w.brakePower + w.damperLoss
+    }
+    return sum
+}
+
+function drivelineLoss(d: StepDiag) -> f64 {
+    return d.drive.couplingLoss + d.drive.gearLoss
+}
+
+function motorLoss(d: StepDiag) -> f64 {
+    return d.drive.motorLossPower
+}
+
+function dragLoss(d: StepDiag) -> f64 {
+    return d.dragPower
+}
+
+struct Losses {
+    wheels: f64,
+    driveline: f64,
+    motor: f64,
+    drag: f64
+}
+
+function rotorEnergy(s: VehicleState, p: VehicleParams) -> f64 {
+    let w: f64 = s.drive.motor.angularVelocity
+    let i: f64 = s.drive.motor.current
+    return 0.5 * p.drive.motor.rotorInertia * w * w + 0.5 * p.drive.motor.inductance * i * i
+}
+
+function main() -> i32 {
+    let p: VehicleParams = electricCar()
+    let t: Terrain = terrainPlane(20000.0, 0.0, 0.0, 0.0)
+    let dt: f64 = 0.002
+    let ambient: f64 = 20.0
+    let mut s: VehicleState = vehicleAtRest(p, 0.0, 0.0, 0.0, t, electricDriveState(p.drive, 0.9), ambient)
+    let brakeHold: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.3, regen: 0.0, ambient: ambient }
+    for k in 0 to 500 {
+        s = vehicleStep(s, p, brakeHold, t, dt).state
+    }
+    let e0: f64 = vehicleEnergy(s, p) + rotorEnergy(s, p)
+    let soc0: f64 = s.drive.battery.stateOfCharge
+    let polar0: f64 = 0.5 * p.drive.battery.polarizationCapacitance * s.drive.battery.polarizationVoltage * s.drive.battery.polarizationVoltage
+    let mut eBattery: f64 = 0.0
+    let mut eLoss: f64 = 0.0
+    let mut eDrive: f64 = 0.0
+    let mut eTire: f64 = 0.0
+    let mut eDrag: f64 = 0.0
+    let mut eMotor: f64 = 0.0
+    let mut ePeakP: f64 = 0.0
+    let on: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 1.0, brake: 0.0, regen: 0.0, ambient: ambient }
+    let off: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.0, regen: 0.0, ambient: ambient }
+    let regen: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.0, regen: 0.6, ambient: ambient }
+    let mut eRegen: f64 = 0.0
+    let mut u: VehicleInputs = on
+    for k in 0 to 6000 {
+        if k >= 3500 {
+            u = off
+        }
+        if k >= 4800 {
+            u = regen
+        }
+        let r: StepResult = vehicleStep(s, p, u, t, dt)
+        s = r.state
+        let d: StepDiag = r.diag
+        eBattery = eBattery + d.drive.batteryTerminalPower * dt
+        if d.drive.batteryTerminalPower < 0.0 {
+            eRegen = eRegen + d.drive.batteryTerminalPower * dt
+        }
+        # One fork: each loss channel computed from the same diagnostics value.
+        let l: Losses = d |> Losses { wheels = wheelLoss, driveline = drivelineLoss, motor = motorLoss, drag = dragLoss }
+        let loss: f64 = l.wheels + l.driveline + l.motor + l.drag + p.drive.auxiliaryPower
+        eLoss = eLoss + loss * dt
+        eDrive = eDrive + l.driveline * dt
+        eMotor = eMotor + l.motor * dt
+        eTire = eTire + l.wheels * dt
+        eDrag = eDrag + l.drag * dt
+        if d.drive.batteryTerminalPower > ePeakP {
+            ePeakP = d.drive.batteryTerminalPower
+        }
+    }
+    let e1: f64 = vehicleEnergy(s, p) + rotorEnergy(s, p)
+    let polar1: f64 = 0.5 * p.drive.battery.polarizationCapacitance * s.drive.battery.polarizationVoltage * s.drive.battery.polarizationVoltage
+    let dE: f64 = e1 - e0
+    println("energy returned to the battery during regeneration (kJ, negative is into the battery):")
+    println(eRegen / 1000.0)
+    println("peak battery power (kW), final speed (m/s):")
+    println(ePeakP / 1000.0)
+    println(forwardSpeed(s))
+    println("battery terminal energy out (kJ):")
+    println(eBattery / 1000.0)
+    println("kinetic and stored energy gained (kJ):")
+    println(dE / 1000.0)
+    println("losses (kJ): total, driveline, motor, tires and rolling, drag, with auxiliaries counted in total:")
+    println(eLoss / 1000.0)
+    println(eDrive / 1000.0)
+    println(eMotor / 1000.0)
+    println(eTire / 1000.0)
+    println(eDrag / 1000.0)
+    let residual: f64 = eBattery - dE - eLoss
+    println("residual (kJ), residual / battery energy (percent):")
+    println(residual / 1000.0)
+    println(100.0 * residual / eBattery)
+    println("SOC drop (percent), chemical energy estimate from SOC (kJ):")
+    let dsoc: f64 = soc0 - s.drive.battery.stateOfCharge
+    println(100.0 * dsoc)
+    let ocv: f64 = p.drive.battery.nominalVoltage + p.drive.battery.openCircuitSlope * (soc0 - 0.5 * dsoc - 0.5)
+    let chem: f64 = dsoc * p.drive.battery.capacityAmpHours * 3600.0 * ocv
+    println(chem / 1000.0)
+    if absd(residual) / eBattery > 0.02 {
+        println("FAIL energy ledger does not close within 2 percent")
+        return 1
+    }
+    if eRegen > -5000.0 {
+        println("FAIL regeneration did not return energy to the battery")
+        return 4
+    }
+    if eBattery < 1.0e5 or dE < 5.0e4 {
+        println("FAIL scenario did not exercise the drivetrain")
+        return 2
+    }
+    # Battery chemical energy drop exceeds terminal energy by the internal resistive loss.
+    if chem < eBattery or chem > 1.06 * eBattery {
+        println("FAIL SOC energy versus terminal energy")
+        return 3
+    }
+    println("PASS energy accounting")
+    return 0
+}

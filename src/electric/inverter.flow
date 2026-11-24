@@ -1,0 +1,137 @@
+# @module electric.inverter
+# Three phase voltage source inverter loss models. Prefix inv_ and Inv.
+#
+# Average model (sine triangle PWM, ripple neglected). For a phase current amplitude Ihat, modulation
+# index m (peak phase voltage = m vdc / 2) and power factor cos(phi) between the fundamental phase
+# voltage and current (negative when regenerating), the loss of one IGBT and one diode are
+#   P_T = Vce0 Ihat (1 / (2 pi) + m cos(phi) / 8) + rce Ihat^2 (1 / 8 + m cos(phi) / (3 pi))
+#   P_D = Vf0  Ihat (1 / (2 pi) - m cos(phi) / 8) + rd  Ihat^2 (1 / 8 - m cos(phi) / (3 pi))
+# and the conduction loss of the bridge is 6 (P_T + P_D). These are the standard closed forms of
+# Casanellas, IEE Proc. Electric Power Applications 141 (1994) 325, repeated in Holmes and Lipo,
+# Pulse Width Modulation for Power Converters, and in Mohan, Underland and Robbins, Power
+# Electronics, chapter 28 (device loss). tests/electric/elec_inverter.flow integrates the duty and
+# current waveforms numerically and compares.
+# Switching loss. Each switching event dissipates E (Ei) in proportion to current and DC voltage:
+#   E = (Eon + Eoff + Err) (|i| / Iref) (vdc / Vref).
+# Averaged over the fundamental, 3 legs switching at fsw, mean |i| = 2 Ihat / pi, giving
+#   P_sw = 6 fsw (Eon + Eoff + Err) (Ihat / (pi Iref)) (vdc / Vref)
+# Device data are assumptions for a 750 V, 400 A module: Vce0 0.9 V, rce 2.5 mohm, Vf0 0.9 V, rd 1.8
+# mohm, Eon + Eoff 22 mJ and Err 6 mJ at 400 A and 400 V, fsw 10 kHz, dead time 2 us. They do not vary with junction
+# temperature in this model.
+#
+# Switching resolved model (inv_resolved). Steps carrier period by carrier period for the three legs
+# with a sinusoidal reference and a sinusoidal current held constant within a period. The dead time td is inserted
+# after each gate edge. For i > 0 the upper path conducts for d - td/T (IGBT) and the lower diode for 1 - d + td/T. For i < 0
+# the upper diode conducts for d + td/T and the lower IGBT for 1 - d - td/T. The average leg voltage is therefore
+# changed by -sign(i) vdc td / T. Each hard switching event costs E |i| / Iref. The output also gives
+# the fundamental component of the dead time voltage error along the current direction, whose
+# closed form for a square error wave of height vdc td fsw is 4 vdc td fsw / pi.
+
+export struct InvParams {
+    vce0: f64,
+    rce: f64,
+    vf0: f64,
+    rd: f64,
+    eSwIgbt: f64,
+    eRr: f64,
+    iRef: f64,
+    vRef: f64,
+    fsw: f64,
+    tDead: f64
+}
+
+export struct InvLoss {
+    cond: f64,
+    sw: f64,
+    total: f64
+}
+
+export struct InvRes {
+    cond: f64,
+    sw: f64,
+    total: f64,
+    dvFund: f64,
+    dvMean: f64
+}
+
+export function inv_params_default() -> InvParams {
+    return InvParams {
+        vce0: 0.9, rce: 2.5e-3, vf0: 0.9, rd: 1.8e-3, eSwIgbt: 22.0e-3, eRr: 6.0e-3,
+        iRef: 400.0, vRef: 400.0, fsw: 10000.0, tDead: 2.0e-6
+    }
+}
+
+export function inv_avg_loss(p: ptr<InvParams>, ihat: f64, vdc: f64, m: f64, cosphi: f64) -> InvLoss {
+    let pi: f64 = 3.141592653589793
+    let mc: f64 = m * cosphi
+    let pt: f64 = p.vce0 * ihat * (1.0 / (2.0 * pi) + mc / 8.0) + p.rce * ihat * ihat * (1.0 / 8.0 + mc / (3.0 * pi))
+    let pd: f64 = p.vf0 * ihat * (1.0 / (2.0 * pi) - mc / 8.0) + p.rd * ihat * ihat * (1.0 / 8.0 - mc / (3.0 * pi))
+    let cond: f64 = 6.0 * (pt + pd)
+    let sw: f64 = 6.0 * p.fsw * (p.eSwIgbt + p.eRr) * ihat / (pi * p.iRef) * (vdc / p.vRef)
+    return InvLoss { cond: cond, sw: sw, total: cond + sw }
+}
+
+# Loss from the dq quantities at the machine terminals: vd, vq, id, iq are peak phase values.
+export function inv_loss_dq(p: ptr<InvParams>, vd: f64, vq: f64, id: f64, iq: f64, vdc: f64) -> InvLoss {
+    let iabs: f64 = sqrt(id * id + iq * iq)
+    let vabs: f64 = sqrt(vd * vd + vq * vq)
+    if iabs < 1.0e-9 {
+        return InvLoss { cond: 0.0, sw: 0.0, total: 0.0 }
+    }
+    let m: f64 = 2.0 * vabs / vdc
+    let mut cosphi: f64 = 1.0
+    if vabs > 1.0e-9 {
+        cosphi = (vd * id + vq * iq) / (vabs * iabs)
+    }
+    return inv_avg_loss(p, iabs, vdc, m, cosphi)
+}
+
+# Switching resolved simulation over ncyc fundamental cycles at electrical frequency fe [Hz].
+export function inv_resolved(p: ptr<InvParams>, ihat: f64, phi: f64, m: f64, vdc: f64, fe: f64, ncyc: i32) -> InvRes {
+    let pi: f64 = 3.141592653589793
+    let per: i32 = ((p.fsw / fe) + 0.5) as i32
+    let n: i32 = per * ncyc
+    let tau: f64 = p.tDead * p.fsw
+    let mut cond: f64 = 0.0
+    let mut sw: f64 = 0.0
+    let mut dv_sum: f64 = 0.0
+    let mut dv_proj: f64 = 0.0
+    for leg in 0 to 3 {
+        let off: f64 = 2.0 * pi * (leg as f64) / 3.0
+        for k in 0 to n {
+            let th: f64 = 2.0 * pi * ((k as f64) + 0.5) / (per as f64) - off
+            let d: f64 = 0.5 * (1.0 + m * sin(th))
+            let i: f64 = ihat * sin(th - phi)
+            let ai: f64 = if i < 0.0 { -i } else { i }
+            let mut t_igbt: f64 = 0.0
+            let mut t_diode: f64 = 0.0
+            let mut dvk: f64 = 0.0
+            if i >= 0.0 {
+                t_igbt = d - tau
+                t_diode = 1.0 - d + tau
+                dvk = -tau * vdc
+            } else {
+                t_diode = d + tau
+                t_igbt = 1.0 - d - tau
+                dvk = tau * vdc
+            }
+            if t_igbt < 0.0 {
+                t_igbt = 0.0
+            }
+            if t_diode < 0.0 {
+                t_diode = 0.0
+            }
+            cond = cond + t_igbt * (p.vce0 * ai + p.rce * i * i) + t_diode * (p.vf0 * ai + p.rd * i * i)
+            sw = sw + (p.eSwIgbt + p.eRr) * ai / p.iRef * (vdc / p.vRef) * p.fsw
+            if leg == 0 {
+                dv_sum = dv_sum + dvk
+                dv_proj = dv_proj + dvk * sin(th - phi)
+            }
+        }
+    }
+    let nn: f64 = n as f64
+    return InvRes {
+        cond: cond / nn, sw: sw / nn, total: (cond + sw) / nn,
+        dvFund: 2.0 * dv_proj / nn, dvMean: dv_sum / nn
+    }
+}

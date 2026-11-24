@@ -1,0 +1,70 @@
+import vehicle.drivetrain { DtrParams, DtrState, DtrOut, dtrElectricCar, dtrInit, dtrStoredEnergy }
+import vehicle.drivetrainrig { DtrRig, DtrWheels, DtrRigOut, dtrRigStep, dtrRigCar }
+import vehicle.vmath { absd }
+
+# Electric drive on the car bench (rear drive, 1500 kg effective): 4 s of full throttle, then 3 s of regeneration.
+# Energy closure: terminal power minus auxiliary power = motor resistive and viscous loss + gear,
+# differential and half-shaft loss + power into the wheels + rate of change of stored energy
+# (rotor, inductor, propeller shaft, side gears, half-shaft springs).
+function main() -> i32 {
+    let p: DtrParams = dtrElectricCar()
+    let g: DtrRig = dtrRigCar(1.2, 3000.0, 0.315)
+    let mut s: DtrState = dtrInit(p, 1, 0.0, 0.315, 0.9)
+    let mut w: DtrWheels = DtrWheels { w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
+    let dt: f64 = 0.001
+    let mut res: f64 = 0.0
+    let mut flow: f64 = 0.0
+    let mut eTerm: f64 = 0.0
+    let mut soc1: f64 = 0.0
+    let mut peakP: f64 = 0.0
+    let mut regenP: f64 = 0.0
+    for i in 0 to 7000 {
+        let mut thr: f64 = 1.0
+        let mut reg: f64 = 0.0
+        if i >= 4000 {
+            thr = 0.0
+            reg = 0.6
+        }
+        let o: DtrRigOut = dtrRigStep(p, g, s, w, thr, -1.0, -1, reg, 0.0, dt)
+        let q: DtrOut = o.out
+        res = res + (q.batteryPower - p.auxiliaryPower - q.motorLoss - q.gearLoss - q.diffLoss - q.shaftLoss - q.wheelPower - q.storedRate) * dt
+        flow = flow + (absd(q.batteryPower) + absd(q.wheelPower)) * dt
+        eTerm = eTerm + q.batteryPower * dt
+        if q.batteryPower > peakP {
+            peakP = q.batteryPower
+        }
+        if q.batteryPower < regenP {
+            regenP = q.batteryPower
+        }
+        if i == 3999 {
+            soc1 = q.soc
+        }
+        s = q.state
+        w = o.wheels
+    }
+    println("peak terminal power (kW), most negative regen power (kW):")
+    println(peakP / 1000.0)
+    println(regenP / 1000.0)
+    println("SOC after acceleration, after regeneration:")
+    println(soc1)
+    println(s.battery.stateOfCharge)
+    println("closure residual (J), over sum of flows %:")
+    println(res)
+    println(100.0 * res / flow)
+    println("wheel speed rear (rad/s):")
+    println(w.w2)
+    if peakP < 50000.0 or peakP > 160000.0 {
+        println("FAIL electric power limit")
+        return 1
+    }
+    if regenP >= 0.0 or s.battery.stateOfCharge <= soc1 {
+        println("FAIL regeneration")
+        return 2
+    }
+    if absd(res / flow) > 0.01 {
+        println("FAIL electric closure")
+        return 3
+    }
+    println("PASS dtr electric")
+    return 0
+}

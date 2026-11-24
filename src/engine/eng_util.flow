@@ -1,0 +1,206 @@
+# @module engine.eng_util
+# Scalar helpers, one-dimensional tables, a small dense linear solver and file output for the
+# engine model. Every function carries the eng_ prefix because all Flow modules share one C
+# namespace (docs/compiler-notes.md).
+
+extern {
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fprintf(f: ptr<void>, fmt: string, ...) -> i32
+    function printf(fmt: string, ...) -> i32
+    function fclose(f: ptr<void>) -> i32
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function clock() -> i64
+}
+
+export const ENG_RU: f64 = 8.314462618
+export const ENG_PI: f64 = 3.141592653589793
+export const ENG_P0: f64 = 100000.0
+export const ENG_G0: f64 = 9.80665
+
+export function eng_min(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+export function eng_max(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+export function eng_abs(a: f64) -> f64 {
+    if a < 0.0 {
+        return 0.0 - a
+    }
+    return a
+}
+
+export function eng_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+export function eng_sign(x: f64) -> f64 {
+    if x < 0.0 {
+        return -1.0
+    }
+    return 1.0
+}
+
+export function eng_sq(x: f64) -> f64 {
+    return x * x
+}
+
+export function eng_rad(deg: f64) -> f64 {
+    return deg * 0.017453292519943295
+}
+
+export function eng_deg(rad: f64) -> f64 {
+    return rad * 57.29577951308232
+}
+
+export function eng_rpm_to_rads(rpm: f64) -> f64 {
+    return rpm * 0.10471975511965977
+}
+
+export function eng_rads_to_rpm(w: f64) -> f64 {
+    return w * 9.549296585513721
+}
+
+# Wrap a crank angle in degrees into [0, 720).
+export function eng_wrap720(a: f64) -> f64 {
+    let mut x: f64 = a
+    while x >= 720.0 {
+        x = x - 720.0
+    }
+    while x < 0.0 {
+        x = x + 720.0
+    }
+    return x
+}
+
+export function eng_alloc(n: i32) -> ptr<f64> {
+    return calloc(n as i64, 8) as ptr<f64>
+}
+
+export function eng_alloc_i(n: i32) -> ptr<i32> {
+    return calloc(n as i64, 4) as ptr<i32>
+}
+
+# Seconds of processor time.
+export function eng_clock() -> f64 {
+    return (clock() as f64) / 1000000.0
+}
+
+# Linear interpolation in a table with strictly increasing x. Clamped at both ends.
+export function eng_interp(xs: ptr<f64>, ys: ptr<f64>, n: i32, x: f64) -> f64 {
+    if x <= xs[0] {
+        return ys[0]
+    }
+    if x >= xs[n - 1] {
+        return ys[n - 1]
+    }
+    let mut i: i32 = 0
+    while i + 2 < n and x > xs[i + 1] {
+        i = i + 1
+    }
+    let f: f64 = (x - xs[i]) / (xs[i + 1] - xs[i])
+    return ys[i] + (ys[i + 1] - ys[i]) * f
+}
+
+# Index i and fraction f of x in a uniform axis x0 + i dx with n points, clamped.
+export function eng_uidx(x: f64, x0: f64, dx: f64, n: i32) -> i32 {
+    let mut i: i32 = ((x - x0) / dx) as i32
+    if x < x0 {
+        i = 0
+    }
+    if i > n - 2 {
+        i = n - 2
+    }
+    if i < 0 {
+        i = 0
+    }
+    return i
+}
+
+# Solve A x = b in place (n x n, row-major) with partial pivoting. The solution is left in b.
+# Returns false for a singular matrix.
+export function eng_solve(a: ptr<f64>, b: ptr<f64>, n: i32) -> bool {
+    for c in 0 to n {
+        let mut piv: i32 = c
+        let mut best: f64 = eng_abs(a[c * n + c])
+        for r in c + 1 to n {
+            let v: f64 = eng_abs(a[r * n + c])
+            if v > best {
+                best = v
+                piv = r
+            }
+        }
+        if best < 1.0e-300 {
+            return false
+        }
+        if piv != c {
+            for k in 0 to n {
+                let t: f64 = a[c * n + k]
+                a[c * n + k] = a[piv * n + k]
+                a[piv * n + k] = t
+            }
+            let tb: f64 = b[c]
+            b[c] = b[piv]
+            b[piv] = tb
+        }
+        let d: f64 = a[c * n + c]
+        for r in c + 1 to n {
+            let f: f64 = a[r * n + c] / d
+            if f != 0.0 {
+                for k in c to n {
+                    a[r * n + k] = a[r * n + k] - f * a[c * n + k]
+                }
+                b[r] = b[r] - f * b[c]
+            }
+        }
+    }
+    let mut r: i32 = n - 1
+    while r >= 0 {
+        let mut s: f64 = b[r]
+        for k in r + 1 to n {
+            s = s - a[r * n + k] * b[k]
+        }
+        b[r] = s / a[r * n + r]
+        r = r - 1
+    }
+    return true
+}
+
+# Small output helpers.
+export function eng_open(path: string) -> ptr<void> {
+    return fopen(path, "wb")
+}
+
+export function eng_close(f: ptr<void>) -> void {
+    fclose(f)
+}
+
+export function eng_puts(f: ptr<void>, s: string) -> void {
+    fprintf(f, "%s", s)
+}
+
+export function eng_put_f(f: ptr<void>, v: f64) -> void {
+    fprintf(f, "%.9g", v)
+}
+
+export function eng_put_i(f: ptr<void>, v: i32) -> void {
+    fprintf(f, "%d", v)
+}
+
+export function eng_print_f(label: string, v: f64) -> void {
+    printf("%s %.9g\n", label, v)
+}

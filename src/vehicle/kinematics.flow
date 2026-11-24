@@ -1,0 +1,518 @@
+# @module vehicle.kinematics
+# Suspension kinematics for one corner: a double wishbone or a MacPherson strut as a real 3D linkage.
+#
+# Frame. Chassis frame, x forward, y up, z right, origin at the centre of mass projection used by
+# vehicle.vehicle. Hardpoints are given for the LEFT corner (z < 0) and are mirrored by z -> -z when
+# side = +1 (right corner).
+#
+# Coordinates. travel q is the vertical displacement of the wheel centre relative to the chassis, in
+# metres, positive in bump (wheel up). rack is the rack displacement in metres, positive steers the
+# wheels left (positive yaw about +y, which turns the car towards -z). rack moves the tie-rod inner
+# point along z by rackZ * rack, where rackZ is +1 for a rack behind the wheel centre and -1 for one
+# ahead of it, so one rack value steers both corners the same way.
+#
+# Solution. The upright is a rigid body. Its pose is the wheel centre position wc and a rotation R
+# that maps design-pose upright coordinates to chassis coordinates (R = I at design). Six constraint
+# residuals, all lengths in metres, are solved by Newton iteration with an analytic Jacobian:
+#   double wishbone: upper ball joint to the two upper inboard pivots, lower ball joint to the two
+#                    lower inboard pivots, tie-rod outer point to the rack end, wheel centre height.
+#   MacPherson:      lower ball joint to the two lower pivots, tie-rod outer point to the rack end,
+#                    the strut axis passing through the fixed top mount (two components of
+#                    (S - P) x d, with d fixed in the upright), wheel centre height.
+#   topology 2:      a front-view test mechanism. As double wishbone with the tie rod replaced by
+#                    the condition that the spindle keeps its design x component. Used by the tests
+#                    to compare against closed-form planar results.
+# The rotation update is R <- exp(dtheta) R, so the angular velocity returned by kinJacobian is in
+# the chassis frame.
+#
+# Sign conventions (ISO 8855): camber is positive when the top of the wheel leans outward. Toe is
+# positive for toe-in. steer angle psi is positive left. Caster is positive when the steering axis
+# leans back at the top. Kingpin inclination (KPI) is positive when the axis leans inboard at the
+# top. Scrub radius is positive when the steering axis meets the ground inboard of the tyre centre.
+# Mechanical trail is positive when the axis meets the ground ahead of the contact patch.
+#
+# Names carry a kin prefix because every module compiles into one C namespace
+# (docs/compiler-notes.md). The solver keeps its work arrays in the spec, so it is not re-entrant.
+
+import vehicle.vmath { Vec3d, Mat3d, vec, vzero, vadd, vsub, vscale, vdot, vcross, vlen, vnorm, mdiag, mvec, mmul, absd, clampd }
+import vehicle.numeric { nmAlloc, nmSolve }
+
+export struct KinSpec {
+    topology: i32,
+    side: f64,
+    rackZ: f64,
+    uf: Vec3d, ur: Vec3d, tri: Vec3d, lf: Vec3d, lr: Vec3d, strutTop: Vec3d,
+    wc0: Vec3d,
+    lUbj: Vec3d, lLbj: Vec3d, lTro: Vec3d, lStr: Vec3d, lDir: Vec3d, lSpin: Vec3d,
+    dUf: f64, dUr: f64, dLf: f64, dLr: f64, dTr: f64,
+    e1: Vec3d, e2: Vec3d,
+    springTop: Vec3d, springLoc: Vec3d, arbLoc: Vec3d, springOnArm: bool,
+    rho: f64, cgHeight: f64, wheelbase: f64, brakeShare: f64, driveShare: f64,
+    jac: ptr<f64>, rhs: ptr<f64>
+}
+
+export struct KinPose {
+    wc: Vec3d,
+    rot: Mat3d,
+    travel: f64,
+    rack: f64,
+    residual: f64,
+    iterations: i32,
+    converged: bool
+}
+
+export struct KinJac {
+    dwc: Vec3d,
+    omega: Vec3d,
+    dLen: f64,
+    dArb: Vec3d
+}
+
+export struct KinMetrics {
+    camber: f64, toe: f64, steer: f64, caster: f64, kpi: f64, scrub: f64, trail: f64,
+    icFrontZ: f64, icFrontY: f64, rcHeight: f64, rcY: f64, rcMigration: f64,
+    icSideX: f64, icSideY: f64, antiDive: f64, antiSquat: f64,
+    motionRatio: f64, arbRatio: f64,
+    bumpSteer: f64, camberGain: f64, steerRatio: f64,
+    contact: Vec3d, springLength: f64
+}
+
+function kinMirrorIf(v: Vec3d, side: f64) -> Vec3d {
+    if side > 0.0 {
+        return Vec3d { x: v.x, y: v.y, z: -v.z }
+    }
+    return v
+}
+
+# Arm-frame coordinates of a point on the lower arm: u along the pivot axis from the front pivot,
+# r1 along the in-plane perpendicular towards the ball joint, r2 along axis x r1.
+export function kinArmLocal(lf: Vec3d, lr: Vec3d, lbj: Vec3d, p: Vec3d) -> Vec3d {
+    let a: Vec3d = vnorm(vsub(lr, lf))
+    let d: Vec3d = vsub(lbj, lf)
+    let e1: Vec3d = vnorm(vsub(d, vscale(a, vdot(d, a))))
+    let e2: Vec3d = vcross(a, e1)
+    let q: Vec3d = vsub(p, lf)
+    return Vec3d { x: vdot(q, a), y: vdot(q, e1), z: vdot(q, e2) }
+}
+
+export function kinArmPoint(lf: Vec3d, lr: Vec3d, lbj: Vec3d, loc: Vec3d) -> Vec3d {
+    let a: Vec3d = vnorm(vsub(lr, lf))
+    let d: Vec3d = vsub(lbj, lf)
+    let e1: Vec3d = vnorm(vsub(d, vscale(a, vdot(d, a))))
+    let e2: Vec3d = vcross(a, e1)
+    return vadd(vadd(lf, vscale(a, loc.x)), vadd(vscale(e1, loc.y), vscale(e2, loc.z)))
+}
+
+# Velocity of an arm-frame point given the velocity vL of the lower ball joint.
+function kinArmVelocity(lf: Vec3d, lr: Vec3d, lbj: Vec3d, vL: Vec3d, loc: Vec3d) -> Vec3d {
+    let a: Vec3d = vnorm(vsub(lr, lf))
+    let d: Vec3d = vsub(lbj, lf)
+    let dp: Vec3d = vsub(d, vscale(a, vdot(d, a)))
+    let n: f64 = vlen(dp)
+    let e1: Vec3d = vscale(dp, 1.0 / n)
+    let vp: Vec3d = vsub(vL, vscale(a, vdot(vL, a)))
+    let de1: Vec3d = vscale(vsub(vp, vscale(e1, vdot(e1, vp))), 1.0 / n)
+    let de2: Vec3d = vcross(a, de1)
+    return vadd(vscale(de1, loc.y), vscale(de2, loc.z))
+}
+
+export function kinMakeSpec(topology: i32, side: f64,
+                            uf0: Vec3d, ur0: Vec3d, ubj0: Vec3d, lf0: Vec3d, lr0: Vec3d, lbj0: Vec3d,
+                            tri0: Vec3d, tro0: Vec3d, wc0: Vec3d, camberDeg: f64, toeDeg: f64,
+                            strutTop0: Vec3d, strutLow0: Vec3d, springTop0: Vec3d, springBottom0: Vec3d, arb0: Vec3d,
+                            rackGain: f64, rho: f64, cgHeight: f64, wheelbase: f64, brakeShare: f64, driveShare: f64) -> KinSpec {
+    let uf: Vec3d = kinMirrorIf(uf0, side)
+    let ur: Vec3d = kinMirrorIf(ur0, side)
+    let ubj: Vec3d = kinMirrorIf(ubj0, side)
+    let lf: Vec3d = kinMirrorIf(lf0, side)
+    let lr: Vec3d = kinMirrorIf(lr0, side)
+    let lbj: Vec3d = kinMirrorIf(lbj0, side)
+    let tri: Vec3d = kinMirrorIf(tri0, side)
+    let tro: Vec3d = kinMirrorIf(tro0, side)
+    let wc: Vec3d = kinMirrorIf(wc0, side)
+    let st: Vec3d = kinMirrorIf(strutTop0, side)
+    let sl: Vec3d = kinMirrorIf(strutLow0, side)
+    let sp: Vec3d = kinMirrorIf(springTop0, side)
+    let sb: Vec3d = kinMirrorIf(springBottom0, side)
+    let ab: Vec3d = kinMirrorIf(arb0, side)
+    # Design spindle from camber and toe (see the sign conventions above).
+    let g: f64 = camberDeg * 0.017453292519943295
+    let psi: f64 = side * toeDeg * 0.017453292519943295
+    let ar0: Vec3d = vec(sin(psi), 0.0, cos(psi))
+    let ar: Vec3d = vsub(vscale(ar0, cos(g)), vscale(vec(0.0, 1.0, 0.0), side * sin(g)))
+    let spin: Vec3d = vscale(ar, side)
+    let dir: Vec3d = vnorm(vsub(st, sl))
+    let h: Vec3d = if absd(dir.x) < 0.9 { vec(1.0, 0.0, 0.0) } else { vec(0.0, 1.0, 0.0) }
+    let e1: Vec3d = vnorm(vcross(dir, h))
+    let e2: Vec3d = vcross(dir, e1)
+    let onArm: bool = topology != 1
+    let loc: Vec3d = if onArm { kinArmLocal(lf, lr, lbj, sb) } else { vzero() }
+    let rz: f64 = rackGain * (if tro.x < wc.x { 1.0 } else { -1.0 })
+    let springTopPt: Vec3d = sp
+    return KinSpec {
+        topology: topology, side: side, rackZ: rz,
+        uf: uf, ur: ur, tri: tri, lf: lf, lr: lr, strutTop: st,
+        wc0: wc,
+        lUbj: vsub(ubj, wc), lLbj: vsub(lbj, wc), lTro: vsub(tro, wc), lStr: vsub(sl, wc), lDir: dir, lSpin: spin,
+        dUf: vlen(vsub(ubj, uf)), dUr: vlen(vsub(ubj, ur)), dLf: vlen(vsub(lbj, lf)), dLr: vlen(vsub(lbj, lr)),
+        dTr: vlen(vsub(tro, tri)),
+        e1: e1, e2: e2,
+        springTop: springTopPt, springLoc: loc, arbLoc: kinArmLocal(lf, lr, lbj, ab), springOnArm: onArm,
+        rho: rho, cgHeight: cgHeight, wheelbase: wheelbase, brakeShare: brakeShare, driveShare: driveShare,
+        jac: nmAlloc(36), rhs: nmAlloc(6)
+    }
+}
+
+export function kinPoseDesign(s: KinSpec) -> KinPose {
+    return KinPose { wc: s.wc0, rot: mdiag(1.0, 1.0, 1.0), travel: 0.0, rack: 0.0, residual: 0.0, iterations: 0, converged: true }
+}
+
+# Rodrigues rotation matrix of the rotation vector w.
+function kinRotExp(w: Vec3d) -> Mat3d {
+    let th: f64 = vlen(w)
+    let mut sa: f64 = 1.0
+    let mut cb: f64 = 0.5
+    if th > 1.0e-9 {
+        sa = sin(th) / th
+        cb = (1.0 - cos(th)) / (th * th)
+    }
+    let kx: f64 = w.x
+    let ky: f64 = w.y
+    let kz: f64 = w.z
+    return Mat3d {
+        a: 1.0 + cb * (-ky * ky - kz * kz), b: -sa * kz + cb * kx * ky, c: sa * ky + cb * kx * kz,
+        d: sa * kz + cb * kx * ky, e: 1.0 + cb * (-kx * kx - kz * kz), f: -sa * kx + cb * ky * kz,
+        g: -sa * ky + cb * kx * kz, h: sa * kx + cb * ky * kz, i: 1.0 + cb * (-kx * kx - ky * ky)
+    }
+}
+
+# Gram-Schmidt on the rows of r, to remove the drift of repeated rotation updates.
+function kinOrtho(r: Mat3d) -> Mat3d {
+    let x: Vec3d = vnorm(vec(r.a, r.b, r.c))
+    let y0: Vec3d = vec(r.d, r.e, r.f)
+    let y: Vec3d = vnorm(vsub(y0, vscale(x, vdot(x, y0))))
+    let z: Vec3d = vcross(x, y)
+    return Mat3d { a: x.x, b: x.y, c: x.z, d: y.x, e: y.y, f: y.z, g: z.x, h: z.y, i: z.z }
+}
+
+# One distance row: residual |p - c| - len (negated into rhs) and its gradient with respect to
+# (dwc, dtheta).
+function kinDistRow(s: KinSpec, row: i32, p: Vec3d, wc: Vec3d, c: Vec3d, len: f64) -> void {
+    let dx: f64 = p.x - c.x
+    let dy: f64 = p.y - c.y
+    let dz: f64 = p.z - c.z
+    let d: f64 = sqrt(dx * dx + dy * dy + dz * dz)
+    let ux: f64 = dx / d
+    let uy: f64 = dy / d
+    let uz: f64 = dz / d
+    let rx: f64 = p.x - wc.x
+    let ry: f64 = p.y - wc.y
+    let rz: f64 = p.z - wc.z
+    let j: ptr<f64> = s.jac
+    j[row * 6] = ux
+    j[row * 6 + 1] = uy
+    j[row * 6 + 2] = uz
+    j[row * 6 + 3] = ry * uz - rz * uy
+    j[row * 6 + 4] = rz * ux - rx * uz
+    j[row * 6 + 5] = rx * uy - ry * ux
+    s.rhs[row] = -(d - len)
+}
+
+function kinLineRows(s: KinSpec, wc: Vec3d, r: Mat3d) -> void {
+    let pl: Vec3d = mvec(r, s.lStr)
+    let p: Vec3d = vadd(wc, pl)
+    let dw: Vec3d = mvec(r, s.lDir)
+    let v: Vec3d = vsub(s.strutTop, p)
+    let c: Vec3d = vcross(v, dw)
+    s.rhs[3] = -vdot(s.e1, c)
+    s.rhs[4] = -vdot(s.e2, c)
+    let j: ptr<f64> = s.jac
+    for k in 0 to 6 {
+        let mut b: Vec3d = vzero()
+        let kk: i32 = k % 3
+        if kk == 0 {
+            b = vec(1.0, 0.0, 0.0)
+        } elif kk == 1 {
+            b = vec(0.0, 1.0, 0.0)
+        } else {
+            b = vec(0.0, 0.0, 1.0)
+        }
+        let mut dc: Vec3d = vzero()
+        if k < 3 {
+            dc = vscale(vcross(b, dw), -1.0)
+        } else {
+            let dp: Vec3d = vcross(b, pl)
+            let dd: Vec3d = vcross(b, dw)
+            dc = vadd(vscale(vcross(dp, dw), -1.0), vcross(v, dd))
+        }
+        j[18 + k] = vdot(s.e1, dc)
+        j[24 + k] = vdot(s.e2, dc)
+    }
+}
+
+function kinAssemble(s: KinSpec, wc: Vec3d, r: Mat3d, travel: f64, rack: f64) -> void {
+    let j: ptr<f64> = s.jac
+    for i in 0 to 36 {
+        j[i] = 0.0
+    }
+    let lbj: Vec3d = vadd(wc, mvec(r, s.lLbj))
+    let tro: Vec3d = vadd(wc, mvec(r, s.lTro))
+    let tri: Vec3d = Vec3d { x: s.tri.x, y: s.tri.y, z: s.tri.z + s.rackZ * rack }
+    if s.topology == 1 {
+        kinDistRow(s, 0, lbj, wc, s.lf, s.dLf)
+        kinDistRow(s, 1, lbj, wc, s.lr, s.dLr)
+        kinDistRow(s, 2, tro, wc, tri, s.dTr)
+        kinLineRows(s, wc, r)
+    } else {
+        let ubj: Vec3d = vadd(wc, mvec(r, s.lUbj))
+        kinDistRow(s, 0, ubj, wc, s.uf, s.dUf)
+        kinDistRow(s, 1, ubj, wc, s.ur, s.dUr)
+        kinDistRow(s, 2, lbj, wc, s.lf, s.dLf)
+        kinDistRow(s, 3, lbj, wc, s.lr, s.dLr)
+        if s.topology == 2 {
+            let a: Vec3d = mvec(r, s.lSpin)
+            s.rhs[4] = -(a.x - s.lSpin.x)
+            j[28] = a.z
+            j[29] = -a.y
+        } else {
+            kinDistRow(s, 4, tro, wc, tri, s.dTr)
+        }
+    }
+    j[31] = 1.0
+    s.rhs[5] = -(wc.y - s.wc0.y - travel)
+}
+
+
+function kinResidualNorm(s: KinSpec) -> f64 {
+    let r: ptr<f64> = s.rhs
+    return sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3] + r[4] * r[4] + r[5] * r[5])
+}
+
+export function kinSolve(s: KinSpec, travel: f64, rack: f64, guess: KinPose) -> KinPose {
+    let mut wc: Vec3d = Vec3d { x: guess.wc.x, y: s.wc0.y + travel, z: guess.wc.z }
+    let mut r: Mat3d = guess.rot
+    let mut it: i32 = 0
+    let mut res: f64 = 1.0
+    let mut going: bool = true
+    while going {
+        kinAssemble(s, wc, r, travel, rack)
+        res = kinResidualNorm(s)
+        if res < 1.0e-13 or it >= 14 {
+            going = false
+        } else {
+            let sing: i32 = nmSolve(s.jac, s.rhs, 6)
+            if sing != 0 {
+                going = false
+                res = 1.0
+            } else {
+                let d: ptr<f64> = s.rhs
+                wc = Vec3d { x: wc.x + d[0], y: wc.y + d[1], z: wc.z + d[2] }
+                r = mmul(kinRotExp(Vec3d { x: d[3], y: d[4], z: d[5] }), r)
+                it = it + 1
+            }
+        }
+    }
+    return KinPose { wc: wc, rot: kinOrtho(r), travel: travel, rack: rack, residual: res, iterations: it, converged: res < 1.0e-11 }
+}
+
+# Solve from the design pose in steps of at most 15 mm of travel and 5 mm of rack, so the
+# result does not depend on a good initial guess.
+export function kinSolveFromDesign(s: KinSpec, travel: f64, rack: f64) -> KinPose {
+    let mut p: KinPose = kinPoseDesign(s)
+    let nq: i32 = (absd(travel) / 0.015) as i32 + 1
+    let nr: i32 = (absd(rack) / 0.005) as i32 + 1
+    for i in 1 to (nq + 1) {
+        p = kinSolve(s, travel * (i as f64) / (nq as f64), 0.0, p)
+    }
+    for i in 1 to (nr + 1) {
+        p = kinSolve(s, travel, rack * (i as f64) / (nr as f64), p)
+    }
+    return p
+}
+
+export function kinSpindle(s: KinSpec, pose: KinPose) -> Vec3d {
+    return mvec(pose.rot, s.lSpin)
+}
+
+export function kinUpperBall(s: KinSpec, pose: KinPose) -> Vec3d {
+    if s.topology == 1 {
+        return s.strutTop
+    }
+    return vadd(pose.wc, mvec(pose.rot, s.lUbj))
+}
+
+export function kinLowerBall(s: KinSpec, pose: KinPose) -> Vec3d {
+    return vadd(pose.wc, mvec(pose.rot, s.lLbj))
+}
+
+export function kinTieRodOuter(s: KinSpec, pose: KinPose) -> Vec3d {
+    return vadd(pose.wc, mvec(pose.rot, s.lTro))
+}
+
+export function kinCamber(s: KinSpec, pose: KinPose) -> f64 {
+    return -asin(clampd(kinSpindle(s, pose).y, -1.0, 1.0))
+}
+
+# Steer angle of the wheel plane about +y, positive left.
+export function kinSteerAngle(s: KinSpec, pose: KinPose) -> f64 {
+    let a: Vec3d = vscale(kinSpindle(s, pose), s.side)
+    return atan2(a.x, a.z)
+}
+
+export function kinToe(s: KinSpec, pose: KinPose) -> f64 {
+    return s.side * kinSteerAngle(s, pose)
+}
+
+# Contact patch: in the wheel plane below the wheel centre, rho under it vertically.
+export function kinContact(s: KinSpec, pose: KinPose) -> Vec3d {
+    let a: Vec3d = vscale(kinSpindle(s, pose), s.side)
+    let ex: Vec3d = vnorm(vcross(vec(0.0, 1.0, 0.0), a))
+    let er: Vec3d = vcross(a, ex)
+    return vsub(pose.wc, vscale(er, s.rho / er.y))
+}
+
+export function kinArbPoint(s: KinSpec, pose: KinPose) -> Vec3d {
+    return kinArmPoint(s.lf, s.lr, kinLowerBall(s, pose), s.arbLoc)
+}
+
+export function kinSpringPoint(s: KinSpec, pose: KinPose) -> Vec3d {
+    if s.springOnArm {
+        return kinArmPoint(s.lf, s.lr, kinLowerBall(s, pose), s.springLoc)
+    }
+    return vadd(pose.wc, mvec(pose.rot, s.lStr))
+}
+
+export function kinSpringLength(s: KinSpec, pose: KinPose) -> f64 {
+    return vlen(vsub(s.springTop, kinSpringPoint(s, pose)))
+}
+
+# Derivatives with respect to travel at fixed rack: J d = e5.
+export function kinJacobian(s: KinSpec, pose: KinPose) -> KinJac {
+    kinAssemble(s, pose.wc, pose.rot, pose.travel, pose.rack)
+    let d: ptr<f64> = s.rhs
+    for i in 0 to 6 {
+        d[i] = 0.0
+    }
+    d[5] = 1.0
+    nmSolve(s.jac, s.rhs, 6)
+    let dwc: Vec3d = Vec3d { x: d[0], y: d[1], z: d[2] }
+    let om: Vec3d = Vec3d { x: d[3], y: d[4], z: d[5] }
+    let lbj: Vec3d = kinLowerBall(s, pose)
+    let vL: Vec3d = vadd(dwc, vcross(om, vsub(lbj, pose.wc)))
+    let dArb: Vec3d = kinArmVelocity(s.lf, s.lr, lbj, vL, s.arbLoc)
+    let mut dP: Vec3d = vzero()
+    let mut p: Vec3d = vzero()
+    if s.springOnArm {
+        dP = kinArmVelocity(s.lf, s.lr, lbj, vL, s.springLoc)
+        p = kinArmPoint(s.lf, s.lr, lbj, s.springLoc)
+    } else {
+        p = vadd(pose.wc, mvec(pose.rot, s.lStr))
+        dP = vadd(dwc, vcross(om, vsub(p, pose.wc)))
+    }
+    let v: Vec3d = vsub(p, s.springTop)
+    let dLen: f64 = vdot(v, dP) / vlen(v)
+    return KinJac { dwc: dwc, omega: om, dLen: dLen, dArb: vadd(vzero(), dArb) }
+}
+
+# d(dwc/dq)/dq by central difference of the Jacobian over +-0.2 mm of travel. Needed for the
+# q-dot-squared acceleration of the wheel centre in the chassis frame.
+export function kinCurvature(s: KinSpec, pose: KinPose) -> Vec3d {
+    let h: f64 = 2.0e-4
+    let pp: KinPose = kinSolve(s, pose.travel + h, pose.rack, pose)
+    let jp: KinJac = kinJacobian(s, pp)
+    let pm: KinPose = kinSolve(s, pose.travel - h, pose.rack, pose)
+    let jm: KinJac = kinJacobian(s, pm)
+    return vscale(vsub(jp.dwc, jm.dwc), 0.5 / h)
+}
+
+# Steer angle per metre of rack at the pose, by central difference.
+export function kinSteerGain(s: KinSpec, pose: KinPose) -> f64 {
+    let h: f64 = 1.0e-4
+    let pp: KinPose = kinSolve(s, pose.travel, pose.rack + h, pose)
+    let pm: KinPose = kinSolve(s, pose.travel, pose.rack - h, pose)
+    return (kinSteerAngle(s, pp) - kinSteerAngle(s, pm)) / (2.0 * h)
+}
+
+struct KinInstant {
+    icY: f64,
+    icZ: f64,
+    rcHeight: f64,
+    vx: f64,
+    vy: f64
+}
+
+# Front-view instant centre and roll centre from the contact patch velocity per unit travel
+# (Milliken and Milliken, section 17.1 construction). rcHeight is above the contact patch.
+function kinFrontView(s: KinSpec, pose: KinPose, j: KinJac, cp: Vec3d) -> KinInstant {
+    let vcp: Vec3d = vadd(j.dwc, vcross(j.omega, vsub(cp, pose.wc)))
+    let mut icZ: f64 = 1.0e9
+    let mut icY: f64 = cp.y
+    if absd(j.omega.x) > 1.0e-9 {
+        icZ = cp.z + vcp.y / j.omega.x
+        icY = cp.y - vcp.z / j.omega.x
+    }
+    let rc: f64 = cp.z * vcp.z / vcp.y
+    return KinInstant { icY: icY, icZ: icZ, rcHeight: rc, vx: vcp.x, vy: vcp.y }
+}
+
+export function kinMetricsAt(s: KinSpec, pose: KinPose) -> KinMetrics {
+    let j: KinJac = kinJacobian(s, pose)
+    let cp: Vec3d = kinContact(s, pose)
+    let fv: KinInstant = kinFrontView(s, pose, j, cp)
+    # Steering axis from the lower to the upper ball joint.
+    let lo: Vec3d = kinLowerBall(s, pose)
+    let up: Vec3d = kinUpperBall(s, pose)
+    let k: Vec3d = vnorm(vsub(up, lo))
+    let kpi: f64 = atan2(-s.side * k.z, k.y)
+    let caster: f64 = atan2(-k.x, k.y)
+    let t: f64 = (cp.y - lo.y) / k.y
+    let g: Vec3d = vadd(lo, vscale(k, t))
+    let scrub: f64 = -s.side * (g.z - cp.z)
+    let trail: f64 = g.x - cp.x
+    # Side view.
+    let vcp: Vec3d = vadd(j.dwc, vcross(j.omega, vsub(cp, pose.wc)))
+    let mut icx: f64 = 1.0e9
+    let mut icy: f64 = cp.y
+    if absd(j.omega.z) > 1.0e-9 {
+        icx = cp.x - vcp.y / j.omega.z
+        icy = cp.y + vcp.x / j.omega.z
+    }
+    let tanRear: f64 = vcp.x / vcp.y
+    let wbh: f64 = s.wheelbase / s.cgHeight
+    # Finite differences over +-5 mm of travel.
+    let h: f64 = 0.005
+    let pp: KinPose = kinSolve(s, pose.travel + h, pose.rack, pose)
+    let pm: KinPose = kinSolve(s, pose.travel - h, pose.rack, pose)
+    let jp: KinJac = kinJacobian(s, pp)
+    let jm: KinJac = kinJacobian(s, pm)
+    let fp: KinInstant = kinFrontView(s, pp, jp, kinContact(s, pp))
+    let fm: KinInstant = kinFrontView(s, pm, jm, kinContact(s, pm))
+    let toeRate: f64 = (kinToe(s, pp) - kinToe(s, pm)) / (2.0 * h)
+    let camRate: f64 = (kinCamber(s, pp) - kinCamber(s, pm)) / (2.0 * h)
+    let rad: f64 = 57.29577951308232
+    return KinMetrics {
+        camber: kinCamber(s, pose) * rad, toe: kinToe(s, pose) * rad, steer: kinSteerAngle(s, pose) * rad,
+        caster: caster * rad, kpi: kpi * rad, scrub: scrub, trail: trail,
+        icFrontZ: fv.icZ, icFrontY: fv.icY, rcHeight: fv.rcHeight, rcY: cp.y + fv.rcHeight,
+        rcMigration: (fp.rcHeight - fm.rcHeight) / (2.0 * h),
+        icSideX: icx, icSideY: icy,
+        antiDive: tanRear * wbh * s.brakeShare * 100.0,
+        antiSquat: -tanRear * wbh * s.driveShare * 100.0,
+        motionRatio: -j.dLen, arbRatio: j.dArb.y,
+        bumpSteer: toeRate * rad, camberGain: camRate * rad,
+        steerRatio: kinSteerGain(s, pose) * rad,
+        contact: cp, springLength: kinSpringLength(s, pose)
+    }
+}
+
+export function kinMetrics(s: KinSpec, travel: f64, rack: f64) -> KinMetrics {
+    return kinMetricsAt(s, kinSolveFromDesign(s, travel, rack))
+}
+
+# Ackermann: for a left turn with inner angle psiIn and outer angle psiOut (radians, magnitudes),
+# the ideal pair satisfies cot(out) - cot(in) = track / wheelbase (Gillespie, section 6.2; Milliken
+# and Milliken, section 17). Returns the outer angle error psiOut - ideal, in radians.
+export function kinAckermannError(wheelbase: f64, track: f64, psiIn: f64, psiOut: f64) -> f64 {
+    let cotOut: f64 = 1.0 / tan(psiIn) + track / wheelbase
+    return psiOut - atan(1.0 / cotOut)
+}

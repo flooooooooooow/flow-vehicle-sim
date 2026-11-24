@@ -1,0 +1,30 @@
+# Cold start warm-up of the combustion engine cooling loop, CSV to standard output at 1 Hz.
+# Run: flow run examples/thermal/thermal_warmup_csv.flow > docs/media/thermal_warmup.csv
+# Scenario: 20 C start, 15 kW brake power at 2500 rpm, 25 m/s, indicated efficiency 0.38, friction torque 18 N m warm.
+# Columns: t_s, t_jacket_C, t_block_C, t_head_C, t_oil_C, thermostat_lift, radiator_duty_kW, fan_on, pump_kg_s, friction_scale, fuel_kW
+import thermal.engcool { EcParams, EcInputs, EcHeat, EcState, ec_params_default, ec_heat_split, ec_new, ec_step, ec_free, ec_coolant_temp, ec_oil_temp, ec_block_temp, ec_head_temp, ec_friction_scale }
+
+extern {
+    function printf(fmt: string, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, i: f64, j: f64, k: f64) -> i32
+}
+
+function main() -> i32 {
+    let mut p: EcParams = ec_params_default()
+    let mut s: EcState = ec_new(&p, 293.15)
+    println("t_s,t_jacket_C,t_block_C,t_head_C,t_oil_C,thermostat_lift,radiator_duty_kW,fan_on,pump_kg_s,friction_scale,fuel_kW")
+    let rpm: f64 = 2500.0
+    let brake: f64 = 15000.0
+    for i in 0 to 18000 {
+        let fs: f64 = ec_friction_scale(&p, ec_oil_temp(&s))
+        let fuel: f64 = (brake + 18.0 * fs * rpm * 0.10471975512) / 0.38
+        let h: EcHeat = ec_heat_split(&p, fuel, brake)
+        let inp: EcInputs = EcInputs { rpm: rpm, fuelPower: fuel, brakePower: brake, vehicleSpeed: 25.0, ambient: 293.15, underhood: 293.15, cabinAir: 293.15, blowerFlow: 0.05, heaterOpen: 0.0 }
+        ec_step(&s, &p, inp, h, 0.1)
+        if i % 10 == 9 {
+            printf("%.1f,%.3f,%.3f,%.3f,%.3f,%.4f,%.3f,%.0f,%.4f,%.4f,%.3f", ((i + 1) as f64) * 0.1, ec_coolant_temp(&s) - 273.15, ec_block_temp(&s) - 273.15, ec_head_temp(&s) - 273.15, ec_oil_temp(&s) - 273.15, s.lift, s.radDuty / 1000.0, s.fanOn as f64, s.mdotPump, fs, fuel / 1000.0)
+            println("")
+        }
+    }
+    ec_free(&s)
+    return 0
+}

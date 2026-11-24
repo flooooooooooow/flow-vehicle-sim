@@ -1,0 +1,170 @@
+# Field oriented control and the drive plant.
+#   1  current step response: rise time against 2.2 / alpha, steady state error, overshoot
+#   2  torque tracking at constant speed: delivered torque equals the formula with the achieved currents
+#   3  voltage saturation in field weakening with anti windup: voltage stays in the limit, currents reach the commands
+#   4  energy conservation across battery source, DC link, inverter, machine and load (linear machine)
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import electric.pmsm { PmParams, PmOp, pm_params_default, pm_solve, pm_torque, pm_r }
+import electric.inverter { InvParams, inv_params_default }
+import electric.foc { FocState, DpParams, foc_new, foc_update, dp_step, dp_deriv, dp_alloc_state, dp_alloc_scratch }
+
+extern {
+    function fabs(x: f64) -> f64
+}
+
+function plant_params(tw: f64, tm: f64) -> DpParams {
+    return DpParams { cDc: 800.0e-6, vb: 350.0, rb: 0.05, tl0: 0.0, tl1: 0.0, tw: tw, tm: tm }
+}
+
+# Run the closed loop for n periods of ts with held speed (speed state reset every step when hold is true).
+function test_step() -> void {
+    let mut p: PmParams = pm_params_default()
+    let mut inv: InvParams = inv_params_default()
+    let mut d: DpParams = plant_params(293.15, 293.15)
+    let x: ptr<f64> = dp_alloc_state()
+    let s: ptr<f64> = dp_alloc_scratch()
+    let ts: f64 = 1.0e-4
+    let alpha: f64 = 2.0 * 3.141592653589793 * 300.0
+    let mut c: FocState = foc_new(&p, 293.15, alpha)
+    let wm: f64 = 100.0
+    x[2] = wm
+    x[3] = 350.0
+    let mut t10: f64 = -1.0
+    let mut t90: f64 = -1.0
+    let mut peak: f64 = 0.0
+    let target: f64 = 150.0
+    for k in 0 to 4000 {
+        foc_update(&c, &p, 0.0, target, x[0], x[1], p.p * x[2], 293.15, x[3], ts)
+        dp_step(x, &p, &inv, &d, c.vdPending, c.vqPending, ts, s)
+        x[2] = wm
+        let t: f64 = ((k + 1) as f64) * ts
+        if t10 < 0.0 and x[1] >= 0.1 * target {
+            t10 = t
+        }
+        if t90 < 0.0 and x[1] >= 0.9 * target {
+            t90 = t
+        }
+        if x[1] > peak {
+            peak = x[1]
+        }
+    }
+    let rise: f64 = t90 - t10
+    tk_value("iq rise time 10 to 90 percent [ms]", rise * 1000.0)
+    tk_value("design 2.2 / alpha [ms]", 2.2 / alpha * 1000.0)
+    tk_value("iq overshoot [percent]", 100.0 * (peak / target - 1.0))
+    tk_value("iq final error [A]", x[1] - target)
+    tk_near("rise time against 2.2 / alpha (one period delay makes it a little longer)", rise, 2.2 / alpha, 0.25 * 2.2 / alpha)
+    tk_check("iq overshoot under 8 percent", peak < 1.08 * target)
+    tk_near("iq steady state error", x[1], target, 0.01)
+    tk_near("id steady state error", x[0], 0.0, 0.01)
+    # torque at the end against the formula with the achieved currents
+    tk_near("torque from the achieved currents", pm_torque(&p, x[0], x[1], 293.15), 1.5 * 4.0 * 0.08 * target, 0.01 * 1.5 * 4.0 * 0.08 * target)
+}
+
+function test_field_weakening() -> void {
+    let mut p: PmParams = pm_params_default()
+    let mut inv: InvParams = inv_params_default()
+    let mut d: DpParams = plant_params(293.15, 293.15)
+    let x: ptr<f64> = dp_alloc_state()
+    let s: ptr<f64> = dp_alloc_scratch()
+    let ts: f64 = 1.0e-4
+    let mut c: FocState = foc_new(&p, 293.15, 2.0 * 3.141592653589793 * 300.0)
+    let wm: f64 = 600.0
+    # 5 percent voltage reserve for the dynamics, as a drive would plan with
+    let op: PmOp = pm_solve(&p, 80.0, wm, 0.95 * 350.0, 293.15, 293.15)
+    tk_value("field weakening operating point id", op.id)
+    tk_value("field weakening operating point iq", op.iq)
+    x[2] = wm
+    x[3] = 350.0
+    # start from the zero current state at speed: the first voltage demand is above the limit
+    let vmax: f64 = x[3] / 1.7320508075688772
+    let mut ok: bool = true
+    let mut sat_seen: bool = false
+    for k in 0 to 12000 {
+        foc_update(&c, &p, op.id, op.iq, x[0], x[1], p.p * x[2], 293.15, x[3], ts)
+        let vm: f64 = sqrt(c.vdPending * c.vdPending + c.vqPending * c.vqPending)
+        if vm > x[3] / 1.7320508075688772 * (1.0 + 1.0e-9) {
+            ok = false
+        }
+        if c.saturated == 1 {
+            sat_seen = true
+        }
+        dp_step(x, &p, &inv, &d, c.vdPending, c.vqPending, ts, s)
+        x[2] = wm
+    }
+    tk_check("voltage vector stays inside the limit circle", ok)
+    tk_check("the limit was active during the transient", sat_seen)
+    tk_near("id reaches the command", x[0], op.id, 0.01 * fabs(op.id) + 0.1)
+    tk_near("iq reaches the command", x[1], op.iq, 0.01 * fabs(op.iq) + 0.1)
+    tk_value("final id error [A]", x[0] - op.id)
+    tk_value("final iq error [A]", x[1] - op.iq)
+}
+
+# Returns the energy residual relative to the source energy for control period ts.
+function energy_run(ts: f64, verbose: bool) -> f64 {
+    let mut p: PmParams = pm_params_default()
+    let mut inv: InvParams = inv_params_default()
+    let mut d: DpParams = plant_params(333.15, 333.15)
+    d.tl1 = 0.05
+    d.tl0 = 2.0
+    let x: ptr<f64> = dp_alloc_state()
+    let s: ptr<f64> = dp_alloc_scratch()
+    let mut c: FocState = foc_new(&p, 333.15, 2.0 * 3.141592653589793 * 300.0)
+    x[3] = 350.0
+    let e_cap0: f64 = 0.5 * d.cDc * x[3] * x[3]
+    let ekin0: f64 = 0.0
+    # torque command 120 N m for 1.5 s, then regenerative braking at -60 N m until the speed is low.
+    # The current command is refreshed every 10 ms from the MTPA and field weakening solver.
+    let mut op: PmOp = pm_solve(&p, 120.0, 1.0, 350.0, 333.15, 333.15)
+    let nsteps: i32 = (3.0 / ts + 0.5) as i32
+    let every: i32 = (0.01 / ts + 0.5) as i32
+    for k in 0 to nsteps {
+        let t: f64 = (k as f64) * ts
+        let wm: f64 = x[2]
+        if k % every == 0 {
+            let mut tq: f64 = 120.0
+            if t > 1.5 {
+                tq = -60.0
+                if wm < 30.0 {
+                    tq = 0.0
+                }
+            }
+            op = pm_solve(&p, tq, wm, 0.95 * x[3], 333.15, 333.15)
+        }
+        foc_update(&c, &p, op.id, op.iq, x[0], x[1], p.p * wm, 333.15, x[3], ts)
+        dp_step(x, &p, &inv, &d, c.vdPending, c.vqPending, ts, s)
+    }
+    let e_cap: f64 = 0.5 * d.cDc * x[3] * x[3] - e_cap0
+    let e_mag: f64 = 0.75 * (p.ld * x[0] * x[0] + p.lq * x[1] * x[1])
+    let e_kin: f64 = 0.5 * p.inertia * x[2] * x[2] - ekin0
+    let lhs: f64 = x[4]
+    let rhs: f64 = x[5] + x[6] + x[7] + x[8] + x[9] + e_cap + e_mag + e_kin
+    if verbose {
+        tk_value("final speed [rpm]", x[2] * 9.549296585513721)
+        tk_value("source energy into the DC link [kJ]", lhs / 1000.0)
+        tk_value("copper loss [kJ]", x[5] / 1000.0)
+        tk_value("iron loss [kJ]", x[6] / 1000.0)
+        tk_value("mechanical loss [kJ]", x[7] / 1000.0)
+        tk_value("inverter loss [kJ]", x[8] / 1000.0)
+        tk_value("load work [kJ]", x[9] / 1000.0)
+        tk_value("capacitor energy change [J]", e_cap)
+        tk_value("kinetic energy [kJ]", e_kin / 1000.0)
+    }
+    return (lhs - rhs) / lhs
+}
+
+function test_energy() -> void {
+    let r1: f64 = energy_run(1.0e-4, false)
+    let r2: f64 = energy_run(5.0e-5, true)
+    tk_value("relative energy residual, control period 100 us", r1)
+    tk_value("relative energy residual, control period 50 us", r2)
+    tk_check("energy residual under 1e-6 of the source energy at 50 us", fabs(r2) < 1.0e-6)
+    tk_check("residual falls by more than 16x when the period is halved (higher order than the explicit hold)", fabs(r1) > 16.0 * fabs(r2))
+}
+
+function main() -> i32 {
+    test_step()
+    test_field_weakening()
+    test_energy()
+    return tk_finish()
+}

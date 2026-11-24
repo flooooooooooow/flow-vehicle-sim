@@ -1,0 +1,221 @@
+# @module vehicle.presets
+# Example vehicles: a 1500 kg combustion saloon with a six-speed gearbox and a
+# 1550 kg electric car with a single-speed drive. Values are plausible round
+# numbers for a mid-size car. They are not data for a specific model.
+
+import herbie.engine { MappedEngineParameters, MappedEngineState }
+import herbie.maps { Table2D }
+import herbie.battery { BatteryParameters, BatteryState }
+import herbie.motors { DCMotorParameters, DCMotorState }
+import herbie.thermal { ThermalParameters, ThermalState }
+import vehicle.vmath { Mat3d, mdiag, minverse }
+import vehicle.tire { TireParams, roadTire }
+import vehicle.suspension { CornerSpec, restHubHeight }
+import vehicle.aero { AeroParams }
+import vehicle.brakes { BrakeParams }
+import vehicle.driveline { DrivelineParams, DrivelineState, drivelineRpm, gearRatio }
+import vehicle.vehicle { VehicleParams }
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+}
+
+export function engineTorqueMap() -> Table2D {
+    let xs: ptr<f64> = malloc(72) as ptr<f64>
+    let ys: ptr<f64> = malloc(40) as ptr<f64>
+    let vs: ptr<f64> = malloc(360) as ptr<f64>
+    let full: array<f64, 9> = [0.0, 150.0, 205.0, 245.0, 270.0, 285.0, 280.0, 255.0, 215.0]
+    for i in 0 to 9 {
+        xs[i] = 1000.0 * (i as f64)
+    }
+    for j in 0 to 5 {
+        ys[j] = 0.25 * (j as f64)
+    }
+    for i in 0 to 9 {
+        for j in 0 to 5 {
+            vs[i * 5 + j] = full[i] * ys[j]
+        }
+    }
+    return Table2D { xAxis: xs, yAxis: ys, values: vs, xCount: 9, yCount: 5 }
+}
+
+function gearbox() -> ptr<f64> {
+    let g: ptr<f64> = malloc(48) as ptr<f64>
+    g[0] = 3.6
+    g[1] = 2.2
+    g[2] = 1.5
+    g[3] = 1.14
+    g[4] = 0.9
+    g[5] = 0.75
+    return g
+}
+
+function frontCorner(sprung: f64) -> CornerSpec {
+    return CornerSpec {
+        sprungMass: sprung, unsprungMass: 40.0,
+        springRate: 24000.0, damperRate: 1800.0,
+        tireStiffness: 205000.0, tireDamping: 900.0,
+        bumpTravel: 0.09, reboundTravel: 0.11, stopRate: 150000.0,
+        hubToAttachment: 0.10, tireFreeRadius: 0.315
+    }
+}
+
+# The rear hub-to-attachment distance differs from the front by the difference
+# in rest hub height, so the chassis sits level.
+function rearCorner(sprung: f64, front: CornerSpec) -> CornerSpec {
+    let draft: CornerSpec = CornerSpec {
+        sprungMass: sprung, unsprungMass: 40.0,
+        springRate: 23500.0, damperRate: 1650.0,
+        tireStiffness: 205000.0, tireDamping: 900.0,
+        bumpTravel: 0.09, reboundTravel: 0.11, stopRate: 150000.0,
+        hubToAttachment: 0.10, tireFreeRadius: 0.315
+    }
+    return CornerSpec {
+        sprungMass: draft.sprungMass, unsprungMass: draft.unsprungMass,
+        springRate: draft.springRate, damperRate: draft.damperRate,
+        tireStiffness: draft.tireStiffness, tireDamping: draft.tireDamping,
+        bumpTravel: draft.bumpTravel, reboundTravel: draft.reboundTravel, stopRate: draft.stopRate,
+        hubToAttachment: front.hubToAttachment + restHubHeight(front) - restHubHeight(draft),
+        tireFreeRadius: draft.tireFreeRadius
+    }
+}
+
+function emptyDrive(kind: i32) -> DrivelineParams {
+    let engine: MappedEngineParameters = MappedEngineParameters {
+        crankInertia: 0.18, viscousFriction: 0.03, constantFrictionTorque: 12.0,
+        fuelLowerHeatingValue: 43.0e6, brakeThermalEfficiency: 0.32
+    }
+    let battery: BatteryParameters = BatteryParameters {
+        capacityAmpHours: 60.0, nominalVoltage: 355.0, openCircuitSlope: 60.0,
+        ohmicResistance: 0.045, polarizationResistance: 0.02, polarizationCapacitance: 1500.0
+    }
+    let motor: DCMotorParameters = DCMotorParameters {
+        resistance: 0.015, inductance: 0.0004, torqueConstant: 0.5, backEmfConstant: 0.5,
+        rotorInertia: 0.06, viscousDamping: 0.002
+    }
+    let bt: ThermalParameters = ThermalParameters {
+        mass: 300.0, specificHeatCapacity: 1000.0, heatTransferCoefficient: 8.0, exposedArea: 3.0
+    }
+    return DrivelineParams {
+        kind: kind, gearRatios: gearbox(), gearCount: 6, finalDrive: 3.9, efficiency: 0.92,
+        couplingDamping: 30.0, frontShare: 0.0,
+        engine: engine, torqueMap: engineTorqueMap(),
+        idleRpm: 900.0, redlineRpm: 7200.0, upshiftRpm: 6500.0, downshiftRpm: 2200.0,
+        shiftTime: 0.25, clutchCapacity: 450.0, tractionSlip: 0.12,
+        battery: battery, batteryThermal: bt, motor: motor,
+        maxCurrent: 600.0, maxElectricPower: 150000.0, currentGain: 0.5,
+        regenCurrent: 250.0, auxiliaryPower: 400.0
+    }
+}
+
+function electricDrive() -> DrivelineParams {
+    let d: DrivelineParams = emptyDrive(1)
+    return DrivelineParams {
+        kind: 1, gearRatios: d.gearRatios, gearCount: 1, finalDrive: 6.0, efficiency: 0.97,
+        couplingDamping: 15.0, frontShare: 0.0,
+        engine: d.engine, torqueMap: d.torqueMap,
+        idleRpm: 0.0, redlineRpm: 1.0e9, upshiftRpm: 1.0e9, downshiftRpm: 0.0,
+        shiftTime: 0.0, clutchCapacity: 1.0e9, tractionSlip: 0.12,
+        battery: d.battery, batteryThermal: d.batteryThermal, motor: d.motor,
+        maxCurrent: 600.0, maxElectricPower: 150000.0, currentGain: 0.5,
+        regenCurrent: 250.0, auxiliaryPower: 400.0
+    }
+}
+
+function baseCar(drive: DrivelineParams, sprungMass: f64) -> VehicleParams {
+    let a: f64 = 1.2
+    let b: f64 = 1.4
+    let l: f64 = a + b
+    let front: CornerSpec = frontCorner(sprungMass * b / l * 0.5)
+    let rear: CornerSpec = rearCorner(sprungMass * a / l * 0.5, front)
+    let inertia: Mat3d = mdiag(520.0, 2400.0, 2600.0)
+    return VehicleParams {
+        sprungMass: sprungMass,
+        inertia: inertia, inertiaInverse: minverse(inertia),
+        frontAxle: a, rearAxle: b, frontTrack: 1.55, rearTrack: 1.55,
+        attachHeight: -0.10,
+        front: front, rear: rear,
+        tire: roadTire(), wheelInertia: 1.2,
+        aero: AeroParams { airDensity: 1.225, dragArea: 0.644, downforceAreaFront: 0.0, downforceAreaRear: 0.0 },
+        brake: BrakeParams {
+            maxTorqueFront: 3000.0, maxTorqueRear: 1000.0,
+            fadeStartTemperature: 350.0, fadeRange: 300.0, minimumFade: 0.55, absSlip: 0.12
+        },
+        brakeThermal: ThermalParameters { mass: 8.0, specificHeatCapacity: 460.0, heatTransferCoefficient: 40.0, exposedArea: 0.25 },
+        maxSteer: 0.5, steerRate: 1.2,
+        drive: drive
+    }
+}
+
+# Combustion saloon: 1500 kg total, rear wheel drive.
+export function combustionCar() -> VehicleParams {
+    return baseCar(emptyDrive(0), 1340.0)
+}
+
+# Electric car: 1550 kg total, rear wheel drive.
+export function electricCar() -> VehicleParams {
+    return baseCar(electricDrive(), 1390.0)
+}
+
+export function combustionDriveState(p: DrivelineParams) -> DrivelineState {
+    return DrivelineState {
+        engine: MappedEngineState { angularVelocity: 94.2, cumulativeFuelKg: 0.0 },
+        gear: 1, shiftTimer: 0.0,
+        battery: BatteryState { stateOfCharge: 0.9, polarizationVoltage: 0.0 },
+        batteryTemperature: ThermalState { temperature: 25.0 },
+        motor: DCMotorState { current: 0.0, angle: 0.0, angularVelocity: 0.0 }
+    }
+}
+
+export function electricDriveState(p: DrivelineParams, soc: f64) -> DrivelineState {
+    return DrivelineState {
+        engine: MappedEngineState { angularVelocity: 0.0, cumulativeFuelKg: 0.0 },
+        gear: 1, shiftTimer: 0.0,
+        battery: BatteryState { stateOfCharge: soc, polarizationVoltage: 0.0 },
+        batteryTemperature: ThermalState { temperature: 25.0 },
+        motor: DCMotorState { current: 0.0, angle: 0.0, angularVelocity: 0.0 }
+    }
+}
+
+# Copies of a parameter set with one subsystem replaced.
+export function withTire(p: VehicleParams, tire: TireParams) -> VehicleParams {
+    return VehicleParams {
+        sprungMass: p.sprungMass, inertia: p.inertia, inertiaInverse: p.inertiaInverse,
+        frontAxle: p.frontAxle, rearAxle: p.rearAxle, frontTrack: p.frontTrack, rearTrack: p.rearTrack,
+        attachHeight: p.attachHeight, front: p.front, rear: p.rear,
+        tire: tire, wheelInertia: p.wheelInertia, aero: p.aero, brake: p.brake, brakeThermal: p.brakeThermal,
+        maxSteer: p.maxSteer, steerRate: p.steerRate, drive: p.drive
+    }
+}
+
+export function withAero(p: VehicleParams, aero: AeroParams) -> VehicleParams {
+    return VehicleParams {
+        sprungMass: p.sprungMass, inertia: p.inertia, inertiaInverse: p.inertiaInverse,
+        frontAxle: p.frontAxle, rearAxle: p.rearAxle, frontTrack: p.frontTrack, rearTrack: p.rearTrack,
+        attachHeight: p.attachHeight, front: p.front, rear: p.rear,
+        tire: p.tire, wheelInertia: p.wheelInertia, aero: aero, brake: p.brake, brakeThermal: p.brakeThermal,
+        maxSteer: p.maxSteer, steerRate: p.steerRate, drive: p.drive
+    }
+}
+
+export function withBrake(p: VehicleParams, brake: BrakeParams) -> VehicleParams {
+    return VehicleParams {
+        sprungMass: p.sprungMass, inertia: p.inertia, inertiaInverse: p.inertiaInverse,
+        frontAxle: p.frontAxle, rearAxle: p.rearAxle, frontTrack: p.frontTrack, rearTrack: p.rearTrack,
+        attachHeight: p.attachHeight, front: p.front, rear: p.rear,
+        tire: p.tire, wheelInertia: p.wheelInertia, aero: p.aero, brake: brake, brakeThermal: p.brakeThermal,
+        maxSteer: p.maxSteer, steerRate: p.steerRate, drive: p.drive
+    }
+}
+
+# Combustion drive state for a car already rolling at the given speed in the given gear, clutch locked.
+export function combustionDriveStateAt(p: DrivelineParams, gear: i32, speed: f64, wheelRadius: f64) -> DrivelineState {
+    let w: f64 = speed / wheelRadius * gearRatio(p, gear)
+    return DrivelineState {
+        engine: MappedEngineState { angularVelocity: w, cumulativeFuelKg: 0.0 },
+        gear: gear, shiftTimer: 0.0,
+        battery: BatteryState { stateOfCharge: 0.9, polarizationVoltage: 0.0 },
+        batteryTemperature: ThermalState { temperature: 25.0 },
+        motor: DCMotorState { current: 0.0, angle: 0.0, angularVelocity: 0.0 }
+    }
+}

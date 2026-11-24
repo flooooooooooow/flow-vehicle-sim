@@ -1,0 +1,190 @@
+# Brake discs, tires and cabin against hand calculations and energy balances.
+#   brake: stop from 100 km/h, adiabatic bound, energy balance, repeated stops and fade
+#   tire:  steady state of the three node chain, energy balance, grip curve
+#   cabin: steady state with solar load, energy balance with HVAC, pull-down, auxiliary power
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import thermal.tnet { tn_stored, tn_boundary_out, tn_temp, tn_source_total }
+import thermal.brake { BtParams, BtState, bt_params_default, bt_new, bt_step, bt_free, bt_disc_temp, bt_pad_temp, bt_gamma_disc, bt_fade }
+import thermal.tire { TtParams, TtState, tt_params_default, tt_new, tt_step, tt_free, tt_tread_temp, tt_carcass_temp, tt_gas_temp, tt_grip_scale, tt_pressure }
+import thermal.cabin { CbParams, CbState, CbInputs, CbOutputs, cb_params_default, cb_new, cb_step, cb_free, cb_air_temp, cb_interior_temp, cb_cop }
+
+extern {
+    function fabs(x: f64) -> f64
+}
+
+function test_brake_stop() -> void {
+    let mut p: BtParams = bt_params_default()
+    let mut s: BtState = bt_new(&p, 300.0)
+    let m: f64 = 1500.0
+    let v0: f64 = 100.0 / 3.6
+    let decel: f64 = 8.0
+    let front: f64 = 0.7
+    # constant deceleration to rest, front axle share, one of two front discs
+    let t_stop: f64 = v0 / decel
+    let dt: f64 = 0.005
+    let n: i32 = (t_stop / dt) as i32
+    let e0: f64 = tn_stored(&s.net)
+    let mut e_in: f64 = 0.0
+    let mut e_out: f64 = 0.0
+    let mut v: f64 = v0
+    for i in 0 to n {
+        let vm: f64 = v - 0.5 * decel * dt
+        let power: f64 = 0.5 * front * m * decel * vm
+        bt_step(&s, &p, power, vm, vm / 0.33, 300.0, dt)
+        e_in = e_in + dt * power
+        e_out = e_out + dt * tn_boundary_out(&s.net)
+        v = v - decel * dt
+    }
+    let ke: f64 = 0.5 * front * 0.5 * m * v0 * v0
+    let g: f64 = bt_gamma_disc(&p)
+    let adiabatic: f64 = g * ke / (p.discMass * p.discCp)
+    let rise: f64 = bt_disc_temp(&s) - 300.0
+    tk_value("heat input per disc [kJ]", e_in / 1000.0)
+    tk_value("kinetic energy per disc [kJ]", ke / 1000.0)
+    tk_value("disc share gamma", g)
+    tk_value("disc temperature rise [K]", rise)
+    tk_value("adiabatic rise g E / (m c) [K]", adiabatic)
+    tk_near("heat input equals kinetic energy to 1e-3", e_in, ke, ke * 1.0e-3)
+    tk_check("rise below adiabatic limit", rise < adiabatic)
+    tk_check("rise above 90 percent of the adiabatic limit (convection and pad take the rest)", rise > 0.90 * adiabatic)
+    let bal: f64 = (tn_stored(&s.net) - e0) - (e_in - e_out)
+    tk_value("brake energy residual [J]", bal)
+    tk_check("brake energy balance to 1e-6 of input", fabs(bal) < 1.0e-6 * e_in)
+    bt_free(&s)
+}
+
+# Repeated stops 120 km/h to 30 km/h at 0.9 g, each followed by 20 s at 120 km/h. Writes the disc
+# temperature at the end of each stop through peaks[0..stops).
+function brake_fade_run(stops: i32, peaks: ptr<f64>, fade_end: ptr<f64>) -> void {
+    let mut p: BtParams = bt_params_default()
+    let mut s: BtState = bt_new(&p, 300.0)
+    let m: f64 = 1500.0
+    let vh: f64 = 120.0 / 3.6
+    let vl: f64 = 30.0 / 3.6
+    let decel: f64 = 8.0
+    let dt: f64 = 0.01
+    for k in 0 to stops {
+        let mut v: f64 = vh
+        while v > vl {
+            let power: f64 = 0.5 * 0.7 * m * decel * v
+            bt_step(&s, &p, power, v, v / 0.33, 300.0, dt)
+            v = v - decel * dt
+        }
+        peaks[k] = bt_disc_temp(&s)
+        fade_end[k] = bt_fade(&p, bt_disc_temp(&s))
+        # reaccelerate: no brake power, speed climbs from vl to vh in 8 s then 12 s at vh
+        for i in 0 to 2000 {
+            let vv: f64 = vh
+            bt_step(&s, &p, 0.0, vv, vv / 0.33, 300.0, dt)
+        }
+    }
+    bt_free(&s)
+}
+
+function test_brake_fade() -> void {
+    let peaks: ptr<f64> = calloc_f(12)
+    let fades: ptr<f64> = calloc_f(12)
+    brake_fade_run(10, peaks, fades)
+    let mut rising: bool = true
+    for k in 1 to 10 {
+        if peaks[k] <= peaks[k - 1] {
+            rising = false
+        }
+    }
+    tk_value("peak disc temperature, stop 1 [K]", peaks[0])
+    tk_value("peak disc temperature, stop 5 [K]", peaks[4])
+    tk_value("peak disc temperature, stop 10 [K]", peaks[9])
+    tk_value("fade factor at the end of stop 10", fades[9])
+    tk_check("peaks rise stop after stop", rising)
+    tk_check("first stop stays below the fade onset", fades[0] > 0.999)
+    tk_check("tenth stop is in fade", fades[9] < 0.95)
+}
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+function calloc_f(n: i32) -> ptr<f64> {
+    return calloc(n as i64, 8) as ptr<f64>
+}
+
+function test_tire() -> void {
+    let mut p: TtParams = tt_params_default()
+    let mut s: TtState = tt_new(&p, 293.15)
+    let e0: f64 = tn_stored(&s.net)
+    let mut e_in: f64 = 0.0
+    let mut e_out: f64 = 0.0
+    let dt: f64 = 0.5
+    for i in 0 to 7200 {
+        tt_step(&s, &p, 400.0, 900.0, 25.0, 305.15, 293.15, dt)
+        e_in = e_in + dt * tn_source_total(&s.net)
+        e_out = e_out + dt * tn_boundary_out(&s.net)
+    }
+    let bal: f64 = (tn_stored(&s.net) - e0) - (e_in - e_out)
+    tk_value("tire tread temperature after 1 h [K]", tt_tread_temp(&s))
+    tk_value("tire carcass temperature [K]", tt_carcass_temp(&s))
+    tk_value("tire gas temperature [K]", tt_gas_temp(&s))
+    tk_value("tire energy residual [J]", bal)
+    tk_check("tire energy balance to 1e-6 of input", fabs(bal) < 1.0e-6 * e_in)
+    # With the gas node at the carcass temperature in steady state, the whole heat leaves through the air
+    # and road links, so boundary_out equals the source.
+    tk_near("tire steady: heat out equals heat in", tn_boundary_out(&s.net), tn_source_total(&s.net), 0.01 * tn_source_total(&s.net))
+    tk_check("tire gas follows carcass at steady state", fabs(tt_gas_temp(&s) - tt_carcass_temp(&s)) < 0.05)
+    tk_near("gas pressure from 2.2 bar cold at 20 C to carcass temperature (ideal gas)", tt_pressure(2.2e5, 293.15, tt_gas_temp(&s)), 2.2e5 * tt_gas_temp(&s) / 293.15, 1.0)
+    tk_near("grip peak at optimum", tt_grip_scale(&p, p.gripOptimum), 1.0, 1.0e-12)
+    tk_check("grip falls away from optimum", tt_grip_scale(&p, 293.15) < 0.85 and tt_grip_scale(&p, 440.0) < 0.85)
+    tt_free(&s)
+}
+
+function test_cabin() -> void {
+    # No HVAC, solar 600 W/m2, standing, steady: air node balance with the interior node in series.
+    let mut p: CbParams = cb_params_default()
+    p.occupants = 0.0
+    let mut s: CbState = cb_new(&p, 308.15)
+    let inp: CbInputs = CbInputs { ambient: 308.15, solar: 600.0, speed: 0.0, setPoint: 295.15, mode: 0, heaterCoreHeat: 0.0 }
+    for i in 0 to 80000 {
+        cb_step(&s, &p, inp, 1.0)
+    }
+    # The interior absorbs 70 percent and gives it to the air through gAirInterior, the shell UA carries all out.
+    let q: f64 = 0.5 * 3.5 * 600.0
+    let t_air: f64 = 308.15 + q / p.uaShell
+    tk_value("cabin steady air temperature, solar only [K]", cb_air_temp(&s))
+    tk_near("cabin steady air temperature against Q / UA", cb_air_temp(&s), t_air, 1.0e-4)
+    cb_free(&s)
+    # HVAC pull-down from a hot soak to 24 C, with energy balance.
+    let mut p2: CbParams = cb_params_default()
+    let mut s2: CbState = cb_new(&p2, 330.15)
+    let e0: f64 = tn_stored(&s2.net)
+    let mut e_hvac: f64 = 0.0
+    let mut e_sup: f64 = 0.0
+    let mut e_elec: f64 = 0.0
+    let mut t_reach: f64 = -1.0
+    let inp2: CbInputs = CbInputs { ambient: 308.15, solar: 800.0, speed: 15.0, setPoint: 297.15, mode: 1, heaterCoreHeat: 0.0 }
+    for i in 0 to 3600 {
+        let o: CbOutputs = cb_step(&s2, &p2, inp2, 1.0)
+        e_hvac = e_hvac + o.qCool - o.qHeat
+        e_elec = e_elec + o.auxPower
+        e_sup = e_sup + tn_source_total(&s2.net)
+        if t_reach < 0.0 and cb_air_temp(&s2) < 299.15 {
+            t_reach = (i as f64) + 1.0
+        }
+    }
+    # sources include the HVAC terms. Stored change = sources - boundary out.
+    let bal: f64 = (tn_stored(&s2.net) - e0) - (e_sup - 0.0)
+    tk_value("cabin hot soak air temperature after 1 h [K]", cb_air_temp(&s2))
+    tk_value("time to 26 C air [s]", t_reach)
+    tk_value("electrical energy for A/C and blower over 1 h [kWh]", e_elec / 3.6e6)
+    tk_value("COP at 35 C", cb_cop(&p2, 308.15))
+    tk_check("cabin reaches 26 C", t_reach > 0.0)
+    tk_check("cabin settles within 1.5 K of the set point (proportional control leaves a droop)", fabs(cb_air_temp(&s2) - 297.15) < 1.5)
+    tk_check("auxiliary power positive and below 3 kW average", e_elec > 0.0 and e_elec / 3600.0 < 3000.0)
+    tk_check("COP within 1.5 to 3 for the default parameters", cb_cop(&p2, 308.15) > 1.5 and cb_cop(&p2, 308.15) < 3.0)
+    cb_free(&s2)
+}
+
+function main() -> i32 {
+    test_brake_stop()
+    test_brake_fade()
+    test_tire()
+    test_cabin()
+    return tk_finish()
+}

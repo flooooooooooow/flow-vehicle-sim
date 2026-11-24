@@ -1,0 +1,396 @@
+# @module audio.aud_wg
+# One-dimensional acoustic network built from digital waveguides.
+#
+# Method. Plane waves in a duct of area S, gas density rho and sound speed c carry a pressure
+# wave p+ in the +x direction and p- in the -x direction. Pressure is p+ + p- and volume
+# velocity is Y (p+ - p-) with the admittance Y = S / (rho c). A duct section is a pair of delay
+# lines, one per direction, with a per-pass loss gain (Smith, Physical Audio Signal Processing,
+# digital waveguide models, chapters on lossy and fractional-delay waveguides). Fractional
+# delays use 4-point Lagrange interpolation (Smith, same source; Laakso and others 1996 for
+# the interpolator family). A delay must be at least 2 samples.
+#
+# Junctions. N ducts meeting at a point share one pressure p_J and conserve volume velocity
+# (Kinsler and Frey, chapter 10, the two conditions at a change of section, extended to N
+# ports; Munjal, Acoustics of Ducts and Mufflers, chapter 2):
+#     p_J = (2 sum Y_i a_i - h) / (sum Y_i + y0),     outgoing wave o_i = p_J - a_i,
+# where a_i is the wave arriving at port i. A lumped branch (Helmholtz resonator or a
+# perforated cavity) with admittance Y_b(s) = C s / (M C s^2 + R C s + 1) joins the junction. It is
+# discretised with the bilinear transform pre-warped at its resonance, Q_b[n] = y0 p_J[n] + h.
+# Series junction (two ports with a resistance R in series, used for the catalyst monolith and
+# the throttle): Q = 2 (a_1 - a_2) / (Z_1 + Z_2 + R), o_1 = a_1 - Z_1 Q, o_2 = a_2 + Z_2 Q.
+# Source end: a volume velocity Q injected into the duct, o = a + Q / Y. Closed end o = a, open
+# end o = -a, anechoic end o = 0.
+# Radiating end: unflanged pipe, Levine and Schwinger (Phys. Rev. 73, 383, 1948). At low ka the
+# end reflects with |R| = 1 - (ka)^2 / 2 and an end correction delta = 0.6133 a. The model
+# realises this with a digital one-pole low-pass whose magnitude matches |R| to second order in
+# ka, and an extra duct length on the duct that ends there that adds the rest of the phase
+# delay, 2 delta / c in total. The radiated pressure at distance r is
+# p = rho0 dQ/dt / (4 pi r) (Kinsler and Frey, simple source), evaluated at r = 1 m.
+#
+# Real-time rules: aud_net_new allocates. aud_net_step and the setters below use only the
+# arrays allocated there.
+
+import audio.aud_util { AUD_PI, aud_alloc, aud_alloc_i, aud_abs, aud_max, aud_min, aud_flush }
+import audio.aud_air { aud_alpha_wall }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const AUD_NB: i32 = 4096
+export const AUD_NBM: i32 = 4095
+export const AUD_MAXP: i32 = 8
+
+export const AUD_J_SCATTER: i32 = 0
+export const AUD_J_SERIES: i32 = 1
+export const AUD_J_SOURCE: i32 = 2
+export const AUD_J_CLOSED: i32 = 3
+export const AUD_J_OPEN: i32 = 4
+export const AUD_J_ANECHOIC: i32 = 5
+export const AUD_J_RADIATE: i32 = 6
+
+export struct AudNet {
+    fs: f64,
+    np: i32,
+    nj: i32,
+    n: i32,
+    # per pipe
+    len: ptr<f64>,
+    extra: ptr<f64>,
+    area: ptr<f64>,
+    cc: ptr<f64>,
+    rho: ptr<f64>,
+    yy: ptr<f64>,
+    mach: ptr<f64>,
+    gain: ptr<f64>,
+    lpb: ptr<f64>,
+    lpz: ptr<f64>,
+    d0f: ptr<i32>,
+    d0b: ptr<i32>,
+    cf: ptr<f64>,
+    cb: ptr<f64>,
+    bf: ptr<f64>,
+    bb: ptr<f64>,
+    arf: ptr<f64>,
+    arb: ptr<f64>,
+    injf: ptr<f64>,
+    injb: ptr<f64>,
+    # per junction
+    jk: ptr<i32>,
+    jn: ptr<i32>,
+    jpipe: ptr<i32>,
+    jend: ptr<i32>,
+    jq: ptr<f64>,
+    jlp: ptr<f64>,
+    jlpb: ptr<f64>,
+    jqprev: ptr<f64>,
+    jrad: ptr<f64>,
+    jout: ptr<f64>,
+    jqout: ptr<f64>,
+    # branch of a scatter junction: 0 b0, 1 b2, 2 a1, 3 a2, 4 p1, 5 p2, 6 q1, 7 q2, 8 on
+    jbr: ptr<f64>
+}
+
+export function aud_net_new(maxp: i32, maxj: i32, fs: f64) -> ptr<AudNet> {
+    let s: ptr<AudNet> = calloc(1, sizeof<AudNet>()) as ptr<AudNet>
+    s[0] = AudNet {
+        fs: fs, np: 0, nj: 0, n: 0,
+        len: aud_alloc(maxp), extra: aud_alloc(maxp), area: aud_alloc(maxp), cc: aud_alloc(maxp), rho: aud_alloc(maxp),
+        yy: aud_alloc(maxp), mach: aud_alloc(maxp), gain: aud_alloc(maxp), lpb: aud_alloc(maxp), lpz: aud_alloc(2 * maxp),
+        d0f: aud_alloc_i(maxp), d0b: aud_alloc_i(maxp), cf: aud_alloc(4 * maxp), cb: aud_alloc(4 * maxp),
+        bf: aud_alloc(maxp * AUD_NB), bb: aud_alloc(maxp * AUD_NB),
+        arf: aud_alloc(maxp), arb: aud_alloc(maxp), injf: aud_alloc(maxp), injb: aud_alloc(maxp),
+        jk: aud_alloc_i(maxj), jn: aud_alloc_i(maxj), jpipe: aud_alloc_i(maxj * AUD_MAXP), jend: aud_alloc_i(maxj * AUD_MAXP),
+        jq: aud_alloc(maxj), jlp: aud_alloc(maxj), jlpb: aud_alloc(maxj), jqprev: aud_alloc(maxj), jrad: aud_alloc(maxj),
+        jout: aud_alloc(maxj), jqout: aud_alloc(maxj), jbr: aud_alloc(9 * maxj)
+    }
+    return s
+}
+
+export function aud_net_free(s: ptr<AudNet>) -> void {
+    # Buffers are released by the process. The audio model builds networks once per run.
+}
+
+# Recompute the delay of one pipe, with interpolation weights, from its length, sound speed and
+# Mach number. Direction f runs from end A to end B.
+export function aud_net_update(s: ptr<AudNet>, i: i32) -> void {
+    let l: f64 = s.len[i] + s.extra[i]
+    let c: f64 = s.cc[i]
+    let m: f64 = s.mach[i]
+    let df: f64 = aud_max(2.0, l * s.fs / (c * (1.0 + m)))
+    let db: f64 = aud_max(2.0, l * s.fs / (c * (1.0 - m)))
+    let d0f: i32 = df as i32
+    let d0b: i32 = db as i32
+    let ff: f64 = 1.0 - (df - (d0f as f64))
+    let fb: f64 = 1.0 - (db - (d0b as f64))
+    s.d0f[i] = d0f
+    s.d0b[i] = d0b
+    s.cf[4 * i] = 0.0 - ff * (ff - 1.0) * (ff - 2.0) / 6.0
+    s.cf[4 * i + 1] = (ff + 1.0) * (ff - 1.0) * (ff - 2.0) / 2.0
+    s.cf[4 * i + 2] = 0.0 - (ff + 1.0) * ff * (ff - 2.0) / 2.0
+    s.cf[4 * i + 3] = (ff + 1.0) * ff * (ff - 1.0) / 6.0
+    s.cb[4 * i] = 0.0 - fb * (fb - 1.0) * (fb - 2.0) / 6.0
+    s.cb[4 * i + 1] = (fb + 1.0) * (fb - 1.0) * (fb - 2.0) / 2.0
+    s.cb[4 * i + 2] = 0.0 - (fb + 1.0) * fb * (fb - 2.0) / 2.0
+    s.cb[4 * i + 3] = (fb + 1.0) * fb * (fb - 1.0) / 6.0
+}
+
+# Set the gas state of a pipe: sound speed c (m/s) and density rho (kg/m^3). Updates the
+# admittance and the delays.
+export function aud_net_set_gas(s: ptr<AudNet>, i: i32, c: f64, rho: f64) -> void {
+    s.cc[i] = c
+    s.rho[i] = rho
+    s.yy[i] = s.area[i] / (rho * c)
+    aud_net_update(s, i)
+}
+
+# Add a pipe: length m, area m^2, sound speed, density. Returns its index.
+export function aud_net_add_pipe(s: ptr<AudNet>, len: f64, area: f64, c: f64, rho: f64) -> i32 {
+    let i: i32 = s.np
+    s.np = i + 1
+    s.len[i] = len
+    s.extra[i] = 0.0
+    s.area[i] = area
+    s.mach[i] = 0.0
+    s.gain[i] = 1.0
+    s.lpb[i] = 0.0
+    aud_net_set_gas(s, i, c, rho)
+    return i
+}
+
+# Loss per pass in Np/m (amplitude factor exp(-alpha L) over the physical length).
+export function aud_net_set_alpha(s: ptr<AudNet>, i: i32, alpha: f64) -> void {
+    s.gain[i] = exp(0.0 - alpha * s.len[i])
+}
+
+# Optional one-pole low-pass in the loss path of a pipe (coefficient b in [0, 1), pole at b).
+export function aud_net_set_lowpass(s: ptr<AudNet>, i: i32, b: f64) -> void {
+    s.lpb[i] = b
+}
+
+# Mean-flow Mach number, positive from end A to end B. Convection option: waves travel at
+# c (1 + M) downstream and c (1 - M) upstream. No other flow effect is modelled.
+export function aud_net_set_mach(s: ptr<AudNet>, i: i32, m: f64) -> void {
+    s.mach[i] = m
+    aud_net_update(s, i)
+}
+
+export function aud_net_add_junction(s: ptr<AudNet>, kind: i32) -> i32 {
+    let j: i32 = s.nj
+    s.nj = j + 1
+    s.jk[j] = kind
+    s.jn[j] = 0
+    return j
+}
+
+# Connect end e (0 = A, 1 = B) of pipe i to junction j.
+export function aud_net_connect(s: ptr<AudNet>, j: i32, i: i32, e: i32) -> void {
+    let k: i32 = s.jn[j]
+    s.jpipe[j * AUD_MAXP + k] = i
+    s.jend[j * AUD_MAXP + k] = e
+    s.jn[j] = k + 1
+}
+
+# Radiating end: the pipe's extra length and the junction low-pass follow from the radius a and
+# sound speed c (see the header). Call again when c changes.
+export function aud_net_set_radiator(s: ptr<AudNet>, j: i32, a: f64, c: f64, ideal: bool) -> void {
+    let i: i32 = s.jpipe[j * AUD_MAXP]
+    if ideal {
+        s.jlpb[j] = 0.0
+        return
+    }
+    # tau: a / c in samples. A digital one-pole (1 - b) / (1 - b z^-1) has |H|^2 = 1 / (1 + w^2
+    # b / (1 - b)^2) to second order, so b / (1 - b)^2 = tau^2 matches |R| = 1 - (ka)^2 / 2.
+    # Its low-frequency delay is b / (1 - b). The rest of the end phase delay 2 delta / c (delta =
+    # 0.6133 a) is added as length on the pipe, half on each pass.
+    let tau: f64 = a * s.fs / c
+    let t2: f64 = tau * tau
+    let b: f64 = ((2.0 * t2 + 1.0) - sqrt(4.0 * t2 + 1.0)) / (2.0 * t2)
+    let td: f64 = b / (1.0 - b)
+    s.jlpb[j] = b
+    let extra_samples: f64 = (2.0 * 0.6133 * tau - td) / 2.0
+    s.extra[i] = aud_max(0.0, extra_samples) * c / s.fs
+    aud_net_update(s, i)
+}
+
+# Lumped branch on a scatter junction: acoustic mass M (kg/m^4), compliance C (m^5/N), resistance
+# R (Pa s/m^3), resonance f0 (Hz) for the bilinear pre-warp. Q_b = Y_b p.
+export function aud_net_set_branch(s: ptr<AudNet>, j: i32, m: f64, c: f64, r: f64) -> void {
+    let w0: f64 = 1.0 / sqrt(m * c)
+    let k: f64 = w0 / tan(w0 / (2.0 * s.fs))
+    let a0: f64 = m * c * k * k + r * c * k + 1.0
+    let a1: f64 = 0.0 - 2.0 * m * c * k * k + 2.0
+    let a2: f64 = m * c * k * k - r * c * k + 1.0
+    let b0: f64 = c * k / a0
+    s.jbr[9 * j] = b0
+    s.jbr[9 * j + 1] = 0.0 - b0
+    s.jbr[9 * j + 2] = a1 / a0
+    s.jbr[9 * j + 3] = a2 / a0
+    s.jbr[9 * j + 8] = 1.0
+}
+
+export function aud_net_set_flow(s: ptr<AudNet>, j: i32, q: f64) -> void {
+    s.jq[j] = q
+}
+
+function aud_rd(buf: ptr<f64>, base: i32, n: i32, d0: i32, h: ptr<f64>, hi: i32) -> f64 {
+    let k: i32 = n - d0 - 1
+    let b: i32 = base
+    return h[hi] * buf[b + ((k - 1) & AUD_NBM)] + h[hi + 1] * buf[b + (k & AUD_NBM)] + h[hi + 2] * buf[b + ((k + 1) & AUD_NBM)] + h[hi + 3] * buf[b + ((k + 2) & AUD_NBM)]
+}
+
+# Advance the network one sample.
+@lifetime(callback)
+export function aud_net_step(s: ptr<AudNet>) -> void {
+    let n: i32 = s.n
+    let np: i32 = s.np
+    for i in 0 to np {
+        let base: i32 = i * AUD_NB
+        let mut vf: f64 = aud_rd(s.bf, base, n, s.d0f[i], s.cf, 4 * i) * s.gain[i]
+        let mut vb: f64 = aud_rd(s.bb, base, n, s.d0b[i], s.cb, 4 * i) * s.gain[i]
+        let b: f64 = s.lpb[i]
+        if b > 0.0 {
+            let zf: f64 = s.lpz[2 * i] + (1.0 - b) * (vf - s.lpz[2 * i])
+            let zb: f64 = s.lpz[2 * i + 1] + (1.0 - b) * (vb - s.lpz[2 * i + 1])
+            s.lpz[2 * i] = zf
+            s.lpz[2 * i + 1] = zb
+            vf = zf
+            vb = zb
+        }
+        s.arf[i] = vf
+        s.arb[i] = vb
+    }
+    for j in 0 to s.nj {
+        let kind: i32 = s.jk[j]
+        let np_j: i32 = s.jn[j]
+        let o: i32 = j * AUD_MAXP
+        if kind == AUD_J_SCATTER {
+            let mut sy: f64 = 0.0
+            let mut sya: f64 = 0.0
+            for k in 0 to np_j {
+                let i: i32 = s.jpipe[o + k]
+                let mut a: f64 = s.arb[i]
+                if s.jend[o + k] == 1 {
+                    a = s.arf[i]
+                }
+                sy = sy + s.yy[i]
+                sya = sya + s.yy[i] * a
+            }
+            let mut h: f64 = 0.0
+            let mut y0: f64 = 0.0
+            let br: i32 = 9 * j
+            if s.jbr[br + 8] > 0.5 {
+                h = s.jbr[br + 1] * s.jbr[br + 5] - s.jbr[br + 2] * s.jbr[br + 6] - s.jbr[br + 3] * s.jbr[br + 7]
+                y0 = s.jbr[br]
+            }
+            let pj: f64 = (2.0 * sya - h) / (sy + y0)
+            if s.jbr[br + 8] > 0.5 {
+                let q: f64 = aud_flush(y0 * pj + h)
+                s.jbr[br + 7] = s.jbr[br + 6]
+                s.jbr[br + 6] = q
+                s.jbr[br + 5] = s.jbr[br + 4]
+                s.jbr[br + 4] = pj
+            }
+            for k in 0 to np_j {
+                let i: i32 = s.jpipe[o + k]
+                if s.jend[o + k] == 1 {
+                    s.injb[i] = pj - s.arf[i]
+                } else {
+                    s.injf[i] = pj - s.arb[i]
+                }
+            }
+        } elif kind == AUD_J_SERIES {
+            let i1: i32 = s.jpipe[o]
+            let i2: i32 = s.jpipe[o + 1]
+            let mut a1: f64 = s.arb[i1]
+            if s.jend[o] == 1 {
+                a1 = s.arf[i1]
+            }
+            let mut a2: f64 = s.arb[i2]
+            if s.jend[o + 1] == 1 {
+                a2 = s.arf[i2]
+            }
+            let z1: f64 = 1.0 / s.yy[i1]
+            let z2: f64 = 1.0 / s.yy[i2]
+            let q: f64 = 2.0 * (a1 - a2) / (z1 + z2 + s.jq[j])
+            let o1: f64 = a1 - z1 * q
+            let o2: f64 = a2 + z2 * q
+            if s.jend[o] == 1 {
+                s.injb[i1] = o1
+            } else {
+                s.injf[i1] = o1
+            }
+            if s.jend[o + 1] == 1 {
+                s.injb[i2] = o2
+            } else {
+                s.injf[i2] = o2
+            }
+        } else {
+            let i: i32 = s.jpipe[o]
+            let mut a: f64 = s.arb[i]
+            let e1: bool = s.jend[o] == 1
+            if e1 {
+                a = s.arf[i]
+            }
+            let mut out: f64 = 0.0
+            if kind == AUD_J_SOURCE {
+                out = a + s.jq[j] / s.yy[i]
+            } elif kind == AUD_J_CLOSED {
+                out = a
+            } elif kind == AUD_J_OPEN {
+                out = 0.0 - a
+            } elif kind == AUD_J_RADIATE {
+                let b: f64 = s.jlpb[j]
+                if b > 0.0 {
+                    let z: f64 = s.jlp[j] + (1.0 - b) * (a - s.jlp[j])
+                    s.jlp[j] = z
+                    out = 0.0 - z
+                } else {
+                    out = 0.0 - a
+                }
+                let q: f64 = s.yy[i] * (a - out)
+                s.jqout[j] = q
+                s.jout[j] = s.jrad[j] * (q - s.jqprev[j]) * s.fs
+                s.jqprev[j] = q
+            }
+            if e1 {
+                s.injb[i] = out
+            } else {
+                s.injf[i] = out
+            }
+        }
+    }
+    for i in 0 to np {
+        let base: i32 = i * AUD_NB
+        s.bf[base + (n & AUD_NBM)] = aud_flush(s.injf[i])
+        s.bb[base + (n & AUD_NBM)] = aud_flush(s.injb[i])
+    }
+    s.n = n + 1
+}
+
+# Set the radiation constant of a radiating junction: rho0 / (4 pi r) times a solid-angle factor
+# (1 for a free-field monopole, 2 for a source on a rigid plane).
+export function aud_net_set_radiation(s: ptr<AudNet>, j: i32, rho0: f64, r: f64, factor: f64) -> void {
+    s.jrad[j] = factor * rho0 / (4.0 * AUD_PI * r)
+}
+
+# Total wave energy held in the delay lines, sum of Y (f^2 + b^2) over the samples in flight.
+# Exact for integer delays, approximate otherwise. Units are Pa^2 m^2 s/(kg/m^3 m/s)... a relative
+# measure for conservation tests.
+export function aud_net_energy(s: ptr<AudNet>) -> f64 {
+    let mut e: f64 = 0.0
+    for i in 0 to s.np {
+        let base: i32 = i * AUD_NB
+        let df: i32 = s.d0f[i] + 1
+        let db: i32 = s.d0b[i] + 1
+        for k in 1 to df {
+            let v: f64 = s.bf[base + ((s.n - k) & AUD_NBM)]
+            e = e + s.yy[i] * v * v
+        }
+        for k in 1 to db {
+            let v: f64 = s.bb[base + ((s.n - k) & AUD_NBM)]
+            e = e + s.yy[i] * v * v
+        }
+    }
+    return e
+}

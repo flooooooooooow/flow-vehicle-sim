@@ -1,0 +1,83 @@
+# Solver benchmarks: panels and unknowns solved per second for the dense LU, the vortex lattice and the
+# panel method. CPU seconds of one process, single thread, from clock(). Writes
+# examples/aero/data/aero_bench.csv and prints the same table.
+# Run from the repository root:  nice -n 10 flow run examples/aero/aero_bench.flow
+import aero.aero_solvers { aero_pi, aero_f64s, aero_csv_open, aero_csv_text, aero_csv_num, aero_csv_close, aero_line, aero_num, aero_clock, aero_lu_solve, AeroLoads, AeroLattice, aero_lat_new, aero_lat_add_trapezoid, aero_lat_pose, aero_lat_solve, aero_lat_loads, AeroMesh, aero_mesh_new, aero_mesh_finalize, aero_pan_solve, aero_pan_loads, aero_mesh_sphere }
+
+function line(f: ptr<void>, name: string, n: f64, sec: f64) -> void {
+    aero_csv_text(f, name)
+    aero_csv_text(f, ",")
+    aero_csv_num(f, n)
+    aero_csv_text(f, ",")
+    aero_csv_num(f, sec)
+    aero_csv_text(f, ",")
+    aero_csv_num(f, n / sec)
+    aero_csv_text(f, "\n")
+    aero_num(name, n)
+    aero_num("  seconds", sec)
+    aero_num("  unknowns per second", n / sec)
+}
+
+function main() -> i32 {
+    let f: ptr<void> = aero_csv_open("examples/aero/data/aero_bench.csv")
+    aero_csv_text(f, "case,unknowns,seconds,unknowns_per_second\n")
+    let sizes: ptr<f64> = aero_f64s(4)
+    sizes[0] = 250.0
+    sizes[1] = 500.0
+    sizes[2] = 1000.0
+    sizes[3] = 2000.0
+    for k in 0 to 4 {
+        let n: i32 = sizes[k] as i32
+        let a: ptr<f64> = aero_f64s(n * n)
+        let b: ptr<f64> = aero_f64s(n)
+        for i in 0 to n {
+            for j in 0 to n {
+                a[i * n + j] = 1.0 / (1.0 + ((i - j) as f64) * ((i - j) as f64)) + (if i == j { 3.0 } else { 0.0 })
+            }
+            b[i] = 1.0
+        }
+        let t0: f64 = aero_clock()
+        aero_lu_solve(n, a, b)
+        line(f, "dense LU", sizes[k], aero_clock() - t0)
+    }
+    # vortex lattice: panels = nc * ns, influence matrix built and solved, then forces
+    let nc: ptr<f64> = aero_f64s(4)
+    nc[0] = 8.0
+    nc[1] = 12.0
+    nc[2] = 16.0
+    nc[3] = 24.0
+    let ns: ptr<f64> = aero_f64s(4)
+    ns[0] = 30.0
+    ns[1] = 40.0
+    ns[2] = 60.0
+    ns[3] = 80.0
+    for k in 0 to 4 {
+        let c: i32 = nc[k] as i32
+        let s: i32 = ns[k] as i32
+        let t0: f64 = aero_clock()
+        let l: AeroLattice = aero_lat_new(c * s + 4, 2)
+        aero_lat_add_trapezoid(l, 8.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.4, 0.0, 1.0, c, s)
+        aero_lat_pose(l, 0.25, 0.0, 1.0, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0)
+        aero_lat_solve(l, 1)
+        let r: AeroLoads = aero_lat_loads(l, 1, 1.225, 30.0, 8.0, 1.0, 0.25, 0.0, 1.0)
+        line(f, "vortex lattice with ground images (solve and loads)", (c * s) as f64, aero_clock() - t0)
+    }
+    # panel method on spheres
+    let nl: ptr<f64> = aero_f64s(4)
+    nl[0] = 8.0
+    nl[1] = 16.0
+    nl[2] = 24.0
+    nl[3] = 32.0
+    for k in 0 to 4 {
+        let a: i32 = nl[k] as i32
+        let t0: f64 = aero_clock()
+        let m: AeroMesh = aero_mesh_new(2 * a * a * 2 + 8, 2 * a * a * 2 + 8, 1)
+        aero_mesh_sphere(m, 0.0, 0.0, 0.0, 1.0, a, 2 * a)
+        aero_mesh_finalize(m)
+        aero_pan_solve(m, 0)
+        let l: AeroLoads = aero_pan_loads(m, 0, 1.225, 30.0, aero_pi(), 1.0, 0.0, 0.0, 0.0)
+        line(f, "panel method sphere (mesh influence solve Cp)", (m.cnt[1]) as f64, aero_clock() - t0)
+    }
+    aero_csv_close(f)
+    return 0
+}

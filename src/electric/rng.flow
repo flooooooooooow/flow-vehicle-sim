@@ -1,0 +1,22 @@
+# @module electric.rng
+# Deterministic random numbers for cell variation and sensor noise. Prefix rn_.
+# 64 bit linear congruential generator (Knuth MMIX constants), the top 53 bits give a uniform
+# number in [0, 1). Normal numbers by the Box-Muller transform. One generator per program.
+
+let mut rn_state: i64 = 88172645463325252
+
+export function rn_seed(s: i64) -> void {
+    rn_state = s
+}
+
+export function rn_uniform() -> f64 {
+    rn_state = rn_state * 6364136223846793005 + 1442695040888963407
+    let hi: i64 = (rn_state >> 11) & 9007199254740991
+    return ((hi as f64) + 0.5) / 9007199254740992.0
+}
+
+export function rn_normal() -> f64 {
+    let u1: f64 = rn_uniform()
+    let u2: f64 = rn_uniform()
+    return sqrt(-2.0 * log(u1)) * cos(6.283185307179586 * u2)
+}

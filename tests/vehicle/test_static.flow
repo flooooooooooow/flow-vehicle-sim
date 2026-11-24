@@ -1,0 +1,146 @@
+# Static equilibrium, sag against m g / k, slope holding and determinism.
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, StepDiag, WheelDiag, vehicleStep, vehicleAtRest, getCorner, getWheelDiag, cornerSpec, cornerX, totalMass }
+import vehicle.presets { combustionCar, combustionDriveState, electricCar, electricDriveState }
+import vehicle.suspension { CornerSpec, CornerState, suspensionExtension, restHubHeight, springSag, staticTireLoad }
+import vehicle.terrain { Terrain, terrainPlane }
+import vehicle.vmath { Vec3d, Quatd, vec, qaxis, qrotate, vlen, absd }
+
+# Parking brake lightly applied so idle creep torque does not move the car.
+function idleInputs() -> VehicleInputs {
+    return VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.25, regen: 0.0, ambient: 20.0 }
+}
+
+function rollingInputs() -> VehicleInputs {
+    return VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.0, regen: 0.0, ambient: 20.0 }
+}
+
+function attachY(p: VehicleParams, s: VehicleState, i: i32) -> f64 {
+    let r: Vec3d = qrotate(s.orientation, vec(cornerX(p, i), p.attachHeight, 0.0))
+    return s.position.y + r.y
+}
+
+function main() -> i32 {
+    let p: VehicleParams = combustionCar()
+    let t: Terrain = terrainPlane(5000.0, 0.0, 0.0, 0.0)
+    let dt: f64 = 0.002
+    let rest: VehicleState = vehicleAtRest(p, 0.0, 0.0, 0.0, t, combustionDriveState(p.drive), 20.0)
+
+    # 1. Rest state is an equilibrium: no drift over 5 s.
+    let mut s: VehicleState = rest
+    for k in 0 to 2500 {
+        s = vehicleStep(s, p, idleInputs(), t, dt).state
+    }
+    let drift: f64 = absd(s.position.y - rest.position.y)
+    println("rest drift (m):")
+    println(drift)
+    if drift > 1.0e-4 or vlen(s.velocity) > 1.0e-3 {
+        println("FAIL rest is not an equilibrium")
+        return 1
+    }
+
+    # 2. Sag. Lift the chassis until every spring sits at its free length
+    # (extension = m g / k at each axle), then let it settle on its dampers.
+    let sagF: f64 = springSag(p.front)
+    let sagR: f64 = springSag(p.rear)
+    let wb: f64 = p.frontAxle + p.rearAxle
+    let sinTheta: f64 = (sagF - sagR) / wb
+    let ycg: f64 = rest.position.y + sagR + p.rearAxle * sinTheta
+    let theta: f64 = asin(sinTheta)
+    let lifted: VehicleState = VehicleState {
+        position: vec(0.0, ycg, 0.0), orientation: qaxis(vec(0.0, 0.0, 1.0), theta),
+        velocity: rest.velocity, angularVelocity: rest.angularVelocity, acceleration: rest.acceleration, steer: 0.0,
+        c0: rest.c0, c1: rest.c1, c2: rest.c2, c3: rest.c3, drive: rest.drive,
+        brake0: rest.brake0, brake1: rest.brake1, brake2: rest.brake2, brake3: rest.brake3
+    }
+    let ext0: f64 = suspensionExtension(p.front, attachY(p, lifted, 0), lifted.c0.hubHeight)
+    let ext2: f64 = suspensionExtension(p.rear, attachY(p, lifted, 2), lifted.c2.hubHeight)
+    println("initial extension front, rear (m):")
+    println(ext0)
+    println(ext2)
+    println("mg/k front, rear (m):")
+    println(sagF)
+    println(sagR)
+    s = lifted
+    let mut peakSag: f64 = 0.0
+    for k in 0 to 5000 {
+        s = vehicleStep(s, p, idleInputs(), t, dt).state
+        let e: f64 = ext0 - suspensionExtension(p.front, attachY(p, s, 0), s.c0.hubHeight)
+        if e > peakSag {
+            peakSag = e
+        }
+    }
+    let e0: f64 = suspensionExtension(p.front, attachY(p, s, 0), s.c0.hubHeight)
+    let e2: f64 = suspensionExtension(p.rear, attachY(p, s, 2), s.c2.hubHeight)
+    let settledSagF: f64 = ext0 - e0
+    let settledSagR: f64 = ext2 - e2
+    println("settled sag front, rear (m):")
+    println(settledSagF)
+    println(settledSagR)
+    println("peak front sag during settling (m):")
+    println(peakSag)
+    if absd(settledSagF - sagF) / sagF > 0.005 or absd(settledSagR - sagR) / sagR > 0.005 {
+        println("FAIL sag does not match m g / k")
+        return 2
+    }
+    if absd(s.position.y - rest.position.y) > 1.0e-3 {
+        println("FAIL did not return to the rest ride height")
+        return 3
+    }
+    # Tire loads sum to the vehicle weight.
+    let r: StepResult = vehicleStep(s, p, idleInputs(), t, dt)
+    let sum: f64 = getWheelDiag(r.diag, 0).normal + getWheelDiag(r.diag, 1).normal + getWheelDiag(r.diag, 2).normal + getWheelDiag(r.diag, 3).normal
+    let weight: f64 = totalMass(p) * 9.80665
+    println("sum of tire loads, weight (N):")
+    println(sum)
+    println(weight)
+    if absd(sum - weight) / weight > 0.002 {
+        println("FAIL tire loads do not sum to the weight")
+        return 4
+    }
+    let front: f64 = getWheelDiag(r.diag, 0).normal + getWheelDiag(r.diag, 1).normal
+    let expectedFront: f64 = 2.0 * staticTireLoad(p.front)
+    if absd(front - expectedFront) / expectedFront > 0.002 {
+        println("FAIL front axle load")
+        return 5
+    }
+
+    # 3. Parked on a 10 percent grade with the brake held: the car stays put.
+    let grade: Terrain = terrainPlane(5000.0, 0.10, 0.0, 0.0)
+    let pe: VehicleParams = electricCar()
+    let mut g: VehicleState = vehicleAtRest(pe, 0.0, 0.0, 0.0, grade, electricDriveState(pe.drive, 0.9), 20.0)
+    let held: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.3, regen: 0.0, ambient: 20.0 }
+    for k in 0 to 1500 {
+        g = vehicleStep(g, pe, held, grade, dt).state
+    }
+    let x0: f64 = g.position.x
+    for k in 0 to 1500 {
+        g = vehicleStep(g, pe, held, grade, dt).state
+    }
+    println("creep on grade over 3 s (m):")
+    println(g.position.x - x0)
+    # Slip-based tire forces let a held car creep: v = F v0 / C_kappa, about 4 mm/s on this grade.
+    if absd(g.position.x - x0) > 0.03 {
+        println("FAIL car creeps on a held grade")
+        return 6
+    }
+    # Released with the motor coasting (no creep torque): a = g (sin t - Crr cos t) / (1 + J / (M R^2)).
+    let free: VehicleInputs = rollingInputs()
+    let mut v: VehicleState = g
+    for k in 0 to 1000 {
+        v = vehicleStep(v, pe, free, grade, dt).state
+    }
+    let gradeAngle: f64 = atan(0.10)
+    let mass: f64 = totalMass(pe)
+    let rw: f64 = pe.tire.radius
+    let jeq: f64 = 4.0 * pe.wheelInertia + pe.drive.motor.rotorInertia * pe.drive.finalDrive * pe.drive.finalDrive
+    let accel: f64 = 9.80665 * (sin(gradeAngle) - pe.tire.rollingResistance * cos(gradeAngle)) / (1.0 + jeq / (mass * rw * rw))
+    println("downhill speed after 2 s, expected (m/s):")
+    println(-v.velocity.x)
+    println(accel * 2.0)
+    if absd(-v.velocity.x - accel * 2.0) / (accel * 2.0) > 0.06 {
+        println("FAIL downhill acceleration")
+        return 7
+    }
+    println("PASS static equilibrium, sag, grade")
+    return 0
+}

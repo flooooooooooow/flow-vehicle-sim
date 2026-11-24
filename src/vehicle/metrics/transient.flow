@@ -1,0 +1,557 @@
+# @module vehicle.metrics.transient
+# Transient handling maneuvers on vehicle.hifi and the linear bicycle model used as reference.
+#   trnStepSteer     ISO 7401 style step steer at constant speed.
+#   trnSineDwell     FMVSS 126 style sine with dwell.
+#   trnBode          yaw rate, lateral acceleration and roll rate over steering by lock-in.
+# Reference model (Gillespie, Fundamentals of Vehicle Dynamics, ch. 6; Milliken and Milliken, Race
+# Car Vehicle Dynamics, ch. 5): two degrees of freedom, sideslip beta and yaw rate r, linear
+# tires with axle cornering stiffness Cf, Cr, constant speed V:
+#   beta' = -(Cf + Cr)/(m V) beta + ((b Cr - a Cf)/(m V^2) - 1) r + Cf/(m V) delta
+#   r'    = (b Cr - a Cf)/Iz beta - (a^2 Cf + b^2 Cr)/(Iz V) r + a Cf/Iz delta
+# Steady state r/delta = V/(L + K V^2), K = (m/L)(b/Cf - a/Cr)... (Gillespie eq. 6.x form).
+# Cornering stiffnesses come from the MF 6.2 slope at the static wheel load (vehicle.mf62), with zero
+# camber and at the cold tire pressure. Names carry a trn prefix.
+
+import vehicle.vmath { Vec3d, vec, absd, maxd, mind, clampd }
+import vehicle.numeric { nmAlloc, nmFree, nmEigen }
+import vehicle.hifi { HvParams, HvState, HvInput, HvResult, hvStep, hvTotalMass }
+import vehicle.hifipreset { hpAtSpeed }
+import vehicle.roadsurface { RoadSurface }
+import vehicle.tiremodel { tmSlipStiffness, tmInit }
+import vehicle.mf62 { MfStiff }
+import vehicle.metrics.rig { rgInput, rgSpeedStep, rgSpeed, rgYawRate, rgLateralAccel, rgRoll, rgSideslip, rgHeading, rgWheelFromRoad, RgSpeed, RgPedals }
+import vehicle.vmath { mfromq, mvec, mtranspose }
+
+export struct TrnBike {
+    mass: f64,
+    iz: f64,
+    a: f64,
+    b: f64,
+    cf: f64,
+    cr: f64,
+    speed: f64
+}
+
+export function trnBike(p: HvParams, speed: f64) -> TrnBike {
+    let g: f64 = p.gravity
+    let a: f64 = p.k0.wc0.x
+    let b: f64 = -p.k2.wc0.x
+    let wb: f64 = a + b
+    let ms: f64 = p.sprungMass
+    let mu: f64 = p.unsprungMass
+    let fzF: f64 = 0.5 * ms * g * b / wb + mu * g
+    let fzR: f64 = 0.5 * ms * g * a / wb + mu * g
+    let ts: ptr<f64> = nmAlloc(1)
+    let st = tmInit(p.tire, 20.0, p.coldPressure)
+    let kf: MfStiff = tmSlipStiffness(p.tire, st, 0.0, fzF)
+    let kr: MfStiff = tmSlipStiffness(p.tire, st, 0.0, fzR)
+    let iz: f64 = p.inertia.e + 2.0 * mu * (a * a + 0.75 * 0.75 * 2.0) + 2.0 * mu * (b * b + 0.75 * 0.75 * 2.0)
+    return TrnBike { mass: ms + 4.0 * mu, iz: iz, a: a, b: b, cf: 2.0 * absd(kf.ky), cr: 2.0 * absd(kr.ky), speed: speed }
+}
+
+export function trnBikeUndersteer(k: TrnBike) -> f64 {
+    let l: f64 = k.a + k.b
+    return (k.mass / l) * (k.b / k.cf - k.a / k.cr) / 1.0
+}
+
+# Steady yaw rate per road wheel angle.
+export function trnBikeYawGain(k: TrnBike) -> f64 {
+    let l: f64 = k.a + k.b
+    return k.speed / (l + trnBikeUndersteer(k) * k.speed * k.speed)
+}
+
+# Fills the 2 x 2 state matrix (row-major) for state (beta, r).
+export function trnBikeMatrix(k: TrnBike, m: ptr<f64>) -> void {
+    let v: f64 = k.speed
+    m[0] = -(k.cf + k.cr) / (k.mass * v)
+    m[1] = (k.b * k.cr - k.a * k.cf) / (k.mass * v * v) - 1.0
+    m[2] = (k.b * k.cr - k.a * k.cf) / k.iz
+    m[3] = -(k.a * k.a * k.cf + k.b * k.b * k.cr) / (k.iz * v)
+}
+
+export struct TrnModes {
+    wn: f64,
+    zeta: f64,
+    real: bool
+}
+
+export function trnBikeModes(k: TrnBike) -> TrnModes {
+    let m: ptr<f64> = nmAlloc(4)
+    trnBikeMatrix(k, m)
+    let re: ptr<f64> = nmAlloc(2)
+    let im: ptr<f64> = nmAlloc(2)
+    nmEigen(m, 2, re, im)
+    let mag: f64 = sqrt(re[0] * re[0] + im[0] * im[0])
+    let cplx: bool = absd(im[0]) > 1.0e-9
+    let out: TrnModes = TrnModes { wn: mag, zeta: -re[0] / mag, real: not cplx }
+    nmFree(m)
+    nmFree(re)
+    nmFree(im)
+    return out
+}
+
+# Bicycle transfer function at frequency f (Hz): complex yaw rate per road wheel angle. Returns
+# magnitude, phase (rad), and writes lateral acceleration magnitude and phase to out[2], out[3].
+export function trnBikeFrequency(k: TrnBike, f: f64, out: ptr<f64>) -> void {
+    let w: f64 = 6.283185307179586 * f
+    let v: f64 = k.speed
+    let a11: f64 = -(k.cf + k.cr) / (k.mass * v)
+    let a12: f64 = (k.b * k.cr - k.a * k.cf) / (k.mass * v * v) - 1.0
+    let a21: f64 = (k.b * k.cr - k.a * k.cf) / k.iz
+    let a22: f64 = -(k.a * k.a * k.cf + k.b * k.b * k.cr) / (k.iz * v)
+    let b1: f64 = k.cf / (k.mass * v)
+    let b2: f64 = k.a * k.cf / k.iz
+    # (jw I - A) x = B: solve 2x2 complex by Cramer.
+    let m11r: f64 = -a11
+    let m11i: f64 = w
+    let m12r: f64 = -a12
+    let m21r: f64 = -a21
+    let m22r: f64 = -a22
+    let m22i: f64 = w
+    # det = m11 m22 - m12 m21
+    let detr: f64 = m11r * m22r - m11i * m22i - m12r * m21r
+    let deti: f64 = m11r * m22i + m11i * m22r
+    # r = (m11 b2 - m21 b1) / det
+    let nr: f64 = m11r * b2 - m21r * b1
+    let ni: f64 = m11i * b2
+    let d2: f64 = detr * detr + deti * deti
+    let rr: f64 = (nr * detr + ni * deti) / d2
+    let ri: f64 = (ni * detr - nr * deti) / d2
+    # beta = (b1 m22 - m12 b2) / det
+    let br: f64 = b1 * m22r - m12r * b2
+    let bi: f64 = b1 * m22i
+    let betar: f64 = (br * detr + bi * deti) / d2
+    let betai: f64 = (bi * detr - br * deti) / d2
+    out[0] = sqrt(rr * rr + ri * ri)
+    out[1] = atan2(ri, rr)
+    # ay = V (beta' + r) = V (jw beta + r)
+    let ayr: f64 = v * (-w * betai + rr)
+    let ayi: f64 = v * (w * betar + ri)
+    out[2] = sqrt(ayr * ayr + ayi * ayi)
+    out[3] = atan2(ayi, ayr)
+}
+
+# Integrate the bicycle with a sampled road wheel angle series delta[i] at spacing dt and write
+# yaw rate to r[i] and sideslip to beta[i].
+export function trnBikeRun(k: TrnBike, delta: ptr<f64>, n: i32, dt: f64, beta: ptr<f64>, r: ptr<f64>, ay: ptr<f64>) -> void {
+    let m: ptr<f64> = nmAlloc(4)
+    trnBikeMatrix(k, m)
+    let v: f64 = k.speed
+    let b1: f64 = k.cf / (k.mass * v)
+    let b2: f64 = k.a * k.cf / k.iz
+    let mut x0: f64 = 0.0
+    let mut x1: f64 = 0.0
+    let sub: i32 = 10
+    let h: f64 = dt / (sub as f64)
+    for i in 0 to n {
+        beta[i] = x0
+        r[i] = x1
+        ay[i] = v * (m[0] * x0 + m[1] * x1 + b1 * delta[i] + x1)
+        for j in 0 to sub {
+            let d0: f64 = m[0] * x0 + m[1] * x1 + b1 * delta[i]
+            let d1: f64 = m[2] * x0 + m[3] * x1 + b2 * delta[i]
+            x0 = x0 + h * d0
+            x1 = x1 + h * d1
+        }
+    }
+    nmFree(m)
+}
+
+# ---- Response metrics -------------------------------------------------------------------------
+
+export struct TrnResp {
+    steady: f64,
+    riseTime: f64,
+    peakTime: f64,
+    overshoot: f64,
+    settlingTime: f64,
+    responseTime: f64,
+    zeta: f64,
+    wn: f64
+}
+
+# Metrics of y(t) after a step that starts at index i0. The steady value is the mean over the last
+# second. Times are measured from the start of the steering ramp. Rise time is 10 to 90 percent,
+# response time is the first time y reaches 90 percent, settling is the last time outside +-5 percent.
+export function trnResponse(y: ptr<f64>, n: i32, dt: f64, i0: i32, tail: f64) -> TrnResp {
+    let nt: i32 = (tail / dt) as i32
+    let mut s: f64 = 0.0
+    for i in (n - nt) to n {
+        s = s + y[i]
+    }
+    let ss: f64 = s / (nt as f64)
+    let sg: f64 = if ss < 0.0 { -1.0 } else { 1.0 }
+    let mut t10: f64 = -1.0
+    let mut t90: f64 = -1.0
+    let mut peak: f64 = 0.0
+    let mut tp: f64 = 0.0
+    let mut tset: f64 = 0.0
+    for i in i0 to n {
+        let v: f64 = sg * y[i]
+        let t: f64 = ((i - i0) as f64) * dt
+        if t10 < 0.0 and v >= 0.1 * sg * ss {
+            t10 = t
+        }
+        if t90 < 0.0 and v >= 0.9 * sg * ss {
+            t90 = t
+        }
+        if v > peak {
+            peak = v
+            tp = t
+        }
+        if absd(y[i] - ss) > 0.05 * absd(ss) {
+            tset = t
+        }
+    }
+    let os: f64 = maxd(peak / (sg * ss) - 1.0, 0.0)
+    let mut zeta: f64 = 1.0
+    let mut wn: f64 = 0.0
+    if os > 1.0e-4 {
+        let l: f64 = log(os)
+        zeta = -l / sqrt(3.141592653589793 * 3.141592653589793 + l * l)
+        wn = 3.141592653589793 / (tp * sqrt(1.0 - zeta * zeta))
+    }
+    return TrnResp { steady: ss, riseTime: t90 - t10, peakTime: tp, overshoot: os, settlingTime: tset, responseTime: t90, zeta: zeta, wn: wn }
+}
+
+# ---- Step steer -------------------------------------------------------------------------------
+
+export struct TrnStep {
+    amplitude: f64,
+    yaw: TrnResp,
+    lat: TrnResp,
+    roll: f64,
+    sideslip: f64,
+    roadAngle: f64,
+    speedStart: f64,
+    speedEnd: f64,
+    bikeYaw: TrnResp,
+    bikeLat: TrnResp,
+    bikeGain: f64,
+    bikeModes: TrnModes,
+    simGain: f64,
+    simK: f64,
+    bikeK: f64
+}
+
+# Run the step. Speed is held by the PI speed controller of vehicle.metrics.rig through the whole
+# run, so the throttle is not frozen as ISO 7401 asks: it is trimmed to hold the speed, which on a
+# flat road moves it by a few percent when the steering step arrives. The steering wheel ramps from
+# zero to wheelAmp over rampTime starting at t0 = 1 s and then stays. Total run 7 s. When data is
+# not null it receives the time series (t, delta, yaw rate, ay, sideslip, roll) as 6 columns.
+export function trnStepSteer(p: HvParams, road: RoadSurface, speed: f64, gear: i32, wheelAmp: f64, rampTime: f64, dt: f64, data: ptr<f64>) -> TrnStep {
+    let n: i32 = (7.0 / dt) as i32
+    let i0: i32 = (1.0 / dt) as i32
+    let yaw: ptr<f64> = nmAlloc(n)
+    let lat: ptr<f64> = nmAlloc(n)
+    let del: ptr<f64> = nmAlloc(n)
+    let bet: ptr<f64> = nmAlloc(n)
+    let roll: ptr<f64> = nmAlloc(n)
+    let mut s: HvState = hpAtSpeed(p, 0.0, 0.0, 0.0, speed, gear, 20.0)
+    let mut ctl: RgSpeed = RgSpeed { integral: 0.0 }
+    let mut u: HvInput = rgInput()
+    u.absOn = 0
+    let v0: f64 = speed
+    let mut vEnd: f64 = 0.0
+    for i in 0 to n {
+        let t: f64 = ((i - i0) as f64) * dt
+        let pd: RgPedals = rgSpeedStep(ctl, speed, rgSpeed(s), dt)
+        ctl = pd.ctl
+        u.throttle = pd.throttle
+        u.brake = pd.brake
+        let mut th: f64 = 0.0
+        let mut thr: f64 = 0.0
+        if t > 0.0 {
+            th = wheelAmp * mind(t / rampTime, 1.0)
+            thr = if t < rampTime { wheelAmp / rampTime } else { 0.0 }
+        }
+        u.steerWheel = th
+        u.steerWheelRate = thr
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        yaw[i] = rgYawRate(s)
+        lat[i] = rgLateralAccel(s)
+        bet[i] = rgSideslip(s)
+        roll[i] = rgRoll(s)
+        del[i] = 0.5 * (r.diag.w0.steerAngle + r.diag.w1.steerAngle)
+        s = r.state
+    }
+    vEnd = rgSpeed(s)
+    let k: TrnBike = trnBike(p, speed)
+    let by: ptr<f64> = nmAlloc(n)
+    let bb: ptr<f64> = nmAlloc(n)
+    let ba: ptr<f64> = nmAlloc(n)
+    # Subtract the static toe and camber trim offset: the road angle before the step.
+    let mut d0: f64 = 0.0
+    for i in 0 to (i0 - 100) {
+        d0 = d0 + del[i]
+    }
+    d0 = d0 / ((i0 - 100) as f64)
+    for i in 0 to n {
+        del[i] = del[i] - d0
+    }
+    trnBikeRun(k, del, n, dt, bb, by, ba)
+    let ry: TrnResp = trnResponse(yaw, n, dt, i0, 1.0)
+    let rl: TrnResp = trnResponse(lat, n, dt, i0, 1.0)
+    let by_: TrnResp = trnResponse(by, n, dt, i0, 1.0)
+    let bl_: TrnResp = trnResponse(ba, n, dt, i0, 1.0)
+    let nt: i32 = (1.0 / dt) as i32
+    let mut sb: f64 = 0.0
+    let mut sr: f64 = 0.0
+    let mut sd: f64 = 0.0
+    for i in (n - nt) to n {
+        sb = sb + bet[i]
+        sr = sr + roll[i]
+        sd = sd + del[i]
+    }
+    let dss: f64 = sd / (nt as f64)
+    let l: f64 = k.a + k.b
+    # Understeer gradient implied by the measured steady state: delta = L r / V + K ay / g ... in rad per m/s^2.
+    let simK: f64 = (dss - l * ry.steady / speed) / (rl.steady + 1.0e-12)
+    if data != null {
+        for i in 0 to n {
+            data[i * 6] = ((i - i0) as f64) * dt
+            data[i * 6 + 1] = del[i]
+            data[i * 6 + 2] = yaw[i]
+            data[i * 6 + 3] = lat[i]
+            data[i * 6 + 4] = bet[i]
+            data[i * 6 + 5] = roll[i]
+        }
+    }
+    let out: TrnStep = TrnStep {
+        amplitude: wheelAmp, yaw: ry, lat: rl, roll: sr / (nt as f64), sideslip: sb / (nt as f64), roadAngle: dss,
+        speedStart: v0, speedEnd: vEnd, bikeYaw: by_, bikeLat: bl_, bikeGain: trnBikeYawGain(k),
+        bikeModes: trnBikeModes(k), simGain: ry.steady / dss, simK: simK, bikeK: trnBikeUndersteer(k) / (k.mass)
+    }
+    nmFree(yaw)
+    nmFree(lat)
+    nmFree(del)
+    nmFree(bet)
+    nmFree(roll)
+    nmFree(by)
+    nmFree(bb)
+    nmFree(ba)
+    return out
+}
+
+# Find the steering wheel amplitude that gives the target steady lateral acceleration by scaling
+# a small step (the response is close to linear below 3 m/s^2) and correcting once.
+export function trnFindAmplitude(p: HvParams, road: RoadSurface, speed: f64, gear: i32, target: f64, dt: f64) -> f64 {
+    let r1: TrnStep = trnStepSteer(p, road, speed, gear, 0.15, 0.15, dt, null)
+    let a1: f64 = 0.15 * target / r1.lat.steady
+    let r2: TrnStep = trnStepSteer(p, road, speed, gear, a1, 0.15, dt, null)
+    return a1 * target / r2.lat.steady
+}
+
+# ---- Sine with dwell ---------------------------------------------------------------------------
+
+export struct TrnSwd {
+    amplitude: f64,
+    peakYaw: f64,
+    ratio1: f64,
+    ratio175: f64,
+    disp107: f64,
+    maxAy: f64,
+    maxSideslip: f64,
+    speedEntry: f64,
+    cosTime: f64,
+    escActive: bool
+}
+
+# One sine-with-dwell run (NHTSA FMVSS 126, S5.5 and the NHTSA test procedure of 2006): steering
+#   delta(t) = A sin(2 pi f t) for 0 <= t <= 3/4 T   (T = 1/f, f = 0.7 Hz)
+#   delta = -A for the 500 ms dwell, then delta = A sin(2 pi f (t - 0.5)) until t = T + 0.5.
+# Completion of steering (COS) is at t = T + 0.5 = 1.929 s. The throttle is released at t = 0 (the
+# speed controller runs only before it). Yaw rate ratio is |r(COS + dtRatio)| / max |r| and the
+# lateral displacement is the displacement of the centre of mass perpendicular to the initial
+# heading (world X for a car started along +X) at 1.07 s after the start of steering. FMVSS limits: ratio <= 0.35 at 1.0 s and <= 0.20 at
+# 1.75 s, displacement >= 1.83 m.
+export function trnSineDwell(p: HvParams, road: RoadSurface, speed: f64, gear: i32, amp: f64, escOn: i32, dt: f64) -> TrnSwd {
+    let f: f64 = 0.7
+    let per: f64 = 1.0 / f
+    let tCos: f64 = per + 0.5
+    let nPre: i32 = (1.0 / dt) as i32
+    let nRun: i32 = ((tCos + 2.5) / dt) as i32
+    let mut s: HvState = hpAtSpeed(p, 0.0, 0.0, 0.0, speed, gear, 20.0)
+    let mut ctl: RgSpeed = RgSpeed { integral: 0.0 }
+    let mut u: HvInput = rgInput()
+    u.absOn = 1
+    u.escOn = escOn
+    for i in 0 to nPre {
+        let pd: RgPedals = rgSpeedStep(ctl, speed, rgSpeed(s), dt)
+        ctl = pd.ctl
+        u.throttle = pd.throttle
+        u.brake = pd.brake
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        s = r.state
+    }
+    u.throttle = 0.0
+    u.brake = 0.0
+    let z0: f64 = s.position.z
+    let x0: f64 = s.position.x
+    let h0: f64 = rgHeading(s)
+    let yaw: ptr<f64> = nmAlloc(nRun)
+    let mut maxAy: f64 = 0.0
+    let mut maxBeta: f64 = 0.0
+    let mut disp: f64 = 0.0
+    let mut esc: bool = false
+    let w: f64 = 6.283185307179586 * f
+    for i in 0 to nRun {
+        let t: f64 = (i as f64) * dt
+        let mut th: f64 = 0.0
+        let mut rate: f64 = 0.0
+        if t <= 0.75 * per {
+            th = amp * sin(w * t)
+            rate = amp * w * cos(w * t)
+        } elif t <= 0.75 * per + 0.5 {
+            th = -amp
+        } elif t <= tCos {
+            th = amp * sin(w * (t - 0.5))
+            rate = amp * w * cos(w * (t - 0.5))
+        }
+        u.steerWheel = th
+        u.steerWheelRate = rate
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        yaw[i] = rgYawRate(s)
+        maxAy = maxd(maxAy, absd(rgLateralAccel(s)))
+        maxBeta = maxd(maxBeta, absd(rgSideslip(s)))
+        if r.diag.brake.escActive == 1 {
+            esc = true
+        }
+        s = r.state
+        if absd(t - 1.07) < 0.5 * dt {
+            let dx: f64 = s.position.x - x0
+            let dz: f64 = s.position.z - z0
+            disp = absd(dz * cos(h0) - dx * sin(h0))
+        }
+    }
+    let mut pk: f64 = 0.0
+    for i in 0 to nRun {
+        pk = maxd(pk, absd(yaw[i]))
+    }
+    let i1: i32 = ((tCos + 1.0) / dt) as i32
+    let i2: i32 = ((tCos + 1.75) / dt) as i32
+    let out: TrnSwd = TrnSwd {
+        amplitude: amp, peakYaw: pk, ratio1: absd(yaw[i1]) / pk, ratio175: absd(yaw[i2]) / pk, disp107: disp,
+        maxAy: maxAy, maxSideslip: maxBeta, speedEntry: speed, cosTime: tCos, escActive: esc
+    }
+    nmFree(yaw)
+    return out
+}
+
+# Roll rate about the body forward axis (positive right side down).
+function trnRollRate(s: HvState) -> f64 {
+    return mvec(mtranspose(mfromq(s.orientation)), s.angularVelocity).x
+}
+
+# ---- Frequency response -----------------------------------------------------------------------
+
+export function trnBodeCount() -> i32 {
+    return 8
+}
+
+export function trnBodeFrequency(k: i32) -> f64 {
+    let f: array<f64, 8> = [0.1, 0.2, 0.4, 0.7, 1.0, 1.5, 2.0, 3.0]
+    return f[k]
+}
+
+export function trnBodeColumns() -> i32 {
+    return 11
+}
+
+export function trnBodeHeader() -> string {
+    return "freq_hz,yaw_gain_rads_per_rad,yaw_phase_rad,ay_gain_ms2_per_rad,ay_phase_rad,roll_rate_gain_rads_per_rad,roll_rate_phase_rad,bike_yaw_gain,bike_yaw_phase_rad,bike_ay_gain,bike_ay_phase_rad"
+}
+
+# Complex ratio of two sampled signals by lock-in over whole periods: writes magnitude and phase of
+# y/x at frequency f to out[0], out[1]. The window starts at index i0 and spans nper periods.
+function trnLockIn(x: ptr<f64>, y: ptr<f64>, i0: i32, n: i32, dt: f64, f: f64, out: ptr<f64>) -> void {
+    let w: f64 = 6.283185307179586 * f
+    let mut xc: f64 = 0.0
+    let mut xs: f64 = 0.0
+    let mut yc: f64 = 0.0
+    let mut ys: f64 = 0.0
+    for i in i0 to (i0 + n) {
+        let t: f64 = (i as f64) * dt
+        let c: f64 = cos(w * t)
+        let s: f64 = sin(w * t)
+        xc = xc + x[i] * c
+        xs = xs + x[i] * s
+        yc = yc + y[i] * c
+        ys = ys + y[i] * s
+    }
+    # x ~ Re(X e^{jwt}) with X = xc - j xs (up to a common factor).
+    let xr: f64 = xc
+    let xi: f64 = -xs
+    let yr: f64 = yc
+    let yi: f64 = -ys
+    let d: f64 = xr * xr + xi * xi
+    let qr: f64 = (yr * xr + yi * xi) / d
+    let qi: f64 = (yi * xr - yr * xi) / d
+    out[0] = sqrt(qr * qr + qi * qi)
+    out[1] = atan2(qi, qr)
+}
+
+# Sweep. roadAmp is the road wheel angle amplitude (rad). Each frequency runs 2 s of settling and
+# then whole periods covering at least 6 s (at least one period). Speed is held by the PI controller
+# throughout. out receives trnBodeColumns() values per frequency.
+export function trnBode(p: HvParams, road: RoadSurface, speed: f64, gear: i32, roadAmp: f64, dt: f64, out: ptr<f64>) -> void {
+    let k: TrnBike = trnBike(p, speed)
+    let amp: f64 = rgWheelFromRoad(p, roadAmp)
+    let tmp: ptr<f64> = nmAlloc(4)
+    for q in 0 to 8 {
+        let f: f64 = trnBodeFrequency(q)
+        let per: f64 = 1.0 / f
+        let mut np: i32 = (6.0 / per) as i32
+        if np < 1 {
+            np = 1
+        }
+        let tWin: f64 = (np as f64) * per
+        let n: i32 = ((2.0 + tWin) / dt) as i32 + 1
+        let i0: i32 = (2.0 / dt) as i32
+        let nw: i32 = (tWin / dt) as i32
+        let del: ptr<f64> = nmAlloc(n)
+        let yaw: ptr<f64> = nmAlloc(n)
+        let ay: ptr<f64> = nmAlloc(n)
+        let rr: ptr<f64> = nmAlloc(n)
+        let mut s: HvState = hpAtSpeed(p, 0.0, 0.0, 0.0, speed, gear, 20.0)
+        let mut ctl: RgSpeed = RgSpeed { integral: 0.0 }
+        let mut u: HvInput = rgInput()
+        u.absOn = 0
+        let w: f64 = 6.283185307179586 * f
+        for i in 0 to n {
+            let t: f64 = (i as f64) * dt
+            let pd: RgPedals = rgSpeedStep(ctl, speed, rgSpeed(s), dt)
+            ctl = pd.ctl
+            u.throttle = pd.throttle
+            u.brake = pd.brake
+            u.steerWheel = amp * sin(w * t)
+            u.steerWheelRate = amp * w * cos(w * t)
+            let r: HvResult = hvStep(s, p, u, road, dt)
+            del[i] = 0.5 * (r.diag.w0.steerAngle + r.diag.w1.steerAngle)
+            yaw[i] = rgYawRate(s)
+            ay[i] = rgLateralAccel(s)
+            rr[i] = trnRollRate(s)
+            s = r.state
+        }
+        let base: i32 = q * 11
+        out[base] = f
+        trnLockIn(del, yaw, i0, nw, dt, f, tmp)
+        out[base + 1] = tmp[0]
+        out[base + 2] = tmp[1]
+        trnLockIn(del, ay, i0, nw, dt, f, tmp)
+        out[base + 3] = tmp[0]
+        out[base + 4] = tmp[1]
+        trnLockIn(del, rr, i0, nw, dt, f, tmp)
+        out[base + 5] = tmp[0]
+        out[base + 6] = tmp[1]
+        trnBikeFrequency(k, f, tmp)
+        out[base + 7] = tmp[0]
+        out[base + 8] = tmp[1]
+        out[base + 9] = tmp[2]
+        out[base + 10] = tmp[3]
+        nmFree(del)
+        nmFree(yaw)
+        nmFree(ay)
+        nmFree(rr)
+    }
+}

@@ -1,0 +1,52 @@
+# Telemetry of the WLTC-like drive cycle through the electric powertrain.
+# Prints one CSV row per second to standard output (the model steps at 0.5 s, every second step is logged).
+# Run: flow run examples/thermal/elec_cycle_telemetry.flow > docs/media/elec_cycle.csv
+# Column schema is in docs/thermal-electric.md. Arguments are set by editing the configuration below:
+# ambient [K], initial SOC, cabin mode (0 off, 1 A/C and PTC), set point [K], solar [W/m2].
+import electric.pack { PkParams, pk_params_default }
+import electric.cycle { DcVehicle, DcConfig, DcSim, DcStep, dc_vehicle_default, dc_config_default, dc_new, dc_free, dc_step }
+
+extern {
+    function printf(fmt: string, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64) -> i32
+}
+
+function main() -> i32 {
+    let veh: DcVehicle = dc_vehicle_default()
+    let cfg: DcConfig = dc_config_default()
+    let pp: PkParams = pk_params_default(96, 2, 12)
+    let mut sim: DcSim = dc_new(veh, cfg, pp)
+    println("t_s,v_kmh,rpm,shaft_torque_Nm,p_dc_kW,p_aux_kW,p_term_kW,i_pack_A,v_pack_V,soc,t_cell_max_C,t_cell_min_C,t_coolant_C,t_winding_C,t_magnet_C,t_inverter_C,t_cabin_C,p_cu_kW,p_fe_kW,p_mech_kW,p_inv_kW,p_gear_kW,p_fric_kW,p_pack_heat_kW,drive_eta,limited")
+    for k in 0 to 3600 {
+        let s: DcStep = dc_step(&sim)
+        if k % 2 == 1 {
+            printf("%.0f,", s.t, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.2f,", s.v * 3.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.0f,", s.rpm, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.2f,", s.tShaft, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.3f,", s.pDc / 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.3f,", s.pAux / 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.3f,", s.pTerm / 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.2f,", s.iPack, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.2f,", s.vPack, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.5f,", s.soc, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.3f,", s.tCellMax - 273.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.3f,", s.tCellMin - 273.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.3f,", s.tCoolant - 273.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.3f,", s.tWinding - 273.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.3f,", s.tMagnet - 273.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.3f,", s.tInverter - 273.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.3f,", s.tCabin - 273.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.4f,", s.pCu / 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.4f,", s.pFe / 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.4f,", s.pMech / 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.4f,", s.pInv / 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.4f,", s.pGear / 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.4f,", s.pFric / 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.4f,", s.pPackHeat / 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            printf("%.4f,", s.eta, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            println(s.limited)
+        }
+    }
+    dc_free(&sim)
+    return 0
+}

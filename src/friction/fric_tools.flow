@@ -1,0 +1,35 @@
+# @module friction.fric_tools
+# Helpers for tests, figures and examples: run the wheel at constant kinematics to its steady state.
+
+import vehicle.tiremodel { tmEffectiveRadius }
+import friction.fric_model { FricParams, FricState, FricInput, FricOut, fric_init, fric_wheel }
+
+# Runs fric_wheel for `seconds` at fixed inputs from the cold state and returns the last output.
+export function fric_run_steady(p: FricParams, i: FricInput, dt: f64, seconds: f64) -> FricOut {
+    let mut s: FricState = fric_init(i.ambient)
+    let n: i32 = (seconds / dt) as i32
+    let mut out: FricOut = fric_wheel(p, s, i, dt)
+    s = out.state
+    for k in 0 to n {
+        out = fric_wheel(p, s, i, dt)
+        s = out.state
+    }
+    return out
+}
+
+# Input for a given forward speed, slip ratio and slip angle (rad) at the load fz. kappa < 0 is
+# braking. The spin speed is chosen so that kappa = -(vx - Re omega) / |vx| holds.
+export function fric_input_slip(p: FricParams, vx: f64, kappa: f64, alpha: f64, fz: f64, surface: i32) -> FricInput {
+    let re0: f64 = tmEffectiveRadius(p.tm, fz, vx / 0.304)
+    let mut omega: f64 = vx * (1.0 + kappa) / re0
+    # Re depends on omega a little: two fixed-point passes.
+    let re1: f64 = tmEffectiveRadius(p.tm, fz, omega)
+    omega = vx * (1.0 + kappa) / re1
+    let re2: f64 = tmEffectiveRadius(p.tm, fz, omega)
+    omega = vx * (1.0 + kappa) / re2
+    let vy: f64 = vx * tan(alpha)
+    return FricInput {
+        omega: omega, vx: vx, vy: vy, gamma: 0.0, fz: fz, mirror: 1.0, surface: surface, wetness: 0.0,
+        waterDepth: -1.0, pressure: 220000.0, ambient: 20.0, roadTemperature: 20.0, windSpeed: 0.0, tSurface: 40.0
+    }
+}

@@ -1,0 +1,90 @@
+# @module electric.est
+# State of charge and state of health estimators for one cell or one pack group. Prefix ekf_ and soh_.
+#
+# Coulomb counting: z' = z - I dt / (3600 Q).
+# Extended Kalman filter on the equivalent circuit of electric.cell (Plett, Extended Kalman filter
+# for battery management systems of LiPB-based HEV battery packs, J. Power Sources 134 (2004), and
+# Battery Management Systems vol 2 chapter 3). State x = [z, v1, v2].
+#   predict: z' = z - I dt / (3600 Q), v_k' = e_k v_k + (1 - e_k) I R_k, e_k = exp(-dt / tau_k)
+#            P' = F P F^T + Qn,   F = diag(1, e1, e2),  Qn = diag(qz, qv, qv)
+#   measure: y = U(z, T) - I R0 - v1 - v2,   H = [dU/dz, -1, -1]
+#            S = H P H^T + r,  K = P H^T / S,  x += K (V - y),  P -= K S K^T
+# The filter uses the nominal cell parameters (no knowledge of the cell's own capacity or
+# resistance scale) and the measured temperature. Hysteresis is not modelled in the filter.
+# P is stored as its six unique entries.
+#
+# SOH by capacity: Q_est = (charge passed between two SOC estimates) / (change in SOC estimate),
+# valid when the SOC change is large (at least 0.3) so that SOC noise is small against the span.
+
+import electric.cell { CellParams, cell_ocv, cell_docv_dsoc, cell_r0, cell_r1, cell_r2, cell_tau1, cell_tau2 }
+
+export struct EkfState {
+    z: f64,
+    v1: f64,
+    v2: f64,
+    p00: f64,
+    p01: f64,
+    p02: f64,
+    p11: f64,
+    p12: f64,
+    p22: f64
+}
+
+export struct EkfNoise {
+    qz: f64,
+    qv: f64,
+    r: f64
+}
+
+export function ekf_new(z0: f64, sigma_z: f64) -> EkfState {
+    return EkfState { z: z0, v1: 0.0, v2: 0.0, p00: sigma_z * sigma_z, p01: 0.0, p02: 0.0, p11: 1.0e-4, p12: 0.0, p22: 1.0e-4 }
+}
+
+# Default noise: sensor sigma 5 mV on voltage, process noise tuned once for the cell tests in
+# tests/electric/elec_est.flow (not tuned per test case).
+export function ekf_noise_default() -> EkfNoise {
+    return EkfNoise { qz: 1.0e-9, qv: 1.0e-8, r: 2.5e-5 }
+}
+
+export function ekf_step(f: ptr<EkfState>, p: ptr<CellParams>, n: EkfNoise, i_meas: f64, v_meas: f64, t_meas: f64, dt: f64) -> void {
+    let z: f64 = f.z
+    let e1: f64 = exp(-dt / cell_tau1(p, z))
+    let e2: f64 = exp(-dt / cell_tau2(p, z))
+    # predict
+    let zp: f64 = z - i_meas * dt / (3600.0 * p.q)
+    let v1p: f64 = e1 * f.v1 + (1.0 - e1) * i_meas * cell_r1(p, z, t_meas)
+    let v2p: f64 = e2 * f.v2 + (1.0 - e2) * i_meas * cell_r2(p, z, t_meas)
+    let p00: f64 = f.p00 + n.qz
+    let p01: f64 = e1 * f.p01
+    let p02: f64 = e2 * f.p02
+    let p11: f64 = e1 * e1 * f.p11 + n.qv
+    let p12: f64 = e1 * e2 * f.p12
+    let p22: f64 = e2 * e2 * f.p22 + n.qv
+    # measurement
+    let h0: f64 = cell_docv_dsoc(p, zp, t_meas)
+    let y: f64 = cell_ocv(p, zp, t_meas) - i_meas * cell_r0(p, zp, t_meas) - v1p - v2p
+    # P H^T with H = [h0, -1, -1]
+    let a0: f64 = p00 * h0 - p01 - p02
+    let a1: f64 = p01 * h0 - p11 - p12
+    let a2: f64 = p02 * h0 - p12 - p22
+    let s: f64 = h0 * a0 - a1 - a2 + n.r
+    let innov: f64 = v_meas - y
+    f.z = zp + a0 / s * innov
+    f.v1 = v1p + a1 / s * innov
+    f.v2 = v2p + a2 / s * innov
+    f.p00 = p00 - a0 * a0 / s
+    f.p01 = p01 - a0 * a1 / s
+    f.p02 = p02 - a0 * a2 / s
+    f.p11 = p11 - a1 * a1 / s
+    f.p12 = p12 - a1 * a2 / s
+    f.p22 = p22 - a2 * a2 / s
+}
+
+export function ekf_sigma_z(f: ptr<EkfState>) -> f64 {
+    return sqrt(f.p00)
+}
+
+export function soh_capacity(ah_passed: f64, z_start: f64, z_end: f64, q_nominal: f64) -> f64 {
+    let dz: f64 = z_start - z_end
+    return ah_passed / dz / q_nominal
+}

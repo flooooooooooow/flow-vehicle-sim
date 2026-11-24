@@ -1,0 +1,78 @@
+# Real-time factor of the audio render on this machine, in CPU seconds (clock()): seconds of audio
+# produced per second of processor time, for the inline four and the V6 in table mode, and for the
+# inline four and V6 in live mode (thermodynamic engine in the loop). Also the time of the slowest
+# block against the callback budget (block samples / 44100). No audio device is opened.
+# Usage (from the repository root): flow run examples/audio/audio_bench.flow
+import audio.aud_util { aud_alloc, aud_clock }
+import audio.aud_render { AudState, AudParams, aud_render_block }
+import audio.aud_live { AudLive, aud_live_new, aud_render_block_live }
+import audio.aud_harness { aud_load_state, aud_new_params }
+import audio.aud_spec { AUD_ENG_I4, AUD_ENG_I6, AUD_ENG_V6 }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function params(p: ptr<AudParams>, t: f64) -> void {
+    # triangle in engine speed between 800 and 6500 rpm with a 20 s period, throttle 0.3 to 1.0
+    let ph: f64 = t / 20.0
+    let fr: f64 = ph - floor(ph)
+    let mut tri: f64 = 2.0 * fr
+    if tri > 1.0 {
+        tri = 2.0 - tri
+    }
+    p.rpm = 800.0 + 5700.0 * tri
+    p.throttle = 0.3 + 0.7 * tri
+    p.speed = 3.0 + 27.0 * tri
+    p.box_ratio = 1.5
+    p.veh_x = 0.0 - 50.0 + 20.0 * t
+    p.veh_vx = 20.0
+    p.lis_y = 7.5
+    p.lis_z = 1.2
+    p.lis_yaw = -1.5707963
+}
+
+function bench(kind: i32, uneven: bool, blk: i32, secs: i32, live: bool, label: string) -> void {
+    let st: ptr<AudState> = aud_load_state(kind, uneven)
+    let p: ptr<AudParams> = aud_new_params()
+    let ol: ptr<f64> = aud_alloc(blk)
+    let or_: ptr<f64> = aud_alloc(blk)
+    let nb: i32 = secs * 44100 / blk
+    params(p, 0.0)
+    let mut lv: ptr<AudLive> = null
+    if live {
+        lv = aud_live_new(kind, p.rpm, p.throttle)
+    }
+    # warm-up block so that page faults and first-call costs do not count
+    aud_render_block(st, p, blk, ol, or_)
+    let mut worst: f64 = 0.0
+    let mut total: f64 = 0.0
+    for b in 0 to nb {
+        params(p, (b as f64) * (blk as f64) / 44100.0)
+        let t0: f64 = aud_clock()
+        if live {
+            aud_render_block_live(st, lv, p, blk, ol, or_)
+        } else {
+            aud_render_block(st, p, blk, ol, or_)
+        }
+        let dt: f64 = aud_clock() - t0
+        total = total + dt
+        if dt > worst {
+            worst = dt
+        }
+    }
+    let audio_s: f64 = (nb * blk) as f64 / 44100.0
+    let budget: f64 = (blk as f64) / 44100.0
+    printf("%s, %d-sample blocks: %.1f s of audio in %.3f s CPU, real-time factor %.1f; mean block %.3f ms, slowest block %.3f ms of a %.2f ms budget (%.1f percent)\n", label, blk, audio_s, total, audio_s / total, 1000.0 * total / (nb as f64), 1000.0 * worst, 1000.0 * budget, 100.0 * worst / budget)
+}
+
+function main() -> i32 {
+    bench(AUD_ENG_I4, false, 512, 60, false, "inline four, table mode")
+    bench(AUD_ENG_I4, false, 128, 60, false, "inline four, table mode")
+    bench(AUD_ENG_I6, false, 512, 60, false, "inline six, table mode")
+    bench(AUD_ENG_V6, false, 512, 60, false, "V6, table mode")
+    bench(AUD_ENG_V6, false, 128, 60, false, "V6, table mode")
+    bench(AUD_ENG_I4, false, 512, 10, true, "inline four, live mode")
+    bench(AUD_ENG_V6, false, 512, 10, true, "V6, live mode")
+    return 0
+}

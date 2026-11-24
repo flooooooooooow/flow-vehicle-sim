@@ -1,0 +1,10 @@
+flow_packages/
+flow.lock
+build/*
+!build/.gitkeep
+scratch/*
+!scratch/.gitkeep
+*.ppm
+*.o
+*.c
+.DS_Store

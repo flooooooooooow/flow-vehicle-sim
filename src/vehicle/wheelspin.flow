@@ -1,0 +1,33 @@
+# @module vehicle.wheelspin
+# Wheel spin update shared by both vehicle integrators.
+#
+# Wheel: I dw/dt = T_drive - R Fx - T_brake. The tire force is linearised about the
+# slip at the start of the step, including the change in ground speed over the step
+# (dv along the wheel direction), and the step is solved implicitly. That keeps a
+# stiff tire from reading a one-step lag in ground speed as slip. The brake then
+# removes spin up to its torque limit and never reverses it.
+
+import vehicle.vmath { maxd, mind }
+
+export struct WheelSpin {
+    spin: f64,
+    brakePower: f64
+}
+
+export function spinSolve(spin: f64, inertia: f64, radius: f64, driveTorque: f64, driveStiffness: f64,
+                          fx0: f64, fxSlope: f64, groundSpeed: f64, lowSpeed: f64, dv: f64,
+                          brakeLimit: f64, dt: f64) -> WheelSpin {
+    let vden: f64 = sqrt(groundSpeed * groundSpeed + lowSpeed * lowSpeed)
+    let c1: f64 = fxSlope / vden
+    let num: f64 = driveTorque - radius * fx0 + radius * c1 * dv
+    let den: f64 = inertia + dt * (radius * radius * c1 + driveStiffness)
+    let free: f64 = spin + dt * num / den
+    let drop: f64 = brakeLimit * dt / inertia
+    let mut out: f64 = free
+    if free > 0.0 {
+        out = maxd(0.0, free - drop)
+    } else {
+        out = mind(0.0, free + drop)
+    }
+    return WheelSpin { spin: out, brakePower: 0.5 * inertia * (free * free - out * out) / dt }
+}

@@ -1,0 +1,107 @@
+# @module engine.eng_spark
+# Spark timing from the model itself.
+#
+# The closed part of a cylinder cycle (IVC to EVO) is replayed from the trapped state recorded at
+# IVC with a different spark advance. The replay uses the same closed-cycle code as the engine,
+# in dual arithmetic, so one pass returns the indicated work and its exact derivative with
+# respect to spark advance.
+#
+# MBT (minimum advance for best torque) is the stationary point of the closed-cycle work. It is
+# found by Newton's method on dW/d(advance), with the second derivative taken from the dual
+# derivative at two nearby advances. The knock-limited advance is the largest advance whose
+# Livengood-Wu integral stays at or below 1 when the unburned zone is used up.
+
+import engine.eng_util { eng_abs, eng_max, eng_min, eng_clamp }
+import engine.eng_dual { EngD, eng_dc, eng_dvar }
+import engine.eng_params { EngParams }
+import engine.eng_gas { EngFluid }
+import engine.eng_geom { EngGeom }
+import engine.eng_cyl { EngCyl, EngCtx, eng_cyl_init, eng_cyl_close, eng_closed_step, eng_eta_c }
+import engine.eng_engine { EngSys, EngCycle, eng_run_steady, eng_run_cycle }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export struct EngReplay {
+    w: EngD,
+    knock: EngD,
+    p_max: f64,
+    q_ht: f64
+}
+
+# Replay the closed cycle of cylinder k with spark advance adv (degrees before TDC, as an
+# EngD so that a unit tangent can be seeded).
+export function eng_replay(s: ptr<EngSys>, k: i32, adv: EngD) -> EngReplay {
+    let e0: ptr<EngCyl> = s.cyl + k
+    let pr: EngParams = s.pr
+    let g: EngGeom = s.g
+    let fl: EngFluid = s.fl
+    let e: ptr<EngCyl> = calloc(1, sizeof<EngCyl>()) as ptr<EngCyl>
+    e[0] = eng_cyl_init(g, fl, e0.p_ivc, e0.t_ivc, 0.0)
+    e.mF = e0.mf_ivc
+    e.mB = e0.m_ivc - e0.mf_ivc
+    e.T = e0.t_ivc
+    e.p = e0.p_ivc
+    let ctx: EngCtx = EngCtx { p_i: pr.p_amb, t_i: pr.t_amb, yf_i: 1.0, p_e: pr.p_amb, t_e: pr.t_amb, yf_e: 0.0, adv: adv, t_cool: s.t_cool, omega: s.omega, pcc: pr.p_amb, fuel_on: s.fuel_on, eta_c: eng_eta_c(pr, s.phi) }
+    eng_cyl_close(e, g, fl, ctx, e0.th_ivc)
+    let n: i32 = ((e0.th_evo - e0.th_ivc) / pr.dtheta + 0.5) as i32
+    for i in 0 to n {
+        eng_closed_step(e, g, pr, fl, ctx, e0.th_ivc + pr.dtheta * (i as f64))
+    }
+    return EngReplay { w: e.wd, knock: e.knd, p_max: e.p_max, q_ht: e.qhd.v }
+}
+
+# Closed-cycle indicated work in J and its derivative in J per degree of advance.
+export function eng_work_gradient(s: ptr<EngSys>, k: i32, adv: f64) -> EngD {
+    let r: EngReplay = eng_replay(s, k, eng_dvar(adv))
+    return r.w
+}
+
+# MBT advance by Newton's method on the dual derivative. Returns the advance in degrees.
+export function eng_mbt(s: ptr<EngSys>, k: i32, start: f64) -> f64 {
+    let mut a: f64 = start
+    for it in 0 to 12 {
+        let w0: EngD = eng_work_gradient(s, k, a)
+        let wp: EngD = eng_work_gradient(s, k, a + 0.5)
+        let wm: EngD = eng_work_gradient(s, k, a - 0.5)
+        let h: f64 = (wp.d - wm.d) / 1.0
+        let mut dstep: f64 = 0.0
+        if h < -1.0e-6 {
+            dstep = 0.0 - w0.d / h
+        } else {
+            dstep = 2.0 * eng_clamp(w0.d, -1.0, 1.0)
+        }
+        dstep = eng_clamp(dstep, -8.0, 8.0)
+        a = eng_clamp(a + dstep, 0.0, 60.0)
+        if eng_abs(dstep) < 0.01 {
+            break
+        }
+    }
+    return a
+}
+
+# Largest advance with end-of-burn knock integral at most limit (1.0 is the Livengood-Wu
+# criterion). Bisection between 0 and 60 degrees.
+export function eng_knock_limit(s: ptr<EngSys>, k: i32, limit: f64) -> f64 {
+    let top: EngReplay = eng_replay(s, k, eng_dc(60.0))
+    if top.knock.v <= limit {
+        return 60.0
+    }
+    let bot: EngReplay = eng_replay(s, k, eng_dc(0.0))
+    if bot.knock.v > limit {
+        return 0.0
+    }
+    let mut lo: f64 = 0.0
+    let mut hi: f64 = 60.0
+    for it in 0 to 30 {
+        let mid: f64 = 0.5 * (lo + hi)
+        let r: EngReplay = eng_replay(s, k, eng_dc(mid))
+        if r.knock.v > limit {
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    return lo
+}

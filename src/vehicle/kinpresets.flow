@@ -1,0 +1,92 @@
+# @module vehicle.kinpresets
+# Hardpoint sets for the 1500 kg saloon of vehicle.presets (front axle 1.2 m ahead of the centre
+# of mass, rear axle 1.4 m behind it, track 1.55 m, tyre free radius 0.315 m). Chassis frame x forward, y up,
+# z right, origin at the centre of mass projection. The static ground plane is at y = -0.496 m
+# (rest centre of mass height of vehicle.restCgHeight), the wheel centres sit at y = -0.200 m
+# (front) and -0.198 m (rear), which is rest hub height 0.296 m and 0.298 m above ground.
+#
+# Every number here is an assumption. No hardpoints of a real car are used. The layout follows the
+# ranges in Milliken and Milliken, Race Car Vehicle Dynamics, ch. 17, and Gillespie, Fundamentals of
+# Vehicle Dynamics, ch. 7 and 8:
+#   upper arm shorter than lower arm (front view: 0.235 m against 0.295 m),
+#   kingpin inclination 8 to 12 degrees at the front, caster 3 to 5 degrees,
+#   scrub radius under 40 mm, roll centre 40 to 120 mm at the front and higher at the rear,
+#   tie rod inner point placed so the rod's front-view line passes through the instant centre of
+#   the wheel (the usual rule to avoid bump steer, Milliken ch. 17),
+#   front tie rod outer point 0.1 m behind the steering axis and 28.7 mm inboard of it, so the
+#   steering arm points at the rear axle centre (Ackermann rule, Gillespie ch. 6 and Milliken ch. 17).
+# The rear is a double wishbone with a fixed toe link. A multilink rear is approximated by it.
+# Brake and drive shares used for anti-dive and anti-squat: 75 percent of braking on the front axle
+# (the 3000 to 1000 N m disc torque ratio of vehicle.presets), all drive on the rear axle.
+#
+# Each function returns the corner on the given side: side = -1 left, +1 right.
+
+import vehicle.vmath { Vec3d, vec }
+import vehicle.kinematics { KinSpec, kinMakeSpec }
+
+# Front-view line intersection of the arms, then the tie rod inner height that puts the rod on the
+# line from the tie rod outer point to that instant centre.
+function kpTieInnerHeight(ubjY: f64, ubjZ: f64, upY: f64, upZ: f64, lbjY: f64, lbjZ: f64, loY: f64, loZ: f64,
+                          troY: f64, troZ: f64, triZ: f64) -> f64 {
+    let su: f64 = (upY - ubjY) / (upZ - ubjZ)
+    let sl: f64 = (loY - lbjY) / (loZ - lbjZ)
+    let z: f64 = (lbjY - ubjY + su * ubjZ - sl * lbjZ) / (su - sl)
+    let y: f64 = ubjY + su * (z - ubjZ)
+    return troY + (y - troY) * (troZ - triZ) / (troZ - z)
+}
+
+export function kpFrontDoubleWishbone(side: f64) -> KinSpec {
+    let triY: f64 = kpTieInnerHeight(-0.095, -0.675, -0.135, -0.440, -0.325, -0.715, -0.330, -0.420, -0.270, -0.677, -0.250)
+    return kinMakeSpec(0, side,
+        vec(1.300, -0.130, -0.440), vec(1.080, -0.140, -0.440), vec(1.188, -0.095, -0.675),
+        vec(1.380, -0.330, -0.420), vec(1.020, -0.330, -0.420), vec(1.205, -0.325, -0.715),
+        vec(1.100, triY, -0.250), vec(1.100, -0.270, -0.677), vec(1.200, -0.200, -0.775),
+        -0.6, 0.10,
+        vec(1.200, 0.300, -0.600), vec(1.200, 0.000, -0.700),
+        vec(1.200, 0.100, -0.500), vec(1.200, -0.328, -0.600), vec(1.160, -0.310, -0.550),
+        1.0, 0.296, 0.496, 2.6, 0.75, 0.0)
+}
+
+export function kpRearDoubleWishbone(side: f64) -> KinSpec {
+    let triY: f64 = kpTieInnerHeight(-0.085, -0.705, -0.098, -0.420, -0.320, -0.725, -0.290, -0.380, -0.260, -0.700, -0.300)
+    return kinMakeSpec(0, side,
+        vec(-1.300, -0.095, -0.420), vec(-1.500, -0.100, -0.420), vec(-1.400, -0.085, -0.705),
+        vec(-1.280, -0.285, -0.380), vec(-1.520, -0.295, -0.380), vec(-1.395, -0.320, -0.725),
+        vec(-1.560, triY, -0.300), vec(-1.560, -0.260, -0.700), vec(-1.400, -0.198, -0.775),
+        -1.2, 0.15,
+        vec(-1.400, 0.300, -0.600), vec(-1.400, 0.000, -0.700),
+        vec(-1.400, 0.050, -0.500), vec(-1.400, -0.310, -0.580), vec(-1.360, -0.308, -0.540),
+        0.0, 0.2977, 0.496, 2.6, 0.25, 1.0)
+}
+
+export function kpFrontMacPherson(side: f64) -> KinSpec {
+    # Strut top mount and a strut axis point 55 percent up the line from the lower ball joint,
+    # offset 15 mm outboard.
+    let sx: f64 = 1.168
+    let sy: f64 = 0.280
+    let sz: f64 = -0.620
+    let lx: f64 = 1.205
+    let ly: f64 = -0.325
+    let lz: f64 = -0.715
+    let lowX: f64 = lx + 0.55 * (sx - lx)
+    let lowY: f64 = ly + 0.55 * (sy - ly)
+    let lowZ: f64 = lz + 0.55 * (sz - lz) - 0.015
+    # Front-view instant centre: the lower arm line meets the line through the strut top mount
+    # perpendicular to the strut axis. The tie rod inner point is put on the line to it.
+    let dz: f64 = sz - lowZ
+    let dy: f64 = sy - lowY
+    let slArm: f64 = (-0.312 + 0.325) / (-0.430 + 0.715)
+    # Perpendicular through (sz, sy): direction (-dy, dz). Solve ly + slArm (z - lz) = sy + (dz / -dy)(z - sz).
+    let sp: f64 = dz / (-dy)
+    let icZ: f64 = (sy - sp * sz - ly + slArm * lz) / (slArm - sp)
+    let icY: f64 = ly + slArm * (icZ - lz)
+    let triY: f64 = -0.270 + (icY + 0.270) * (-0.677 + 0.250) / (-0.677 - icZ)
+    return kinMakeSpec(1, side,
+        vec(1.300, -0.085, -0.440), vec(1.080, -0.095, -0.440), vec(1.188, -0.095, -0.675),
+        vec(1.380, -0.312, -0.430), vec(1.020, -0.312, -0.430), vec(lx, ly, lz),
+        vec(1.100, triY, -0.250), vec(1.100, -0.270, -0.677), vec(1.200, -0.200, -0.775),
+        -0.6, 0.10,
+        vec(sx, sy, sz), vec(lowX, lowY, lowZ),
+        vec(sx, sy, sz), vec(lowX, lowY, lowZ), vec(1.160, -0.310, -0.560),
+        1.0, 0.296, 0.496, 2.6, 0.75, 0.0)
+}

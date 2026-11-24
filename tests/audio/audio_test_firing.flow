@@ -1,0 +1,75 @@
+# Firing frequency and its harmonics in the rendered exhaust, for inline four (2 orders per
+# revolution), inline six (3), V6 even firing (3) and V6 uneven firing, at several engine speeds.
+# The exhaust voice alone is rendered at fixed speed and throttle, and the spectral peak is
+# located by FFT with parabolic interpolation.
+import audio.aud_util { aud_alloc, aud_abs, aut_check, aut_near, aut_rel, aut_finish }
+import audio.aud_fft { aud_spectrum, aud_peak_freq, aud_mag_at }
+import audio.aud_render { AudState, AudParams }
+import audio.aud_harness { aud_load_state, aud_new_params, aud_solo, aud_render_n }
+import audio.aud_spec { AUD_ENG_I4, AUD_ENG_I6, AUD_ENG_V6 }
+
+const FS: f64 = 44100.0
+
+function check_engine(label: string, kind: i32, uneven: bool, events_per_rev: f64) -> void {
+    let st: ptr<AudState> = aud_load_state(kind, uneven)
+    aud_solo(st, 0)
+    let p: ptr<AudParams> = aud_new_params()
+    p.throttle = 0.6
+    let n: i32 = 44100 * 5
+    let ol: ptr<f64> = aud_alloc(n)
+    let or_: ptr<f64> = aud_alloc(n)
+    let nfft: i32 = 262144
+    let mag: ptr<f64> = aud_alloc(nfft / 2 + 1)
+    let nn: i32 = 3 * 44100
+    for q in 0 to 4 {
+        let mut rpm: f64 = 1000.0
+        if q == 1 {
+            rpm = 2200.0
+        }
+        if q == 2 {
+            rpm = 3600.0
+        }
+        if q == 3 {
+            rpm = 5000.0
+        }
+        p.rpm = rpm
+        st.primed = 0
+        aud_render_n(st, p, n, ol, or_)
+        aud_spectrum(ol + (n - nn), nn, nfft, mag)
+        let ff: f64 = events_per_rev * rpm / 60.0
+        let got: f64 = aud_peak_freq(mag, nfft, FS, 0.8 * ff, 1.2 * ff)
+        aut_rel(label, got, ff, 1.0e-4)
+        if !uneven {
+            let h2: f64 = aud_peak_freq(mag, nfft, FS, 1.9 * ff, 2.1 * ff)
+            aut_rel("   second harmonic", h2, 2.0 * ff, 1.0e-4)
+        } else {
+            # Pairs 90 degrees apart cancel at order 6 (2 x firing frequency): 6 x 90 = 540 degrees.
+            let h15: f64 = aud_peak_freq(mag, nfft, FS, 1.4 * ff, 1.6 * ff)
+            aut_rel("   uneven firing: line at 1.5 x firing frequency (4.5 order)", h15, 1.5 * ff, 5.0e-4)
+            let nul_db: f64 = 20.0 * log10(aud_mag_at(mag, nfft, FS, 2.0 * ff) / aud_mag_at(mag, nfft, FS, ff))
+            aut_check("   uneven firing: 2 x firing frequency is cancelled (30 dB below the firing line)", nul_db < -30.0)
+        }
+        let h3: f64 = aud_peak_freq(mag, nfft, FS, 2.9 * ff, 3.1 * ff)
+        aut_rel("   third harmonic", h3, 3.0 * ff, 1.0e-4)
+        if kind == AUD_ENG_V6 {
+            # amplitude at half the firing frequency (1.5 orders), relative to the firing line
+            let half: f64 = aud_mag_at(mag, nfft, FS, 0.5 * ff)
+            let top: f64 = aud_mag_at(mag, nfft, FS, ff)
+            let db: f64 = 20.0 * log10(half / top)
+            if uneven {
+                aut_check("   V6 uneven: 1.5 order line within 25 dB of the 3 order line", db > -25.0)
+            } else {
+                aut_check("   V6 even: no 1.5 order line (more than 40 dB below the 3 order line)", db < -40.0)
+            }
+            aut_near("   (1.5 order level re 3 order, dB, informational)", db, db, 1.0e-9)
+        }
+    }
+}
+
+function main() -> i32 {
+    check_engine("inline four, firing frequency = 2 x rev/s", AUD_ENG_I4, false, 2.0)
+    check_engine("inline six, firing frequency = 3 x rev/s", AUD_ENG_I6, false, 3.0)
+    check_engine("V6 even firing, firing frequency = 3 x rev/s", AUD_ENG_V6, false, 3.0)
+    check_engine("V6 uneven firing, mean firing frequency = 3 x rev/s", AUD_ENG_V6, true, 3.0)
+    return aut_finish()
+}

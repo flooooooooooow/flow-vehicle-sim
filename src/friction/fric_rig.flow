@@ -1,0 +1,380 @@
+# @module friction.fric_rig
+# A planar four-wheel car for tests and examples. It exists because the vehicle models of libraries/vehicle-sim/src/vehicle
+# call their tire function from inside their step and cannot take another one without editing them. The rig
+# takes the tire as a switch: model 0 is vehicle.tiremodel.tmStep (the MF 6.2 transient model that the
+# research-grade car uses, with the world friction scale as in drive.worldlink), model 1 is fric_wheel.
+#
+# Frame: world x, z in the ground plane (y up), body x forward, z right. psi is the yaw angle with
+# forward = (cos psi, sin psi) and right = (-sin psi, cos psi), so a positive yaw rate turns to the right.
+# Wheel order: 0 front left, 1 front right, 2 rear left, 3 rear right. Left wheels use mirror = -1.
+#
+# Dynamics: three body degrees of freedom (u forward, v right, yaw rate r), one spin degree of freedom
+# per wheel, quasi-static load transfer from the filtered body accelerations (time constant 0.08 s,
+# assumption), roll stiffness share of the front axle 0.55 (assumption), linear aero drag. No suspension travel,
+# no pitch or roll state. Parameters follow the Chrono Audi of docs/real-car.md (mass 1662.461 kg,
+# wheelbase 2.9215 m, front axle load share 0.506, track 1.5958 m, centre of mass height 0.749 m,
+# yaw inertia 1053.5 kg m2) with the 205/60 R15 tire of docs/vehicle/tire.md, which is not the tire of
+# that car. Power 150 kW shared by the two rear wheels and a wheel torque limit of 2500 N m each are assumptions.
+
+import vehicle.mf62 { MfScale, mfScaleMu }
+import vehicle.tiremodel { TmParams, TmState, TmInput, TmStepOut, tmInit, tmStep, tmEffectiveRadius }
+import friction.fric_model { FricParams, FricState, FricInput, FricOut, fric_params, fric_params_soil, fric_init, fric_wheel }
+import friction.fric_surface { FricSurface, fric_surface }
+import friction.fric_env { fric_clamp, fric_abs }
+
+export struct RigParams {
+    mass: f64,
+    izz: f64,
+    lf: f64,
+    lr: f64,
+    track: f64,
+    hcg: f64,
+    wheelInertia: f64,
+    rollFront: f64,
+    cdA: f64,
+    power: f64,
+    torqueMax: f64,
+    fric: FricParams,
+    model: i32
+}
+
+export struct RigState {
+    x: f64,
+    z: f64,
+    psi: f64,
+    u: f64,
+    v: f64,
+    r: f64,
+    w0: f64,
+    w1: f64,
+    w2: f64,
+    w3: f64,
+    f0: FricState,
+    f1: FricState,
+    f2: FricState,
+    f3: FricState,
+    t0: TmState,
+    t1: TmState,
+    t2: TmState,
+    t3: TmState,
+    ax: f64,
+    ay: f64,
+    time: f64
+}
+
+# throttle 0..1, brake 0..1 of brakeMax per wheel, handbrake 0 or 1 (locks the rear wheels), steer in rad
+export struct RigInput {
+    throttle: f64,
+    brake: f64,
+    handbrake: f64,
+    steer: f64,
+    brakeMax: f64,
+    surface: i32,
+    wetness: f64
+}
+
+# Per-wheel result of the last step, for telemetry and the skid recorder.
+export struct RigWheel {
+    fx: f64,
+    fy: f64,
+    fz: f64,
+    kappa: f64,
+    alpha: f64,
+    mu: f64,
+    slipPower: f64,
+    slipSpeed: f64,
+    temperature: f64,
+    px: f64,
+    pz: f64,
+    dirX: f64,
+    dirZ: f64,
+    vx: f64,
+    vy: f64,
+    sliding: f64
+}
+
+export struct RigOut {
+    state: RigState,
+    w0: RigWheel,
+    w1: RigWheel,
+    w2: RigWheel,
+    w3: RigWheel,
+    ax: f64,
+    ay: f64
+}
+
+export function rig_params(model: i32) -> RigParams {
+    return RigParams {
+        mass: 1662.461, izz: 1053.5, lf: 1.4412, lr: 1.4803, track: 1.5958, hcg: 0.7492,
+        wheelInertia: 1.2, rollFront: 0.55, cdA: 0.65, power: 150000.0, torqueMax: 2500.0,
+        fric: fric_params(), model: model
+    }
+}
+
+# lf and lr are the distances from the centre of mass to the front and rear axle. The front axle load
+# share lr / (lf + lr) = 0.506 matches the table of docs/real-car.md.
+
+export function rig_params_soil(model: i32) -> RigParams {
+    let q: RigParams = rig_params(model)
+    return RigParams {
+        mass: q.mass, izz: q.izz, lf: q.lf, lr: q.lr, track: q.track, hcg: q.hcg, wheelInertia: q.wheelInertia,
+        rollFront: q.rollFront, cdA: q.cdA, power: q.power, torqueMax: q.torqueMax, fric: fric_params_soil(), model: model
+    }
+}
+
+export function rig_init(p: RigParams, x: f64, z: f64, psi: f64, speed: f64, ambient: f64) -> RigState {
+    let tm: TmParams = p.fric.tm
+    let re: f64 = tm.r0 * 0.97
+    let w: f64 = speed / re
+    let ts: TmState = tmInit(tm, ambient, 220000.0)
+    let fs: FricState = fric_init(ambient)
+    return RigState {
+        x: x, z: z, psi: psi, u: speed, v: 0.0, r: 0.0, w0: w, w1: w, w2: w, w3: w,
+        f0: fs, f1: fs, f2: fs, f3: fs, t0: ts, t1: ts, t2: ts, t3: ts, ax: 0.0, ay: 0.0, time: 0.0
+    }
+}
+
+function rigPickF(s: RigState, i: i32) -> FricState {
+    if i == 0 {
+        return s.f0
+    }
+    if i == 1 {
+        return s.f1
+    }
+    if i == 2 {
+        return s.f2
+    }
+    return s.f3
+}
+
+function rigPickT(s: RigState, i: i32) -> TmState {
+    if i == 0 {
+        return s.t0
+    }
+    if i == 1 {
+        return s.t1
+    }
+    if i == 2 {
+        return s.t2
+    }
+    return s.t3
+}
+
+function rigPickW(s: RigState, i: i32) -> f64 {
+    if i == 0 {
+        return s.w0
+    }
+    if i == 1 {
+        return s.w1
+    }
+    if i == 2 {
+        return s.w2
+    }
+    return s.w3
+}
+
+struct RigWheelRes {
+    wheel: RigWheel,
+    fBody: f64,
+    rBody: f64,
+    rollM: f64,
+    mz: f64,
+    nf: FricState,
+    nt: TmState
+}
+
+# Friction scale of the world for the existing model: the dry scale and the wet factor of the table
+# (docs/world-interface.md), interpolated linearly in the wetness.
+function rigWorldScale(surface: i32, wet: f64) -> f64 {
+    let sf: FricSurface = fric_surface(surface)
+    return sf.scale * (1.0 - (1.0 - sf.wetFactor) * fric_clamp(wet, 0.0, 1.0))
+}
+
+function rigWheelEval(p: RigParams, s: RigState, i: i32, u: RigInput, fz: f64, wi: f64, dt: f64) -> RigWheelRes {
+    let left: bool = i % 2 == 0
+    let front: bool = i < 2
+    let mir: f64 = if left { -1.0 } else { 1.0 }
+    let xb: f64 = if front { p.lf } else { -p.lr }
+    let zb: f64 = if left { -0.5 * p.track } else { 0.5 * p.track }
+    let steer: f64 = if front { u.steer } else { 0.0 }
+    let uw: f64 = s.u - s.r * zb
+    let vw: f64 = s.v + s.r * xb
+    let cs: f64 = cos(steer)
+    let sn: f64 = sin(steer)
+    let vxw: f64 = uw * cs + vw * sn
+    let vrw: f64 = -uw * sn + vw * cs
+    let vyIso: f64 = -vrw
+    let tm: TmParams = p.fric.tm
+    let mut fx: f64 = 0.0
+    let mut fyIso: f64 = 0.0
+    let mut rollM: f64 = 0.0
+    let mut kappa: f64 = 0.0
+    let mut alpha: f64 = 0.0
+    let mut pw: f64 = 0.0
+    let mut sspd: f64 = 0.0
+    let mut temp: f64 = 20.0
+    let mut sl: f64 = 0.0
+    let mut nf: FricState = rigPickF(s, i)
+    let mut nt: TmState = rigPickT(s, i)
+    if p.model == 1 {
+        let mut inp: FricInput = FricInput {
+            omega: wi, vx: vxw, vy: vyIso, gamma: 0.0, fz: fz, mirror: mir, surface: u.surface, wetness: u.wetness,
+            waterDepth: -1.0, pressure: 220000.0, ambient: 20.0, roadTemperature: 20.0, windSpeed: fric_abs(s.u), tSurface: -999.0
+        }
+        let o: FricOut = fric_wheel(p.fric, rigPickF(s, i), inp, dt)
+        nf = o.state
+        fx = o.fx
+        fyIso = o.fy
+        rollM = o.rollingMoment
+        kappa = o.slipX
+        alpha = atan2(o.slipY, 1.0)
+        pw = o.slipPower
+        sspd = o.slipSpeed
+        temp = o.state.surface
+        sl = o.sliding
+    } else {
+        let lam: f64 = rigWorldScale(u.surface, u.wetness)
+        let sc: MfScale = mfScaleMu(tm.scale, lam, lam)
+        let tp: TmParams = TmParams {
+            mf: tm.mf, scale: sc, r0: tm.r0, fnomin: tm.fnomin, nomPressure: tm.nomPressure, rimRadius: tm.rimRadius,
+            verticalStiffness: tm.verticalStiffness, verticalDamping: tm.verticalDamping, qfz1: tm.qfz1, qfz2: tm.qfz2,
+            pfz1: tm.pfz1, bottomOffset: tm.bottomOffset, bottomStiffness: tm.bottomStiffness, qre0: tm.qre0, qv1: tm.qv1,
+            breff: tm.breff, dreff: tm.dreff, freff: tm.freff, longVl: tm.longVl, cfx: tm.cfx, cfy: tm.cfy,
+            slipMax: tm.slipMax, atmosphere: tm.atmosphere, cSurface: tm.cSurface, cCarcass: tm.cCarcass, cGas: tm.cGas,
+            kSurfaceCarcass: tm.kSurfaceCarcass, kCarcassGas: tm.kCarcassGas, kSurfaceRoad: tm.kSurfaceRoad,
+            kSurfaceAir0: tm.kSurfaceAir0, kSurfaceAir1: tm.kSurfaceAir1, kCarcassAir0: tm.kCarcassAir0,
+            kCarcassAir1: tm.kCarcassAir1, kGasAir: tm.kGasAir, slipHeatShare: tm.slipHeatShare, tempOptimum: tm.tempOptimum,
+            tempReference: tm.tempReference, tempCurvature: tm.tempCurvature, muFloor: tm.muFloor
+        }
+        let inp: TmInput = TmInput { omega: wi, vx: vxw, vy: -(mir * vyIso), gamma: 0.0, fz: fz, ambient: 20.0, roadTemperature: 20.0, windSpeed: fric_abs(s.u) }
+        let o: TmStepOut = tmStep(tp, rigPickT(s, i), inp, dt)
+        nt = o.state
+        fx = o.fx
+        fyIso = mir * o.fy
+        rollM = o.rollingMoment
+        kappa = o.kappa
+        alpha = o.alpha
+        pw = o.slipPower
+        sspd = sqrt((vxw - o.radius * wi) * (vxw - o.radius * wi) + vyIso * vyIso)
+        temp = o.state.surface
+    }
+    let cpsi: f64 = cos(s.psi)
+    let spsi: f64 = sin(s.psi)
+    let px: f64 = s.x + xb * cpsi - zb * spsi
+    let pz: f64 = s.z + xb * spsi + zb * cpsi
+    let hx: f64 = cos(s.psi + steer)
+    let hz: f64 = sin(s.psi + steer)
+    let fr: f64 = -fyIso
+    let fBody: f64 = fx * cs - fr * sn
+    let rBody: f64 = fx * sn + fr * cs
+    let mut mu: f64 = 0.0
+    if fz > 1.0 {
+        mu = sqrt(fx * fx + fyIso * fyIso) / fz
+    }
+    return RigWheelRes {
+        wheel: RigWheel { fx: fx, fy: fyIso, fz: fz, kappa: kappa, alpha: alpha, mu: mu, slipPower: pw, slipSpeed: sspd,
+                          temperature: temp, px: px, pz: pz, dirX: hx, dirZ: hz, vx: vxw, vy: vyIso, sliding: sl },
+        fBody: fBody, rBody: rBody, rollM: rollM, mz: xb * rBody - zb * fBody, nf: nf, nt: nt
+    }
+}
+
+
+# Spin update with a sticky brake: the brake torque tb holds the wheel at rest when the other
+# torques are smaller, and otherwise opposes the motion.
+function rigSpin(w: f64, torque: f64, tb: f64, inertia: f64, dt: f64) -> f64 {
+    let free: f64 = w + dt * torque / inertia
+    let dw: f64 = dt * tb / inertia
+    if free > dw {
+        return free - dw
+    }
+    if free < -dw {
+        return free + dw
+    }
+    return 0.0
+}
+
+export function rig_step(p: RigParams, s: RigState, u: RigInput, dt: f64) -> RigOut {
+    let g: f64 = 9.80665
+    let l: f64 = p.lf + p.lr
+    # quasi-static loads from the filtered accelerations
+    let fzFrontAxle: f64 = p.mass * g * p.lr / l - p.mass * s.ax * p.hcg / l
+    let fzRearAxle: f64 = p.mass * g - fzFrontAxle
+    let dyTot: f64 = p.mass * s.ay * p.hcg / p.track
+    let fz0: f64 = fric_clamp(0.5 * fzFrontAxle - p.rollFront * dyTot, 0.0, 1.0e5)
+    let fz1: f64 = fric_clamp(0.5 * fzFrontAxle + p.rollFront * dyTot, 0.0, 1.0e5)
+    let fz2: f64 = fric_clamp(0.5 * fzRearAxle - (1.0 - p.rollFront) * dyTot, 0.0, 1.0e5)
+    let fz3: f64 = fric_clamp(0.5 * fzRearAxle + (1.0 - p.rollFront) * dyTot, 0.0, 1.0e5)
+    let e0: RigWheelRes = rigWheelEval(p, s, 0, u, fz0, s.w0, dt)
+    let e1: RigWheelRes = rigWheelEval(p, s, 1, u, fz1, s.w1, dt)
+    let e2: RigWheelRes = rigWheelEval(p, s, 2, u, fz2, s.w2, dt)
+    let e3: RigWheelRes = rigWheelEval(p, s, 3, u, fz3, s.w3, dt)
+    let sumF: f64 = e0.fBody + e1.fBody + e2.fBody + e3.fBody
+    let sumR: f64 = e0.rBody + e1.rBody + e2.rBody + e3.rBody
+    let sumMz: f64 = e0.mz + e1.mz + e2.mz + e3.mz
+    let rho: f64 = 1.2
+    let drag: f64 = 0.5 * rho * p.cdA * s.u * fric_abs(s.u)
+    let du: f64 = (sumF - drag) / p.mass + s.r * s.v
+    let dv: f64 = sumR / p.mass - s.r * s.u
+    let dr: f64 = sumMz / p.izz
+    let nu: f64 = s.u + dt * du
+    let nv: f64 = s.v + dt * dv
+    let nr: f64 = s.r + dt * dr
+    # driveline: rear drive, power limited
+    let wavg: f64 = 0.5 * (fric_abs(s.w2) + fric_abs(s.w3))
+    let mut td: f64 = p.power / (2.0 * fric_clamp(wavg, 5.0, 1.0e4))
+    if td > p.torqueMax {
+        td = p.torqueMax
+    }
+    let tdrive: f64 = u.throttle * td
+    let tbF: f64 = u.brake * u.brakeMax
+    let mut tbR: f64 = u.brake * u.brakeMax
+    if u.handbrake > 0.5 {
+        tbR = 1.0e6
+    }
+    let re0: f64 = tmEffectiveRadius(p.fric.tm, e0.wheel.fz, s.w0)
+    let re1: f64 = tmEffectiveRadius(p.fric.tm, e1.wheel.fz, s.w1)
+    let re2: f64 = tmEffectiveRadius(p.fric.tm, e2.wheel.fz, s.w2)
+    let re3: f64 = tmEffectiveRadius(p.fric.tm, e3.wheel.fz, s.w3)
+    let iw: f64 = p.wheelInertia
+    let nw0: f64 = rigSpin(s.w0, -e0.wheel.fx * re0 - e0.rollM, tbF, iw, dt)
+    let nw1: f64 = rigSpin(s.w1, -e1.wheel.fx * re1 - e1.rollM, tbF, iw, dt)
+    let nw2: f64 = rigSpin(s.w2, tdrive - e2.wheel.fx * re2 - e2.rollM, tbR, iw, dt)
+    let nw3: f64 = rigSpin(s.w3, tdrive - e3.wheel.fx * re3 - e3.rollM, tbR, iw, dt)
+    # world pose
+    let cpsi: f64 = cos(s.psi)
+    let spsi: f64 = sin(s.psi)
+    let vwx: f64 = nu * cpsi - nv * spsi
+    let vwz: f64 = nu * spsi + nv * cpsi
+    # filtered accelerations (body frame, without the rotating-frame terms)
+    let axRaw: f64 = (sumF - drag) / p.mass
+    let ayRaw: f64 = sumR / p.mass
+    let k: f64 = dt / (0.08 + dt)
+    let next: RigState = RigState {
+        x: s.x + dt * vwx, z: s.z + dt * vwz, psi: s.psi + dt * nr, u: nu, v: nv, r: nr,
+        w0: nw0, w1: nw1, w2: nw2, w3: nw3,
+        f0: e0.nf, f1: e1.nf, f2: e2.nf, f3: e3.nf, t0: e0.nt, t1: e1.nt, t2: e2.nt, t3: e3.nt,
+        ax: s.ax + k * (axRaw - s.ax), ay: s.ay + k * (ayRaw - s.ay), time: s.time + dt
+    }
+    return RigOut { state: next, w0: e0.wheel, w1: e1.wheel, w2: e2.wheel, w3: e3.wheel, ax: axRaw, ay: ayRaw }
+}
+
+export function rig_wheel(o: RigOut, i: i32) -> RigWheel {
+    if i == 0 {
+        return o.w0
+    }
+    if i == 1 {
+        return o.w1
+    }
+    if i == 2 {
+        return o.w2
+    }
+    return o.w3
+}
+
+export function rig_speed(s: RigState) -> f64 {
+    return sqrt(s.u * s.u + s.v * s.v)
+}
+
+export function rig_input(surface: i32) -> RigInput {
+    return RigInput { throttle: 0.0, brake: 0.0, handbrake: 0.0, steer: 0.0, brakeMax: 3000.0, surface: surface, wetness: 0.0 }
+}

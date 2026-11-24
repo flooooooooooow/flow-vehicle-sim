@@ -1,0 +1,209 @@
+# @module engine.eng_geom
+# Slider-crank kinematics, cylinder volume, torque from gas and inertia forces, firing order and
+# shaking forces.
+#
+# Sources: Heywood, Internal Combustion Engine Fundamentals (1988), chapter 2 (geometry and
+# kinematics) and chapter 13 (gas, inertia and friction forces); Ferguson and Kirkpatrick,
+# Internal Combustion Engines, chapter 2. The balance results (primary and secondary shaking
+# forces of inline engines) are the standard textbook ones, checked numerically in
+# tests/engine/test_geometry.flow.
+#
+# Convention. Crank angle theta is in degrees, zero at top dead centre of the firing stroke
+# (compression and expansion TDC). Expansion runs 0 to 180, exhaust 180 to 360, intake 360 to 540
+# (written -360 to -180), compression -180 to 0. The piston coordinate x is the distance below
+# TDC, positive away from the head. Piston acceleration is the second time derivative of x, so
+# it is positive at TDC (the piston reverses toward the crank) and equals -omega^2 a (1 - lambda)
+# at BDC.
+
+import engine.eng_util { ENG_PI, eng_alloc, eng_rad, eng_deg, eng_sq, eng_abs }
+
+export const ENG_LAYOUT_I4: i32 = 4
+export const ENG_LAYOUT_I6: i32 = 6
+
+export struct EngGeom {
+    bore: f64,
+    stroke: f64,
+    rod: f64,
+    rc: f64,
+    a: f64,
+    ap: f64,
+    vd: f64,
+    vc: f64,
+    ncyl: i32,
+    layout: i32,
+    m_rec: f64,
+    m_rot: f64,
+    offs: ptr<f64>,
+    pos: ptr<f64>
+}
+
+# Build a geometry. bore, stroke and rod length in m, rc is the geometric compression ratio.
+# The reciprocating mass defaults to an estimate from the bore (assumption: 0.28 kg for a
+# 80 mm bore, scaling with bore cubed; range 0.35 to 0.55 kg for 85 mm production pistons with
+# pin and a third of the rod).
+export function eng_geom_new(bore: f64, stroke: f64, rod: f64, rc: f64, layout: i32) -> EngGeom {
+    let mut n: i32 = 4
+    if layout == ENG_LAYOUT_I6 {
+        n = 6
+    }
+    let offs: ptr<f64> = eng_alloc(8)
+    let pos: ptr<f64> = eng_alloc(8)
+    # Firing order and the angle after firing TDC of cylinder 1 at which each cylinder fires.
+    if layout == ENG_LAYOUT_I6 {
+        # 1-5-3-6-2-4
+        offs[0] = 0.0
+        offs[4] = 120.0
+        offs[2] = 240.0
+        offs[5] = 360.0
+        offs[1] = 480.0
+        offs[3] = 600.0
+    } else {
+        # 1-3-4-2
+        offs[0] = 0.0
+        offs[2] = 180.0
+        offs[3] = 360.0
+        offs[1] = 540.0
+    }
+    let pitch: f64 = bore * 1.15
+    for k in 0 to n {
+        pos[k] = ((k as f64) - ((n - 1) as f64) / 2.0) * pitch
+    }
+    let ap: f64 = ENG_PI / 4.0 * bore * bore
+    let vd: f64 = ap * stroke
+    let scale: f64 = eng_sq(bore / 0.08) * (bore / 0.08)
+    return EngGeom { bore: bore, stroke: stroke, rod: rod, rc: rc, a: stroke / 2.0, ap: ap, vd: vd, vc: vd / (rc - 1.0), ncyl: n, layout: layout, m_rec: 0.28 * scale + 0.05, m_rot: 0.35 * scale, offs: offs, pos: pos }
+}
+
+# Angle in degrees wrapped into [-360, 360).
+export function eng_wrap360(a: f64) -> f64 {
+    let mut x: f64 = a
+    while x >= 360.0 {
+        x = x - 720.0
+    }
+    while x < -360.0 {
+        x = x + 720.0
+    }
+    return x
+}
+
+# Piston distance below TDC, m. Exact: a (1 - cos t) + l - sqrt(l^2 - a^2 sin^2 t).
+export function eng_x(g: EngGeom, theta_deg: f64) -> f64 {
+    let t: f64 = eng_rad(theta_deg)
+    let s: f64 = sin(t)
+    return g.a * (1.0 - cos(t)) + g.rod - sqrt(g.rod * g.rod - g.a * g.a * s * s)
+}
+
+# dx/dtheta, m/rad. Exact: a sin t + a^2 sin t cos t / sqrt(l^2 - a^2 sin^2 t).
+export function eng_dx(g: EngGeom, theta_deg: f64) -> f64 {
+    let t: f64 = eng_rad(theta_deg)
+    let s: f64 = sin(t)
+    let c: f64 = cos(t)
+    let r: f64 = sqrt(g.rod * g.rod - g.a * g.a * s * s)
+    return g.a * s + g.a * g.a * s * c / r
+}
+
+# d2x/dtheta2, m/rad^2. Exact: a cos t + a^2 cos 2t / R + a^4 sin^2 t cos^2 t / R^3.
+export function eng_d2x(g: EngGeom, theta_deg: f64) -> f64 {
+    let t: f64 = eng_rad(theta_deg)
+    let s: f64 = sin(t)
+    let c: f64 = cos(t)
+    let r: f64 = sqrt(g.rod * g.rod - g.a * g.a * s * s)
+    let a2: f64 = g.a * g.a
+    return g.a * c + a2 * (c * c - s * s) / r + a2 * a2 * s * s * c * c / (r * r * r)
+}
+
+# Connecting-rod angle from the cylinder axis, rad: sin(beta) = (a / l) sin(theta).
+export function eng_rod_angle(g: EngGeom, theta_deg: f64) -> f64 {
+    return asin(g.a / g.rod * sin(eng_rad(theta_deg)))
+}
+
+# Cylinder volume, m^3.
+export function eng_vol(g: EngGeom, theta_deg: f64) -> f64 {
+    return g.vc + g.ap * eng_x(g, theta_deg)
+}
+
+# dV/dtheta, m^3/rad.
+export function eng_dvol(g: EngGeom, theta_deg: f64) -> f64 {
+    return g.ap * eng_dx(g, theta_deg)
+}
+
+# Mean piston speed, m/s, at engine speed N rpm.
+export function eng_mean_piston_speed(g: EngGeom, rpm: f64) -> f64 {
+    return 2.0 * g.stroke * rpm / 60.0
+}
+
+# Crankshaft torque from the gas pressure p acting on the piston against the crankcase
+# pressure pcc, from the exact rod geometry: force F along the cylinder axis, rod force
+# F / cos(beta), tangential lever arm a sin(theta + beta). N m.
+export function eng_gas_torque(g: EngGeom, p: f64, pcc: f64, theta_deg: f64) -> f64 {
+    let f: f64 = (p - pcc) * g.ap
+    let t: f64 = eng_rad(theta_deg)
+    let b: f64 = eng_rod_angle(g, theta_deg)
+    return f * g.a * sin(t + b) / cos(b)
+}
+
+# The same torque from virtual work, F dx/dtheta. The two forms are algebraically identical.
+export function eng_gas_torque_vw(g: EngGeom, p: f64, pcc: f64, theta_deg: f64) -> f64 {
+    return (p - pcc) * g.ap * eng_dx(g, theta_deg)
+}
+
+# Torque on the crankshaft from the reciprocating inertia of one cylinder at crank speed
+# omega (rad/s) and crank acceleration alpha (rad/s^2). The piston acceleration is
+# omega^2 x'' + alpha x'. Virtual work gives T = -m_rec (omega^2 x'' + alpha x') x'.
+export function eng_inertia_torque(g: EngGeom, omega: f64, alpha: f64, theta_deg: f64) -> f64 {
+    let dx: f64 = eng_dx(g, theta_deg)
+    let acc: f64 = omega * omega * eng_d2x(g, theta_deg) + alpha * dx
+    return 0.0 - g.m_rec * acc * dx
+}
+
+# Reciprocating inertia force of one cylinder along its axis, N (positive toward the crank
+# when the piston acceleration is positive, as the reaction on the block).
+export function eng_rec_force(g: EngGeom, omega: f64, theta_deg: f64) -> f64 {
+    return g.m_rec * omega * omega * eng_d2x(g, theta_deg)
+}
+
+# Crank angle of cylinder k when the engine reference (cylinder 1) is at theta degrees.
+# Cylinder k reaches firing TDC when the reference is at offs[k].
+export function eng_cyl_angle(g: EngGeom, k: i32, theta_deg: f64) -> f64 {
+    return eng_wrap360(theta_deg - g.offs[k])
+}
+
+# Total reciprocating shaking force of all cylinders along the cylinder axes, N, when the
+# engine reference is at theta degrees. All cylinders of an inline engine are parallel.
+export function eng_shaking_force(g: EngGeom, omega: f64, theta_deg: f64) -> f64 {
+    let mut f: f64 = 0.0
+    for k in 0 to g.ncyl {
+        f = f + eng_rec_force(g, omega, eng_cyl_angle(g, k, theta_deg))
+    }
+    return f
+}
+
+# Shaking moment about the engine centre in the plane of the cylinder axes and crankshaft, N m.
+export function eng_shaking_moment(g: EngGeom, omega: f64, theta_deg: f64) -> f64 {
+    let mut m: f64 = 0.0
+    for k in 0 to g.ncyl {
+        m = m + g.pos[k] * eng_rec_force(g, omega, eng_cyl_angle(g, k, theta_deg))
+    }
+    return m
+}
+
+# Amplitude of the order-n harmonic of the shaking force (n in crank revolutions: 1 is the
+# primary, 2 the secondary), by numerical Fourier analysis over one crank revolution.
+export function eng_shaking_harmonic(g: EngGeom, omega: f64, order: i32, moment: bool) -> f64 {
+    let n: i32 = 7200
+    let mut cs: f64 = 0.0
+    let mut sn: f64 = 0.0
+    for i in 0 to n {
+        let th: f64 = 360.0 * (i as f64) / (n as f64)
+        let mut v: f64 = eng_shaking_force(g, omega, th)
+        if moment {
+            v = eng_shaking_moment(g, omega, th)
+        }
+        let ang: f64 = eng_rad(th) * (order as f64)
+        cs = cs + v * cos(ang)
+        sn = sn + v * sin(ang)
+    }
+    cs = cs * 2.0 / (n as f64)
+    sn = sn * 2.0 / (n as f64)
+    return sqrt(cs * cs + sn * sn)
+}

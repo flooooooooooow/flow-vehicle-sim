@@ -1,0 +1,13 @@
+case,unknowns,seconds,unknowns_per_second
+dense LU,250,0.000971,257466.529
+dense LU,500,0.008112,61637.0809
+dense LU,1000,0.057879,17277.4236
+dense LU,2000,0.468227,4271.43245
+vortex lattice with ground images (solve and loads),240,0.002999,80026.6756
+vortex lattice with ground images (solve and loads),480,0.015405,31158.7147
+vortex lattice with ground images (solve and loads),960,0.086679,11075.347
+vortex lattice with ground images (solve and loads),1920,0.553759,3467.21227
+panel method sphere (mesh influence solve Cp),128,0.000878,145785.877
+panel method sphere (mesh influence solve Cp),512,0.019867,25771.3797
+panel method sphere (mesh influence solve Cp),1152,0.149677,7696.57329
+panel method sphere (mesh influence solve Cp),2048,0.675699,3030.93537

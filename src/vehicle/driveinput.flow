@@ -1,0 +1,184 @@
+# @module vehicle.driveinput
+# Keyboard to driver controls for the drivable example. No graphics imports, so the mapping and
+# the smoothing run in plain tests.
+#
+# A key state is an i32 bit mask, one bit per action. Live mode builds the mask from the keyboard
+# each frame and the replay builds it from a table. Both feed the same session step.
+#
+# Steering sign: positive is a left turn, as in the rest of the vehicle model.
+
+import vehicle.vmath { clampd, absd, maxd, mind }
+import vehicle.vehicle { VehicleInputs }
+
+export const K_THROTTLE: i32 = 1
+export const K_BRAKE: i32 = 2
+export const K_LEFT: i32 = 4
+export const K_RIGHT: i32 = 8
+export const K_RESET: i32 = 16
+export const K_CAMERA: i32 = 32
+export const K_DRIVE: i32 = 64
+export const K_ASSIST: i32 = 128
+
+# macOS virtual key codes, the codes every gfx backend reports.
+export const DKEY_A: i32 = 0
+export const DKEY_S: i32 = 1
+export const DKEY_D: i32 = 2
+export const DKEY_C: i32 = 8
+export const DKEY_W: i32 = 13
+export const DKEY_E: i32 = 14
+export const DKEY_R: i32 = 15
+export const DKEY_TAB: i32 = 48
+export const DKEY_LEFT: i32 = 123
+export const DKEY_RIGHT: i32 = 124
+export const DKEY_DOWN: i32 = 125
+export const DKEY_UP: i32 = 126
+
+# The key codes the drive example polls each frame.
+export const DKEY_COUNT: i32 = 12
+
+export function driveKeyCode(i: i32) -> i32 {
+    let codes: array<i32, 11> = [DKEY_W, DKEY_UP, DKEY_S, DKEY_DOWN, DKEY_A, DKEY_LEFT, DKEY_D, DKEY_RIGHT, DKEY_R, DKEY_C, DKEY_E]
+    if i == 11 {
+        return DKEY_TAB
+    }
+    return codes[i]
+}
+
+# The action bit for a key code. Zero for a key that does nothing.
+export function maskForKey(code: i32) -> i32 {
+    if code == DKEY_W or code == DKEY_UP {
+        return K_THROTTLE
+    }
+    if code == DKEY_S or code == DKEY_DOWN {
+        return K_BRAKE
+    }
+    if code == DKEY_A or code == DKEY_LEFT {
+        return K_LEFT
+    }
+    if code == DKEY_D or code == DKEY_RIGHT {
+        return K_RIGHT
+    }
+    if code == DKEY_R {
+        return K_RESET
+    }
+    if code == DKEY_C {
+        return K_CAMERA
+    }
+    if code == DKEY_E {
+        return K_DRIVE
+    }
+    if code == DKEY_TAB {
+        return K_ASSIST
+    }
+    return 0
+}
+
+# Bits that are set now and were clear in the previous frame.
+export function pressedEdges(previous: i32, current: i32) -> i32 {
+    return (previous ^ current) & current
+}
+
+export function hasKey(mask: i32, bit: i32) -> bool {
+    return (mask & bit) != 0
+}
+
+# Pedal and steering targets, each in [0, 1] or [-1, 1].
+export struct Controls {
+    throttle: f64,
+    brake: f64,
+    steer: f64
+}
+
+export function controlsZero() -> Controls {
+    return Controls { throttle: 0.0, brake: 0.0, steer: 0.0 }
+}
+
+# Targets from a key mask. The brake wins over the throttle. Left and right together cancel.
+export function keysTargets(mask: i32) -> Controls {
+    let mut brake: f64 = 0.0
+    let mut throttle: f64 = 0.0
+    let mut steer: f64 = 0.0
+    if hasKey(mask, K_BRAKE) {
+        brake = 1.0
+    } elif hasKey(mask, K_THROTTLE) {
+        throttle = 1.0
+    }
+    if hasKey(mask, K_LEFT) {
+        steer = steer + 1.0
+    }
+    if hasKey(mask, K_RIGHT) {
+        steer = steer - 1.0
+    }
+    return Controls { throttle: throttle, brake: brake, steer: steer }
+}
+
+# Move x toward target by at most step.
+function approach(x: f64, target: f64, step: f64) -> f64 {
+    if x < target {
+        return mind(x + step, target)
+    }
+    return maxd(x - step, target)
+}
+
+export const THROTTLE_RISE: f64 = 4.0
+export const THROTTLE_FALL: f64 = 10.0
+export const BRAKE_RISE: f64 = 6.0
+export const BRAKE_FALL: f64 = 10.0
+export const STEER_RISE: f64 = 2.5
+export const STEER_CENTRE: f64 = 4.0
+export const STEER_REVERSE: f64 = 5.0
+
+# Rate-limited pedals and a smoothed steering lever. Pressing a key moves the lever at
+# STEER_RISE per second, releasing it centres at STEER_CENTRE and pressing the opposite key
+# swings at STEER_REVERSE.
+export function controlsStep(c: Controls, target: Controls, dt: f64) -> Controls {
+    let mut tr: f64 = THROTTLE_RISE
+    if target.throttle < c.throttle {
+        tr = THROTTLE_FALL
+    }
+    let mut br: f64 = BRAKE_RISE
+    if target.brake < c.brake {
+        br = BRAKE_FALL
+    }
+    let mut sr: f64 = STEER_RISE
+    if target.steer == 0.0 {
+        sr = STEER_CENTRE
+    } elif c.steer * target.steer < 0.0 {
+        sr = STEER_REVERSE
+    }
+    return Controls {
+        throttle: approach(c.throttle, target.throttle, tr * dt),
+        brake: approach(c.brake, target.brake, br * dt),
+        steer: approach(c.steer, target.steer, sr * dt)
+    }
+}
+
+# Largest steering angle in radians at a given speed. It limits the lateral acceleration a full
+# lock command can ask for at about 7 m/s^2 and falls back to the hardware limit when slow.
+export function steerLimit(speed: f64, maxSteer: f64, wheelbase: f64) -> f64 {
+    let v: f64 = absd(speed)
+    return clampd(wheelbase * 7.0 / (v * v + 4.0), 0.005, maxSteer)
+}
+
+export const HOLD_BRAKE: f64 = 0.3
+export const HOLD_SPEED: f64 = 0.3
+
+# A light brake that keeps a stopped car on a slope while no throttle is asked for. The model has
+# no parking brake, so without it the car rolls away from the line.
+export function holdBrake(speed: f64, throttle: f64, brake: f64) -> f64 {
+    if absd(speed) < HOLD_SPEED and throttle < 0.05 {
+        return maxd(brake, HOLD_BRAKE)
+    }
+    return brake
+}
+
+# Vehicle inputs from the smoothed controls.
+export function driveInputs(c: Controls, speed: f64, maxSteer: f64, wheelbase: f64, ambient: f64) -> VehicleInputs {
+    return VehicleInputs {
+        steer: c.steer * steerLimit(speed, maxSteer, wheelbase),
+        throttle: c.throttle,
+        brake: holdBrake(speed, c.throttle, c.brake),
+        regen: 0.0,
+        ambient: ambient
+    }
+}

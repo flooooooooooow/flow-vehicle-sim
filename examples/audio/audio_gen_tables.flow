@@ -1,0 +1,140 @@
+# Generate the acoustic source tables from the crank-resolved engine simulation.
+#
+# For each engine (inline four, inline six, V6) and each operating point the engine is run at
+# fixed speed until the cycle settles, then one more cycle is stepped at the simulation crank
+# step (0.5 degree) and the pressure and the valve flows of cylinder 1 are recorded and
+# averaged into 1 degree bins. See libraries/vehicle-sim/src/audio/aud_table.flow for the format.
+# Usage: flow run examples/audio/audio_gen_tables.flow
+import engine.eng_util { eng_rads_to_rpm }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_cyl { EngCyl }
+import engine.eng_engine { EngSys, EngCycle, eng_sys_new, eng_step, eng_finish_cycle, eng_run_steady }
+import engine.eng_dyno { eng_dyno_point, ENG_SPARK_KNOCK }
+import engine.eng_geom { eng_cyl_angle }
+import audio.aud_engines { aud_engine_params, aud_engine_name }
+import audio.aud_table { AUD_NANG }
+import audio.aud_util { aud_alloc, aud_clock }
+
+extern {
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fprintf(f: ptr<void>, fmt: string, ...) -> i32
+    function fclose(f: ptr<void>) -> i32
+    function printf(fmt: string, ...) -> i32
+}
+
+function capture(s: ptr<EngSys>, f: ptr<void>, fuel: i32, rpm: f64, thr: f64) -> void {
+    let nstep: i32 = (720.0 / s.pr.dtheta + 0.5) as i32
+    let per_bin: i32 = (1.0 / s.pr.dtheta + 0.5) as i32
+    let p_end: ptr<f64> = aud_alloc(nstep)
+    let me: ptr<f64> = aud_alloc(nstep)
+    let mi: ptr<f64> = aud_alloc(nstep)
+    let dt: f64 = (s.pr.dtheta * 0.017453292519943295) / s.omega
+    let mut sp_em: f64 = 0.0
+    let mut sp_im: f64 = 0.0
+    let mut st_num: f64 = 0.0
+    let mut st_den: f64 = 0.0
+    let mut me_mean: f64 = 0.0
+    let mut mi_mean: f64 = 0.0
+    let mut pmax: f64 = 0.0
+    let mut sp_t: f64 = 0.0
+    # The reference angle is -360 at the start of a cycle, where cylinder 1 starts its intake.
+    for j in 0 to nstep {
+        eng_step(s)
+        let e: ptr<EngCyl> = s.cyl
+        p_end[j] = e.p
+        let qe: f64 = (e.dmF_e + e.dmB_e) / dt
+        let qi: f64 = 0.0 - (e.dmF_i + e.dmB_i) / dt
+        me[j] = qe
+        mi[j] = qi
+        me_mean = me_mean + qe
+        mi_mean = mi_mean + qi
+        sp_em = sp_em + s.pex.p
+        sp_im = sp_im + s.pim.p
+        sp_t = sp_t + s.pex.T
+        if qe > 0.0 {
+            st_num = st_num + qe * s.pex.T
+            st_den = st_den + qe
+        }
+        if e.p > pmax {
+            pmax = e.p
+        }
+    }
+    eng_finish_cycle(s)
+    let t_exh: f64 = s.last.t_exh
+    let n: f64 = nstep as f64
+    fprintf(f, "M,%d,%.1f,%.3f,%.2f,%.1f,%.1f,%.6g,%.6g,%.3f,%.1f,%.2f\n", fuel, rpm, thr, t_exh, sp_em / n, sp_im / n, me_mean / n, mi_mean / n, s.last.torque, pmax, sp_t / n)
+    for i in 0 to AUD_NANG {
+        let k0: i32 = i * per_bin
+        let mut a: f64 = 0.0
+        let mut b: f64 = 0.0
+        for q in 0 to per_bin {
+            a = a + me[k0 + q]
+            b = b + mi[k0 + q]
+        }
+        let mut jp: i32 = k0 - 1
+        if jp < 0 {
+            jp = nstep - 1
+        }
+        fprintf(f, "%.1f,%.5g,%.5g\n", p_end[jp], 1000.0 * a / (per_bin as f64), 1000.0 * b / (per_bin as f64))
+    }
+}
+
+function main() -> i32 {
+    let first: i32 = 0
+    let last: i32 = 3
+    let nrpm: i32 = 7
+    let nthr: i32 = 5
+    let rpms: ptr<f64> = aud_alloc(nrpm)
+    let thrs: ptr<f64> = aud_alloc(nthr)
+    rpms[0] = 800.0
+    rpms[1] = 1500.0
+    rpms[2] = 2500.0
+    rpms[3] = 3500.0
+    rpms[4] = 4500.0
+    rpms[5] = 5500.0
+    rpms[6] = 6500.0
+    thrs[0] = 0.05
+    thrs[1] = 0.15
+    thrs[2] = 0.3
+    thrs[3] = 0.55
+    thrs[4] = 1.0
+    for kind in first to last {
+        let pr: EngParams = aud_engine_params(kind)
+        let s: ptr<EngSys> = eng_sys_new(pr)
+        let path: string = aud_engine_name(kind)
+        let f: ptr<void> = fopen(path, "wb")
+        fprintf(f, "AUDTAB,1,%d,%d,%d,%d\n", pr.ncyl, nrpm, nthr, AUD_NANG)
+        fprintf(f, "RPM")
+        for i in 0 to nrpm {
+            fprintf(f, ",%.1f", rpms[i])
+        }
+        fprintf(f, "\nTHR")
+        for i in 0 to nthr {
+            fprintf(f, ",%.3f", thrs[i])
+        }
+        fprintf(f, "\n")
+        let t0: f64 = aud_clock()
+        for ir in 0 to nrpm {
+            for it in 0 to nthr {
+                s.fuel_on = 1
+                s.adv = 20.0
+                let c: EngCycle = eng_dyno_point(s, rpms[ir], thrs[it], ENG_SPARK_KNOCK)
+                if c.torque != c.torque {
+                    printf("NaN at engine %d rpm %.0f throttle %.2f\n", kind, rpms[ir], thrs[it])
+                    return 1
+                }
+                capture(s, f, 1, rpms[ir], thrs[it])
+            }
+            printf("engine %d rpm %.0f done, %.1f s\n", kind, rpms[ir], aud_clock() - t0)
+        }
+        for ir in 0 to nrpm {
+            s.throttle = 0.0
+            s.fuel_on = 0
+            eng_run_steady(s, rpms[ir], 2.0e-4, 60)
+            capture(s, f, 0, rpms[ir], 0.0)
+        }
+        fclose(f)
+        printf("engine %d written, %.1f s\n", kind, aud_clock() - t0)
+    }
+    return 0
+}

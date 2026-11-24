@@ -1,0 +1,69 @@
+# Two engines built and run identically give bit-identical results, and the cycle-to-cycle
+# sequence converges to a periodic steady state from a cold start (ambient gas everywhere), and
+# from a different initial condition to the same periodic state.
+import engine.eng_util { eng_abs }
+import engine.eng_testkit { etk_check, etk_near, etk_finish }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_engine { EngSys, EngCycle, eng_sys_new, eng_run_cycle, eng_run_steady, eng_plenum_new }
+import engine.eng_util { eng_rpm_to_rads }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    let pr: EngParams = eng_params_skyactiv()
+    let a: ptr<EngSys> = eng_sys_new(pr)
+    let b: ptr<EngSys> = eng_sys_new(pr)
+    a.throttle = 0.6
+    b.throttle = 0.6
+    a.adv = 22.0
+    b.adv = 22.0
+    a.omega = eng_rpm_to_rads(2500.0)
+    b.omega = eng_rpm_to_rads(2500.0)
+    let mut same: bool = true
+    let mut first: f64 = 0.0
+    printf("cycle  imep_n[bar]  dIMEP[rel]  p_im[bar]\n")
+    let mut prev: f64 = 0.0
+    let mut seq_ok: bool = true
+    for k in 0 to 40 {
+        eng_run_cycle(a)
+        eng_run_cycle(b)
+        if a.last.imep_n != b.last.imep_n or a.last.torque != b.last.torque or a.last.p_max != b.last.p_max or a.pim.p != b.pim.p {
+            same = false
+        }
+        if k == 0 {
+            first = a.last.imep_n
+        }
+        if k % 4 == 0 or k > 36 {
+            printf("%3d  %10.5f  %10.2e  %8.5f\n", k, a.last.imep_n / 1.0e5, eng_abs(a.last.imep_n - prev) / a.last.imep_n, a.last.p_im / 1.0e5)
+        }
+        prev = a.last.imep_n
+    }
+    etk_check("two runs are bit-identical (IMEP, torque, peak pressure, manifold pressure)", same)
+    let last_change: f64 = eng_abs(a.last.imep_n - prev)
+    etk_check("first cycle differs from the settled cycle (the start is cold)", eng_abs(first - a.last.imep_n) / a.last.imep_n > 0.01)
+    # Periodic: one more cycle changes IMEP by less than 1e-5 relative.
+    eng_run_cycle(a)
+    let rel: f64 = eng_abs(a.last.imep_n - prev) / a.last.imep_n
+    printf("change over the 41st cycle: %.2e relative\n", rel)
+    etk_check("periodic steady state: |dIMEP| < 1e-5 over one cycle after 40", rel < 1.0e-5)
+
+    # A different start (manifold at 40 kPa, hot exhaust) reaches the same periodic state.
+    let c: ptr<EngSys> = eng_sys_new(pr)
+    c.throttle = 0.6
+    c.adv = 22.0
+    c.omega = eng_rpm_to_rads(2500.0)
+    c.pim = eng_plenum_new(pr.v_im, 4.0e4, 330.0, c.fl)
+    c.pex = eng_plenum_new(pr.v_em, 1.6e5, 900.0, c.fl)
+    for k in 0 to 60 {
+        eng_run_cycle(c)
+    }
+    for k in 0 to 20 {
+        eng_run_cycle(a)
+    }
+    let d: f64 = eng_abs(c.last.imep_n - a.last.imep_n) / a.last.imep_n
+    printf("IMEP after different starts: %.5f vs %.5f bar (relative difference %.2e)\n", c.last.imep_n / 1.0e5, a.last.imep_n / 1.0e5, d)
+    etk_check("both starts reach the same periodic state within 1e-4", d < 1.0e-4)
+    return etk_finish()
+}

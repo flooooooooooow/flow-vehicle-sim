@@ -1,0 +1,185 @@
+# The same maneuvers on the standalone integrator (vehicle.vehicle) and on the physics engine
+# (vehicle.enginecar). Both use the same tire, drivetrain, brake and aero models. The engine
+# variant has no hub mass and a series spring rate (see libraries/vehicle-sim/src/vehicle/enginecar.flow).
+import herbie.control { PIDParameters, PIDState }
+import physics.world { World, world_new, world_pos, world_rot, world_lin_vel, world_ang_vel, world_state_hash }
+import physics.math.vec3 { Vec3, vec3_length }
+import vehicle.enginecar { EngineCar, EngineStep, engineCarCreate, engineCarStep, engineCarLaunch, engineForwardSpeed }
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, vehicleStep, vehicleAtRest, forwardSpeed, withVelocity, withWheelSpin }
+import vehicle.presets { combustionCar, combustionDriveState, combustionDriveStateAt, withTire }
+import vehicle.driver { PedalResult, speedController, speedPidInit, speedPidParams }
+import vehicle.driveline { DrivelineState }
+import vehicle.terrain { Terrain, terrainPlane }
+import vehicle.vmath { vec, absd }
+
+const DT: f64 = 0.002
+
+struct SteerEnd {
+    yaw: f64,
+    x: f64,
+    z: f64
+}
+
+function brakeStandalone(p: VehicleParams, t: Terrain) -> f64 {
+    let v0: f64 = 100.0 / 3.6
+    let mut s: VehicleState = withWheelSpin(withVelocity(vehicleAtRest(p, 0.0, 0.0, 0.0, t, combustionDriveStateAt(p.drive, 4, v0, p.tire.radius), 20.0), vec(v0, 0.0, 0.0)), v0 / p.tire.radius)
+    let u: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 1.0, regen: 0.0, ambient: 20.0 }
+    let x0: f64 = s.position.x
+    let mut k: i32 = 0
+    while forwardSpeed(s) > 0.05 and k < 5000 {
+        s = vehicleStep(s, p, u, t, DT).state
+        k = k + 1
+    }
+    return s.position.x - x0
+}
+
+function brakeEngine(p: VehicleParams, t: Terrain) -> f64 {
+    let v0: f64 = 100.0 / 3.6
+    let mut w: World = world_new(8, 2)
+    let c0: EngineCar = engineCarCreate(&w, p, t, 0.0, 0.0, 0.0, combustionDriveStateAt(p.drive, 4, v0, p.tire.radius), 20.0)
+    let mut c: EngineCar = engineCarLaunch(&w, c0, p, v0, combustionDriveStateAt(p.drive, 4, v0, p.tire.radius))
+    let u: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 1.0, regen: 0.0, ambient: 20.0 }
+    let x0: f64 = world_pos(&w, c.chassis).x
+    let mut k: i32 = 0
+    while engineForwardSpeed(&w, c) > 0.05 and k < 5000 {
+        c = engineCarStep(&w, c, p, u, DT).car
+        k = k + 1
+    }
+    return world_pos(&w, c.chassis).x - x0
+}
+
+function steerStandalone(p: VehicleParams, t: Terrain) -> SteerEnd {
+    let mut s: VehicleState = withWheelSpin(withVelocity(vehicleAtRest(p, 0.0, 0.0, 0.0, t, combustionDriveStateAt(p.drive, 3, 20.0, p.tire.radius), 20.0), vec(20.0, 0.0, 0.0)), 20.0 / p.tire.radius)
+    let pid: PIDParameters = speedPidParams()
+    let mut ps: PIDState = speedPidInit()
+    for k in 0 to 3500 {
+        let time: f64 = (k as f64) * DT
+        let pr: PedalResult = speedController(ps, pid, 20.0, forwardSpeed(s), DT)
+        ps = pr.state
+        let mut steer: f64 = 0.0
+        if time > 0.5 {
+            steer = 0.012
+        }
+        s = vehicleStep(s, p, VehicleInputs { steer: steer, throttle: pr.pedals.throttle, brake: pr.pedals.brake, regen: 0.0, ambient: 20.0 }, t, DT).state
+    }
+    return SteerEnd { yaw: s.angularVelocity.y, x: s.position.x, z: s.position.z }
+}
+
+function steerEngine(p: VehicleParams, t: Terrain) -> SteerEnd {
+    let mut w: World = world_new(8, 2)
+    let c0: EngineCar = engineCarCreate(&w, p, t, 0.0, 0.0, 0.0, combustionDriveStateAt(p.drive, 3, 20.0, p.tire.radius), 20.0)
+    let mut c: EngineCar = engineCarLaunch(&w, c0, p, 20.0, combustionDriveStateAt(p.drive, 3, 20.0, p.tire.radius))
+    let pid: PIDParameters = speedPidParams()
+    let mut ps: PIDState = speedPidInit()
+    for k in 0 to 3500 {
+        let time: f64 = (k as f64) * DT
+        let pr: PedalResult = speedController(ps, pid, 20.0, engineForwardSpeed(&w, c), DT)
+        ps = pr.state
+        let mut steer: f64 = 0.0
+        if time > 0.5 {
+            steer = 0.012
+        }
+        c = engineCarStep(&w, c, p, VehicleInputs { steer: steer, throttle: pr.pedals.throttle, brake: pr.pedals.brake, regen: 0.0, ambient: 20.0 }, DT).car
+    }
+    return SteerEnd { yaw: world_ang_vel(&w, c.chassis).y, x: world_pos(&w, c.chassis).x, z: world_pos(&w, c.chassis).z }
+}
+
+function accelStandalone(p: VehicleParams, t: Terrain) -> f64 {
+    let mut s: VehicleState = vehicleAtRest(p, 0.0, 0.0, 0.0, t, combustionDriveState(p.drive), 20.0)
+    let hold: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.3, regen: 0.0, ambient: 20.0 }
+    for k in 0 to 500 {
+        s = vehicleStep(s, p, hold, t, DT).state
+    }
+    let go: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 1.0, brake: 0.0, regen: 0.0, ambient: 20.0 }
+    let mut k: i32 = 0
+    while forwardSpeed(s) < 27.77777777777778 and k < 20000 {
+        s = vehicleStep(s, p, go, t, DT).state
+        k = k + 1
+    }
+    return (k as f64) * DT
+}
+
+function accelEngine(p: VehicleParams, t: Terrain) -> f64 {
+    let mut w: World = world_new(8, 2)
+    let mut c: EngineCar = engineCarCreate(&w, p, t, 0.0, 0.0, 0.0, combustionDriveState(p.drive), 20.0)
+    let hold: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.3, regen: 0.0, ambient: 20.0 }
+    for k in 0 to 500 {
+        c = engineCarStep(&w, c, p, hold, DT).car
+    }
+    let go: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 1.0, brake: 0.0, regen: 0.0, ambient: 20.0 }
+    let mut k: i32 = 0
+    while engineForwardSpeed(&w, c) < 27.77777777777778 and k < 20000 {
+        c = engineCarStep(&w, c, p, go, DT).car
+        k = k + 1
+    }
+    return (k as f64) * DT
+}
+
+function rideHeights(p: VehicleParams, t: Terrain) -> f64 {
+    let mut w: World = world_new(8, 2)
+    let mut c: EngineCar = engineCarCreate(&w, p, t, 0.0, 0.0, 0.0, combustionDriveState(p.drive), 20.0)
+    let hold: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.25, regen: 0.0, ambient: 20.0 }
+    for k in 0 to 2500 {
+        c = engineCarStep(&w, c, p, hold, DT).car
+    }
+    return world_pos(&w, c.chassis).y
+}
+
+function main() -> i32 {
+    let p: VehicleParams = combustionCar()
+    let t: Terrain = terrainPlane(20000.0, 0.0, 0.0, 0.0)
+    let rest: VehicleState = vehicleAtRest(p, 0.0, 0.0, 0.0, t, combustionDriveState(p.drive), 20.0)
+    let hEngine: f64 = rideHeights(p, t)
+    println("ride height after 5 s: standalone rest pose, engine (m):")
+    println(rest.position.y)
+    println(hEngine)
+    if absd(hEngine - rest.position.y) > 0.002 {
+        println("FAIL engine ride height differs by more than 2 mm")
+        return 1
+    }
+    let bs: f64 = brakeStandalone(p, t)
+    let be: f64 = brakeEngine(p, t)
+    println("braking distance from 100 km/h: standalone, engine (m), ratio:")
+    println(bs)
+    println(be)
+    println(be / bs)
+    if absd(be / bs - 1.0) > 0.08 {
+        println("FAIL braking distance differs by more than 8 percent")
+        return 2
+    }
+    let sa: SteerEnd = steerStandalone(p, t)
+    let sb: SteerEnd = steerEngine(p, t)
+    let ys: f64 = sa.yaw
+    let ye: f64 = sb.yaw
+    println("yaw rate at 7 s after a 0.012 rad step steer: standalone, engine (rad/s), ratio:")
+    println(ys)
+    println(ye)
+    println(ye / ys)
+    if absd(ye / ys - 1.0) > 0.06 {
+        println("FAIL steady yaw rate differs by more than 6 percent")
+        return 3
+    }
+    println("position after 7 s of the steer maneuver (m): standalone x, z; engine x, z; offset (m):")
+    println(sa.x)
+    println(sa.z)
+    println(sb.x)
+    println(sb.z)
+    let offset: f64 = sqrt((sa.x - sb.x) * (sa.x - sb.x) + (sa.z - sb.z) * (sa.z - sb.z))
+    println(offset)
+    if offset > 0.03 * sa.x {
+        println("FAIL trajectories differ by more than 3 percent of the distance travelled")
+        return 5
+    }
+    let accS: f64 = accelStandalone(p, t)
+    let ae: f64 = accelEngine(p, t)
+    println("0 to 100 km/h: standalone, engine (s), ratio:")
+    println(accS)
+    println(ae)
+    println(ae / accS)
+    if absd(ae / accS - 1.0) > 0.06 {
+        println("FAIL 0-100 time differs by more than 6 percent")
+        return 4
+    }
+    println("PASS engine-backed variant matches the standalone integrator")
+    return 0
+}

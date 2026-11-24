@@ -1,0 +1,50 @@
+import vehicle.metrics.transient { trnBode, trnBodeCount }
+import vehicle.numeric { nmAlloc }
+import vehicle.hifipreset { hpSaloon }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.roadsurface { rsfFlat }
+import vehicle.vmath { absd }
+
+function main() -> i32 {
+    let p = hpSaloon(dtrCombustionSaloon(), false)
+    let o: ptr<f64> = nmAlloc(88)
+    trnBode(p, rsfFlat(), 80.0 / 3.6, 5, 0.012, 0.001, o)
+    println("f Hz, yaw gain error %, yaw phase error deg:")
+    let mut ok: bool = true
+    let mut lowGain: f64 = 0.0
+    let mut phase3: f64 = 0.0
+    for q in 0 to 8 {
+        let b: i32 = q * 11
+        let f: f64 = o[b]
+        let ge: f64 = 100.0 * (o[b + 1] / o[b + 7] - 1.0)
+        let pe: f64 = (o[b + 2] - o[b + 8]) * 57.29578
+        println(f)
+        println(ge)
+        println(pe)
+        let gmax: f64 = if f <= 1.0 { 8.0 } else { 15.0 }
+        let pmax: f64 = if f <= 1.5 { 7.0 } else { 20.0 }
+        if absd(ge) > gmax or absd(pe) > pmax {
+            ok = false
+        }
+        if q == 0 {
+            lowGain = o[b + 1]
+        }
+        if q == 7 {
+            phase3 = pe
+        }
+    }
+    println("low frequency yaw gain (1/s) and roll rate gain at 1 Hz:")
+    println(lowGain)
+    println(o[4 * 11 + 5])
+    if not ok {
+        println("FAIL Bode error outside band")
+        return 1
+    }
+    # Tire relaxation adds lag the bicycle does not have, so the phase error at 3 Hz is negative.
+    if phase3 > 0.0 {
+        println("FAIL expected extra phase lag from tire relaxation")
+        return 2
+    }
+    println("PASS trn_bode")
+    return 0
+}

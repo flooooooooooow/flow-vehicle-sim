@@ -1,0 +1,77 @@
+# Skidpad: the combustion car circles a 40 m radius at a rising speed, driven by the
+# pure-pursuit autopilot. Body roll, load transfer and rising lateral g show on the HUD.
+#
+# Record: flow record examples/vehicle/corner.flow --frames 100 --stride 1 --width 400 --gif docs/media/corner.gif
+
+import "stdlib/gfx.flow"
+import "stdlib/text.flow"
+import "stdlib/render3d.flow"
+import vehicle.vmath { Vec3d, vec, qrotate, vdot, absd, mind }
+import vehicle.terrain { Terrain }
+import vehicle.track { Track, trackCircle, trackTerrain }
+import vehicle.driver { Path }
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, StepDiag, vehicleStep, vehicleAtRest, getWheelDiag, forwardSpeed, withVelocity, withWheelSpin }
+import vehicle.presets { combustionCar, combustionDriveStateAt }
+import vehicle.driveline { drivelineRpm }
+import vehicle.steering { SteerAngles, ackermannAngles }
+import vehicle.autopilot { Autopilot, AutopilotResult, autopilotInit, autopilotStep }
+import vehicle.view { ChaseCamera, HudData, chaseInit, chaseStep, viewSetup, viewFrame }
+
+const WIN_W: i32 = 480
+const WIN_H: i32 = 360
+const DT: f64 = 0.002
+const STEPS_PER_FRAME: i32 = 60
+const MAX_FRAMES: i32 = 100000
+
+function main() -> i32 {
+    let track: Track = trackCircle(40.0, 4.5)
+    let terrain: Terrain = trackTerrain(track, 181, 1.5, -135.0, -135.0)
+    let path: Path = track.path
+    let car: VehicleParams = combustionCar()
+    let v0: f64 = 9.0
+    let start: VehicleState = vehicleAtRest(car, path.x[0], path.z[0], 0.0, terrain, combustionDriveStateAt(car.drive, 2, v0, car.tire.radius), 20.0)
+    let mut s: VehicleState = withWheelSpin(withVelocity(start, vec(v0, 0.0, 0.0)), v0 / car.tire.radius)
+    let mut ap: Autopilot = autopilotInit(path, s.position.x, s.position.z)
+    let mut cam: ChaseCamera = chaseInit(s)
+    if !viewSetup(WIN_W, WIN_H) {
+        println("render3d init failed")
+        return 1
+    }
+    let g: Gfx = gfx_open(WIN_W, WIN_H, "Skidpad")
+    let wb: f64 = car.frontAxle + car.rearAxle
+    let mut inputs: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.0, regen: 0.0, ambient: 20.0 }
+    let mut diag: StepDiag = vehicleStep(s, car, inputs, terrain, DT).diag
+    let mut frame: i32 = 0
+    let mut time: f64 = 0.0
+    while frame < MAX_FRAMES {
+        if !gfx_frame_pump(g) {
+            break
+        }
+        for k in 0 to STEPS_PER_FRAME {
+            # Target speed ramps from 9 m/s at 1.4 m/s per second up to 18 m/s (0.8 g at this radius).
+            let target: f64 = mind(18.0, v0 + 1.4 * time)
+            let r: AutopilotResult = autopilotStep(ap, s, car, path, target / 15.0, 20.0, DT)
+            ap = r.autopilot
+            inputs = r.inputs
+            let res: StepResult = vehicleStep(s, car, inputs, terrain, DT)
+            s = res.state
+            diag = res.diag
+            time = time + DT
+        }
+        cam = chaseStep(cam, s, terrain, 9.0, 3.2, 0.5)
+        let ack: SteerAngles = ackermannAngles(wb, car.frontTrack, s.steer)
+        let hud: HudData = HudData {
+            speedKmh: forwardSpeed(s) * 3.6, rpm: drivelineRpm(car.drive, s.drive), gear: s.drive.gear, electric: false,
+            powerKw: 0.0, soc: 0.0,
+            load0: getWheelDiag(diag, 0).normal, load1: getWheelDiag(diag, 1).normal,
+            load2: getWheelDiag(diag, 2).normal, load3: getWheelDiag(diag, 3).normal,
+            throttle: inputs.throttle, brake: inputs.brake, time: time, label: "SKIDPAD R 40 M",
+            gLabel: "LAT G", gValue: absd(vdot(s.acceleration, qrotate(s.orientation, vec(0.0, 0.0, 1.0)))) / 9.80665,
+            extraLabel: "STEER DEG", extraValue: s.steer * 57.29577951308232
+        }
+        viewFrame(g, WIN_W, WIN_H, cam, s, car, terrain, path, ap.nearest, ack.left, ack.right, hud)
+        frame = frame + 1
+    }
+    gfx_close(g)
+    return 0
+}

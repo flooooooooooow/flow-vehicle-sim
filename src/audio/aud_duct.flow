@@ -1,0 +1,377 @@
+# @module audio.aud_duct
+# Builders for the exhaust and intake networks from the waveguide blocks, and the per-block update
+# of their gas state. Every dimension below is an assumption of this model (typical passenger car
+# values, scaled with the cylinder bore or the displacement where noted); the documentation
+# lists them in a table. Sources of the formulas are in aud_wg, aud_elements and aud_air.
+#
+# Exhaust, inline engines: one runner per cylinder (source at the valve end) -> collector ->
+# downpipe -> catalyst (series resistance plus monolith duct) -> mid pipe -> Helmholtz resonator
+# (side branch) -> muffler inlet pipe -> expansion chamber (area ratio 6) -> perforated cavity pipe
+# -> packed absorber section -> tail pipe -> radiating end.
+# V6: three runners per bank -> bank collector -> bank pipe -> merge into the downpipe.
+# Gas temperature along the exhaust: T(x) = T_amb + (T_exh - T_amb) exp(-x / L_cool), L_cool = 3.5 m
+# (assumption: Newton cooling of the gas by the pipe wall) from the plenum temperature of the
+# source table at the collector end of the runners.
+#
+# Intake: one runner per cylinder (source at the valve end, a sink) -> plenum duct (area V / L)
+# -> throttle (series resistance) -> throttle body -> duct -> air box (wide duct) -> air filter
+# (series resistance) -> snorkel ->
+# radiating mouth. Intake gas is air at 310 K (assumption).
+#
+# Throttle resistance: linearisation of the orifice law dp = rho (Q / (Cd A))^2 / 2 about the mean
+# volume flow Qm: R = rho Qm / (Cd A)^2 (Heywood chapter 6 orifice flow; Munjal for a flow
+# resistance in series). Clamped to 200 Z0.
+
+import audio.aud_util { AUD_PI, aud_alloc, aud_alloc_i, aud_max, aud_min }
+import audio.aud_air { AUD_P_ATM, AUD_R_AIR, AUD_R_EXH, aud_c_air, aud_c_exh, aud_rho_air, aud_rho_exh, aud_gamma_exh, aud_alpha_wall, aud_mu }
+import audio.aud_wg { AudNet, AUD_J_SCATTER, AUD_J_SERIES, AUD_J_SOURCE, AUD_J_RADIATE, aud_net_new, aud_net_add_pipe, aud_net_add_junction, aud_net_connect, aud_net_set_gas, aud_net_set_alpha, aud_net_set_lowpass, aud_net_set_mach, aud_net_set_radiator, aud_net_set_radiation, aud_net_set_branch, aud_net_update }
+import audio.aud_elements { aud_neck_leff, aud_helm_mass, aud_helm_compliance, aud_perf_mass, aud_perf_resist, aud_cat_resist, aud_absorber_fit }
+import audio.aud_spec { AudSpec }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const AUD_MAXPIPE: i32 = 40
+export const AUD_MAXJ: i32 = 40
+
+# Network plus the indices and per-pipe data the update needs.
+export struct AudDuct {
+    net: ptr<AudNet>,
+    is_exh: i32,
+    ncyl: i32,
+    src: ptr<i32>,
+    tail: i32,
+    npipe: i32,
+    px: ptr<f64>,
+    pk: ptr<i32>,
+    pr: ptr<f64>,
+    j_helm: i32,
+    j_perf: i32,
+    j_cat: i32,
+    j_thr: i32,
+    p_abs: i32,
+    p_cat: i32,
+    p_tail: i32,
+    conv: i32,
+    loss_scale: f64,
+    # branch geometry
+    helm_v: f64,
+    helm_a: f64,
+    helm_l: f64,
+    perf_v: f64,
+    perf_n: f64,
+    perf_d: f64,
+    perf_t: f64,
+    cat_dh: f64,
+    cat_phi: f64,
+    cat_l: f64,
+    cat_s: f64,
+    abs_len: f64,
+    abs_sigma: f64,
+    abs_psi: f64,
+    thr_a_bore: f64,
+    thr_a0: f64,
+    thr_leak: f64,
+    thr_cd: f64,
+    fit: ptr<f64>
+}
+
+# Add a pipe of length l and radius r whose midpoint is x metres from the collector. Kind tags
+# the pipe for the update: 0 plain, 1 runner.
+function add_pipe(d: ptr<AudDuct>, l: f64, r: f64, x0: f64, kind: i32) -> i32 {
+    let i: i32 = aud_net_add_pipe(d.net, l, AUD_PI * r * r, 340.0, 1.2)
+    d.px[i] = x0 + 0.5 * l
+    d.pk[i] = kind
+    d.pr[i] = r
+    d.npipe = i + 1
+    return i
+}
+
+function junction(d: ptr<AudDuct>, kind: i32) -> i32 {
+    return aud_net_add_junction(d.net, kind)
+}
+
+function conn(d: ptr<AudDuct>, j: i32, p: i32, e: i32) -> void {
+    aud_net_connect(d.net, j, p, e)
+}
+
+function blank(is_exh: i32, ncyl: i32) -> ptr<AudDuct> {
+    let d: ptr<AudDuct> = calloc(1, sizeof<AudDuct>()) as ptr<AudDuct>
+    d[0] = AudDuct {
+        net: aud_net_new(AUD_MAXPIPE, AUD_MAXJ, 44100.0), is_exh: is_exh, ncyl: ncyl, src: aud_alloc_i(8), tail: 0, npipe: 0,
+        px: aud_alloc(AUD_MAXPIPE), pk: aud_alloc_i(AUD_MAXPIPE), pr: aud_alloc(AUD_MAXPIPE),
+        j_helm: -1, j_perf: -1, j_cat: -1, j_thr: -1, p_abs: -1, p_cat: -1, p_tail: -1, conv: 0, loss_scale: 1.0,
+        helm_v: 0.0, helm_a: 0.0, helm_l: 0.0, perf_v: 0.0, perf_n: 0.0, perf_d: 0.0, perf_t: 0.0,
+        cat_dh: 0.001, cat_phi: 0.75, cat_l: 0.15, cat_s: 0.0, abs_len: 0.0, abs_sigma: 8000.0, abs_psi: 0.15,
+        thr_a_bore: 0.0, thr_a0: 0.0, thr_leak: 0.0, thr_cd: 0.8, fit: aud_alloc(2)
+    }
+    return d
+}
+
+export function aud_exhaust_new(spec: ptr<AudSpec>, fs: f64) -> ptr<AudDuct> {
+    let d: ptr<AudDuct> = blank(1, spec.ncyl)
+    d.net.fs = fs
+    # Wall loss is the laminar viscothermal value times 3 (assumption: turbulent flow and
+    # roughness raise the damping of an exhaust pipe above the Kirchhoff value).
+    d.loss_scale = 3.0
+    let n: i32 = spec.ncyl
+    let sc: f64 = spec.disp_scale
+    let r_run: f64 = 0.2 * spec.bore
+    let r_main: f64 = 0.027 * sqrt(sc)
+    let r_tail: f64 = 0.0225 * sqrt(sc)
+    let s_main: f64 = AUD_PI * r_main * r_main
+    let mut x: f64 = 0.0
+    let mut jdown: i32 = 0
+    let mut pdown: i32 = 0
+    if spec.nbank == 1 {
+        let jc: i32 = junction(d, AUD_J_SCATTER)
+        for k in 0 to n {
+            let p: i32 = add_pipe(d, 0.32, r_run, 0.0, 1)
+            let js: i32 = junction(d, AUD_J_SOURCE)
+            conn(d, js, p, 0)
+            d.src[k] = js
+            conn(d, jc, p, 1)
+        }
+        x = 0.32
+        pdown = add_pipe(d, 0.45, r_main, x, 0)
+        conn(d, jc, pdown, 0)
+        x = x + 0.45
+    } else {
+        let jb0: i32 = junction(d, AUD_J_SCATTER)
+        let jb1: i32 = junction(d, AUD_J_SCATTER)
+        for k in 0 to n {
+            let p: i32 = add_pipe(d, 0.30, r_run, 0.0, 1)
+            let js: i32 = junction(d, AUD_J_SOURCE)
+            conn(d, js, p, 0)
+            d.src[k] = js
+            if spec.bank[k] == 0 {
+                conn(d, jb0, p, 1)
+            } else {
+                conn(d, jb1, p, 1)
+            }
+        }
+        let pb0: i32 = add_pipe(d, 0.50, 0.0215 * sqrt(sc), 0.30, 0)
+        let pb1: i32 = add_pipe(d, 0.50, 0.0215 * sqrt(sc), 0.30, 0)
+        conn(d, jb0, pb0, 0)
+        conn(d, jb1, pb1, 0)
+        let jm: i32 = junction(d, AUD_J_SCATTER)
+        conn(d, jm, pb0, 1)
+        conn(d, jm, pb1, 1)
+        x = 0.80
+        pdown = add_pipe(d, 0.45, r_main, x, 0)
+        conn(d, jm, pdown, 0)
+        x = x + 0.45
+    }
+    # catalyst: series resistance with the area change into the monolith, then the monolith duct
+    d.cat_s = 0.0079 * sc
+    let jcat: i32 = junction(d, AUD_J_SERIES)
+    d.j_cat = jcat
+    conn(d, jcat, pdown, 1)
+    let pcat: i32 = add_pipe(d, d.cat_l, 0.0, x, 0)
+    d.p_cat = pcat
+    d.net.area[pcat] = d.cat_phi * d.cat_s
+    d.pr[pcat] = sqrt(d.cat_phi * d.cat_s / AUD_PI)
+    conn(d, jcat, pcat, 0)
+    x = x + d.cat_l
+    let jc2: i32 = junction(d, AUD_J_SCATTER)
+    conn(d, jc2, pcat, 1)
+    let pmid: i32 = add_pipe(d, 0.60, r_main, x, 0)
+    conn(d, jc2, pmid, 0)
+    x = x + 0.60
+    # Helmholtz resonator on the junction after the mid pipe
+    let jh: i32 = junction(d, AUD_J_SCATTER)
+    d.j_helm = jh
+    d.helm_v = 2.5e-3 * sc
+    d.helm_a = AUD_PI * 0.015 * 0.015
+    d.helm_l = 0.06
+    conn(d, jh, pmid, 1)
+    let pin: i32 = add_pipe(d, 0.35, r_main, x, 0)
+    conn(d, jh, pin, 0)
+    x = x + 0.35
+    # expansion chamber, area ratio 6 against the inlet pipe
+    let j1: i32 = junction(d, AUD_J_SCATTER)
+    conn(d, j1, pin, 1)
+    let pch: i32 = add_pipe(d, 0.45, r_main * sqrt(6.0), x, 0)
+    conn(d, j1, pch, 0)
+    x = x + 0.45
+    let j2: i32 = junction(d, AUD_J_SCATTER)
+    conn(d, j2, pch, 1)
+    # perforated cavity pipe, then packed absorber section
+    let pperf: i32 = add_pipe(d, 0.12, r_tail, x, 0)
+    conn(d, j2, pperf, 0)
+    x = x + 0.12
+    let jp: i32 = junction(d, AUD_J_SCATTER)
+    d.j_perf = jp
+    d.perf_v = 1.2e-3 * sc
+    d.perf_n = 80.0
+    d.perf_d = 0.003
+    d.perf_t = 0.0015
+    conn(d, jp, pperf, 1)
+    let pabs: i32 = add_pipe(d, 0.40, r_tail, x, 0)
+    d.p_abs = pabs
+    d.abs_len = 0.40
+    conn(d, jp, pabs, 0)
+    x = x + 0.40
+    let j3: i32 = junction(d, AUD_J_SCATTER)
+    conn(d, j3, pabs, 1)
+    let p5: i32 = add_pipe(d, 0.20, r_tail, x, 0)
+    conn(d, j3, p5, 0)
+    x = x + 0.20
+    let j4: i32 = junction(d, AUD_J_SCATTER)
+    conn(d, j4, p5, 1)
+    let ptail: i32 = add_pipe(d, 0.90, r_tail, x, 0)
+    d.p_tail = ptail
+    conn(d, j4, ptail, 0)
+    let jt: i32 = junction(d, AUD_J_RADIATE)
+    conn(d, jt, ptail, 1)
+    d.tail = jt
+    aud_net_set_radiation(d.net, jt, 1.2, 1.0, 1.0)
+    return d
+}
+
+export function aud_intake_new(spec: ptr<AudSpec>, fs: f64) -> ptr<AudDuct> {
+    let d: ptr<AudDuct> = blank(0, spec.ncyl)
+    d.net.fs = fs
+    let n: i32 = spec.ncyl
+    let sc: f64 = spec.disp_scale
+    let r_run: f64 = 0.2 * spec.bore
+    let jpl: i32 = junction(d, AUD_J_SCATTER)
+    for k in 0 to n {
+        let p: i32 = add_pipe(d, 0.28, r_run, 0.0, 1)
+        let js: i32 = junction(d, AUD_J_SOURCE)
+        conn(d, js, p, 0)
+        d.src[k] = js
+        conn(d, jpl, p, 1)
+    }
+    # plenum: 3 L scaled, 0.2 m long
+    let s_pl: f64 = 3.0e-3 * sc / 0.20
+    let ppl: i32 = aud_net_add_pipe(d.net, 0.20, s_pl, 340.0, 1.2)
+    d.px[ppl] = 0.0
+    d.pk[ppl] = 0
+    d.pr[ppl] = sqrt(s_pl / AUD_PI)
+    d.npipe = ppl + 1
+    conn(d, jpl, ppl, 0)
+    let jth: i32 = junction(d, AUD_J_SERIES)
+    d.j_thr = jth
+    conn(d, jth, ppl, 1)
+    d.thr_a_bore = AUD_PI / 4.0 * spec.d_th * spec.d_th
+    d.thr_a0 = spec.th_a0 * 0.017453292519943295
+    d.thr_leak = spec.a_leak
+    d.thr_cd = spec.cd_th
+    let r_tb: f64 = 0.5 * spec.d_th
+    let ptb: i32 = add_pipe(d, 0.10, r_tb, 0.0, 0)
+    conn(d, jth, ptb, 0)
+    let j1: i32 = junction(d, AUD_J_SCATTER)
+    conn(d, j1, ptb, 1)
+    let pd: i32 = add_pipe(d, 0.35, 0.030 * sqrt(sc), 0.0, 0)
+    conn(d, j1, pd, 0)
+    let j2: i32 = junction(d, AUD_J_SCATTER)
+    conn(d, j2, pd, 1)
+    # air box: 8 L scaled, 0.25 m long
+    let s_ab: f64 = 8.0e-3 * sc / 0.25
+    let pab: i32 = aud_net_add_pipe(d.net, 0.25, s_ab, 340.0, 1.2)
+    d.px[pab] = 0.0
+    d.pk[pab] = 0
+    d.pr[pab] = sqrt(s_ab / AUD_PI)
+    d.npipe = pab + 1
+    conn(d, j2, pab, 0)
+    # air filter element: series flow resistance between the air box and the snorkel
+    let j3: i32 = junction(d, AUD_J_SERIES)
+    d.j_cat = j3
+    conn(d, j3, pab, 1)
+    let psn: i32 = add_pipe(d, 0.45, 0.032 * sqrt(sc), 0.0, 0)
+    d.p_tail = psn
+    conn(d, j3, psn, 0)
+    let jm: i32 = junction(d, AUD_J_RADIATE)
+    conn(d, jm, psn, 1)
+    d.tail = jm
+    aud_net_set_radiation(d.net, jm, 1.2, 1.0, 1.0)
+    return d
+}
+
+# Update gas properties, losses, branches and the resistances for the present temperature and
+# operating point. t_exh: exhaust plenum temperature (K, exhaust) or the intake air temperature;
+# mdot_cyl: mean mass flow per cylinder (kg/s); thr: throttle position 0..1 (intake). Called each
+# sub-block. Uses the arrays allocated at construction.
+export function aud_duct_update(d: ptr<AudDuct>, t_in: f64, t_amb: f64, mdot_cyl: f64, thr: f64) -> void {
+    let net: ptr<AudNet> = d.net
+    let p_gas: f64 = AUD_P_ATM * 1.05
+    let mdot_tot: f64 = mdot_cyl * (d.ncyl as f64)
+    for i in 0 to d.npipe {
+        let mut t: f64 = t_in
+        let mut c: f64 = 0.0
+        let mut rho: f64 = 0.0
+        let mut gam: f64 = 1.4
+        if d.is_exh == 1 {
+            t = t_amb + (t_in - t_amb) * exp(0.0 - d.px[i] / 3.5)
+            c = aud_c_exh(t)
+            rho = aud_rho_exh(p_gas, t)
+            gam = aud_gamma_exh(t)
+        } else {
+            c = aud_c_air(t)
+            rho = aud_rho_air(AUD_P_ATM, t)
+        }
+        let mut cc: f64 = c
+        let mut rr: f64 = rho
+        if i == d.p_abs and d.is_exh == 1 {
+            # absorber section: Delany and Bazley phase speed and impedance at 700 Hz
+            let x: f64 = rho * 700.0 / d.abs_sigma
+            cc = c / (1.0 + 0.0978 * pow(x, -0.700))
+            rr = rho * (1.0 + 0.0571 * pow(x, -0.754))
+        }
+        aud_net_set_gas(net, i, cc, rr)
+        let mut al: f64 = aud_alpha_wall(500.0, d.pr[i], t, rho, c, gam) * d.loss_scale
+        if d.pk[i] == 1 {
+            al = al * 1.0
+        }
+        aud_net_set_alpha(net, i, al)
+        if d.conv == 1 {
+            let area: f64 = net.area[i]
+            let mut m: f64 = mdot_tot
+            if d.pk[i] == 1 {
+                m = mdot_cyl
+            }
+            net.mach[i] = (m / (rho * area)) / c
+            aud_net_update(net, i)
+        }
+    }
+    if d.is_exh == 1 {
+        let ct: f64 = t_amb + (t_in - t_amb) * exp(0.0 - d.px[d.p_cat] / 3.5)
+        let rho_c: f64 = aud_rho_exh(p_gas, ct)
+        net.jq[d.j_cat] = aud_cat_resist(aud_mu(ct), d.cat_l, d.cat_dh, d.cat_phi, d.cat_s, 28.45)
+        let c_h: f64 = net.cc[net.jpipe[d.j_helm * 8]]
+        let rho_h: f64 = net.rho[net.jpipe[d.j_helm * 8]]
+        let a_neck: f64 = d.helm_a
+        let leff: f64 = aud_neck_leff(d.helm_l, sqrt(a_neck / AUD_PI))
+        aud_net_set_branch(net, d.j_helm, aud_helm_mass(rho_h, leff, a_neck), aud_helm_compliance(d.helm_v, rho_h, c_h), 0.2 * rho_h * c_h / a_neck)
+        let pp: i32 = net.jpipe[d.j_perf * 8]
+        let c_p: f64 = net.cc[pp]
+        let rho_p: f64 = net.rho[pp]
+        aud_net_set_branch(net, d.j_perf, aud_perf_mass(rho_p, d.perf_t, d.perf_d, d.perf_n), aud_helm_compliance(d.perf_v, rho_p, c_p), aud_perf_resist(rho_p, c_p, d.perf_d, d.perf_n, 0.5))
+        let pa: i32 = d.p_abs
+        let ta: f64 = t_amb + (t_in - t_amb) * exp(0.0 - d.px[pa] / 3.5)
+        let ca: f64 = aud_c_exh(ta)
+        let ra: f64 = aud_rho_exh(p_gas, ta)
+        aud_absorber_fit(d.abs_len, ra, ca, d.abs_sigma, d.abs_psi, 250.0, 2000.0, net.fs, d.fit)
+        net.gain[pa] = net.gain[pa] * d.fit[0]
+        aud_net_set_lowpass(net, pa, d.fit[1])
+        let pt: i32 = d.p_tail
+        aud_net_set_radiator(net, d.tail, d.pr[pt], net.cc[pt], false)
+    } else {
+        # throttle resistance
+        let a: f64 = d.thr_a0 + (1.5707963267948966 - d.thr_a0) * aud_min(1.0, aud_max(0.0, thr))
+        let area: f64 = d.thr_cd * d.thr_a_bore * (1.0 - cos(a) / cos(d.thr_a0)) + d.thr_leak
+        let rho: f64 = aud_rho_air(AUD_P_ATM, t_in)
+        let qm: f64 = mdot_tot / rho
+        let mut r: f64 = rho * qm / (area * area)
+        let z0: f64 = 1.0 / net.yy[net.jpipe[d.j_thr * 8]]
+        r = aud_min(r, 200.0 * z0)
+        net.jq[d.j_thr] = r
+        # air filter element: 0.5 rho c / S of the snorkel, about 6e4 Pa s/m^3 (assumption: the
+        # small-signal resistance of a paper element with 1.5 kPa drop at 50 L/s)
+        net.jq[d.j_cat] = 0.5 / net.yy[d.p_tail]
+        let pt: i32 = d.p_tail
+        aud_net_set_radiator(net, d.tail, d.pr[pt], net.cc[pt], false)
+    }
+}

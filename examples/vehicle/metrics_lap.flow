@@ -1,0 +1,58 @@
+# One lap of the generated track in the high-fidelity combustion car with full telemetry.
+# Writes docs/media/data/lap_telemetry.csv at 50 Hz. Run from the repository root:
+#   flow run examples/vehicle/metrics_lap.flow
+import vehicle.vmath { absd }
+import vehicle.track { Track, trackBuild }
+import vehicle.driver { Path }
+import vehicle.hifi { HvParams, HvState, HvInput, HvResult, hvStep }
+import vehicle.hifipreset { hpSaloon, hpAtRest }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.roadsurface { RoadSurface, rsfFlat }
+import vehicle.metrics.rig { rgSettle, rgInput }
+import vehicle.metrics.lapdriver { LpdDriver, LpdResult, lpdInit, lpdStep }
+import vehicle.metrics.laptimer { LapTimer, ltNew, ltUpdate }
+import vehicle.metrics.telemetry { TelRec, telOpen, telStep, telClose }
+
+function main() -> i32 {
+    let track: Track = trackBuild(30.0, 4.5, 3.5, 4.0)
+    let path: Path = track.path
+    let p: HvParams = hpSaloon(dtrCombustionSaloon(), false)
+    let road: RoadSurface = rsfFlat()
+    let dt: f64 = 0.002
+    let yaw0: f64 = atan2(-(path.z[1] - path.z[0]), path.x[1] - path.x[0])
+    let mut s: HvState = rgSettle(hpAtRest(p, path.x[0], path.z[0], yaw0, 20.0, 1), p, road, 2.0, dt)
+    let mut d: LpdDriver = lpdInit(path, s.position.x, s.position.z)
+    let mut lt: LapTimer = ltNew(track.length, 3)
+    let mut rec: TelRec = telOpen("docs/media/data/lap_telemetry.csv", 50.0)
+    let mut laps: i32 = 0
+    let mut passedHalf: bool = false
+    let mut maxCross: f64 = 0.0
+    let mut k: i32 = 0
+    let mut done: bool = false
+    let t0: f64 = s.time
+    while k < 60000 and not done {
+        let r: LpdResult = lpdStep(d, s, p, path, 1.0, laps, dt)
+        d = r.driver
+        let res: HvResult = hvStep(s, p, r.input, road, dt)
+        lt = ltUpdate(lt, s.time - t0, d.progress)
+        telStep(&rec, s, res.diag, r.input, p, road, lt, dt)
+        s = res.state
+        if d.crossTrack > maxCross {
+            maxCross = d.crossTrack
+        }
+        if d.nearest > path.count / 2 {
+            passedHalf = true
+        }
+        if passedHalf and d.nearest < 5 {
+            done = true
+        }
+        k = k + 1
+    }
+    let rows: i32 = telClose(&rec)
+    println("track length m, lap time s, max cross-track m, rows:")
+    println(track.length)
+    println((k as f64) * dt)
+    println(maxCross)
+    println(rows)
+    return 0
+}

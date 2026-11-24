@@ -1,0 +1,173 @@
+# @module vehicle.params.chronocar
+# Builders that turn the numbers of a converted vehicle data set into the research-grade vehicle
+# parameters (vehicle.hifi). A data module such as vehicle.params.chronoaudi, written by
+# tools/chrono_to_flow.py, supplies the numbers and calls these functions. Fields that a data set
+# does not give keep the value of the saloon preset, and the converter lists them.
+# Names carry a cc prefix.
+
+import herbie.thermal { ThermalState }
+import herbie.engine { MappedEngineParameters }
+import herbie.maps { Table2D }
+import vehicle.vmath { Vec3d, Mat3d, vec, minverse, qaxis, vzero, mdiag, vscale, qrotate }
+import vehicle.numeric { nmAlloc }
+import vehicle.kinematics { KinSpec, KinPose, kinPoseDesign, kinJacobian, kinArbPoint, kinSteerGain }
+import vehicle.suspunit { SuspUnit }
+import vehicle.mf62 { MfParams, MfScale }
+import vehicle.tiremodel { TmParams, tmPassenger205, tmInit, tmEffectiveRadius }
+import vehicle.steersys { SteerSys, stsInit }
+import vehicle.aeromap { amSaloon }
+import vehicle.drivetrain { DtrParams, dtrCombustionSaloon, dtrInit }
+import vehicle.torquemap { TqEngine }
+import vehicle.brakesys { BksParams, bksSaloon, bksInit }
+import vehicle.hifi { HvParams, HvState, HvCorner }
+
+# Tire: the coefficient set, the scale factors and the vertical model replace the preset. The
+# thermal nodes, the carcass stiffness and the slip limit keep the preset values.
+export function ccTire(mf: MfParams, scale: MfScale, rimRadius: f64, verticalStiffness: f64, verticalDamping: f64,
+                       breff: f64, dreff: f64, freff: f64) -> TmParams {
+    let b: TmParams = tmPassenger205()
+    return TmParams {
+        mf: mf, scale: scale,
+        r0: mf.r0, fnomin: mf.fnomin, nomPressure: mf.nomPressure, rimRadius: rimRadius,
+        verticalStiffness: verticalStiffness, verticalDamping: verticalDamping,
+        qfz1: verticalStiffness * mf.r0 / mf.fnomin, qfz2: 0.0, pfz1: b.pfz1,
+        bottomOffset: b.bottomOffset, bottomStiffness: b.bottomStiffness,
+        qre0: b.qre0, qv1: b.qv1, breff: breff, dreff: dreff, freff: freff,
+        longVl: mf.longVl, cfx: b.cfx, cfy: b.cfy, slipMax: b.slipMax,
+        atmosphere: b.atmosphere,
+        cSurface: b.cSurface, cCarcass: b.cCarcass, cGas: b.cGas,
+        kSurfaceCarcass: b.kSurfaceCarcass, kCarcassGas: b.kCarcassGas, kSurfaceRoad: b.kSurfaceRoad,
+        kSurfaceAir0: b.kSurfaceAir0, kSurfaceAir1: b.kSurfaceAir1, kCarcassAir0: b.kCarcassAir0,
+        kCarcassAir1: b.kCarcassAir1, kGasAir: b.kGasAir,
+        slipHeatShare: b.slipHeatShare, tempOptimum: b.tempOptimum, tempReference: b.tempReference,
+        tempCurvature: b.tempCurvature, muFloor: b.muFloor
+    }
+}
+
+# Brake system: equal disc torque on both axles, so the pad area follows from the maximum torque
+# T = 2 mu p A r at the maximum line pressure. Fade, ABS and the other controllers keep preset values.
+export function ccBrakes(maxTorque: f64, wheelbase: f64) -> BksParams {
+    let b: BksParams = bksSaloon()
+    let af: f64 = maxTorque / (2.0 * b.padMu * b.maxLinePressure * b.frontRadius)
+    let ar: f64 = maxTorque / (2.0 * b.padMu * b.maxLinePressure * b.rearRadius)
+    return BksParams {
+        frontArea: af, rearArea: ar, frontRadius: b.frontRadius, rearRadius: b.rearRadius,
+        maxLinePressure: b.maxLinePressure, rearPressureFactor: 1.0, pressureLag: b.pressureLag,
+        padMu: b.padMu, coldTemperature: b.coldTemperature, coldDrop: b.coldDrop, fadeStart: b.fadeStart,
+        fadeRange: b.fadeRange, fadeMinimum: b.fadeMinimum, damageRise: b.damageRise,
+        damageRecovery: b.damageRecovery, damageMax: b.damageMax, disc: b.disc,
+        coolingSpeedGain: b.coolingSpeedGain, absSlip: b.absSlip, absBand: b.absBand,
+        absRelease: b.absRelease, absApply: b.absApply, absMinSpeed: b.absMinSpeed, tcsSlip: b.tcsSlip,
+        tcsBrakeGain: b.tcsBrakeGain, tcsMaxBrake: b.tcsMaxBrake, tcsCutBand: b.tcsCutBand,
+        wheelbase: wheelbase, understeerGradient: b.understeerGradient, escDeadband: b.escDeadband,
+        escGain: b.escGain, escMaxBrake: b.escMaxBrake, escMinSpeed: b.escMinSpeed
+    }
+}
+
+# Drivetrain: gear ratios (reduction, first to last, count at most 8), final drive, drive axle
+# share (1 front, 0 rear), the engine and the shift speeds replace the preset.
+export function ccDrive(ratios: ptr<f64>, count: i32, finalDrive: f64, frontShare: f64, engine: TqEngine,
+                        idleRpm: f64, redlineRpm: f64, upshiftRpm: f64, downshiftRpm: f64) -> DtrParams {
+    let b: DtrParams = dtrCombustionSaloon()
+    return DtrParams {
+        kind: 0, gearRatios: ratios, gearCount: count, finalDrive: finalDrive, gearEfficiency: b.gearEfficiency,
+        frontShare: frontShare, engine: engine,
+        idleRpm: idleRpm, redlineRpm: redlineRpm, upshiftRpm: upshiftRpm, downshiftRpm: downshiftRpm,
+        shiftTime: b.shiftTime, inputInertia: b.inputInertia, propInertia: b.propInertia, sideInertia: b.sideInertia,
+        clutchCapacity: b.clutchCapacity, creepTorque: b.creepTorque, engageRpmStart: b.engageRpmStart,
+        engageRpmSpan: b.engageRpmSpan, clutchRampTime: b.clutchRampTime, clutchLockSlip: b.clutchLockSlip,
+        clutchLockMargin: b.clutchLockMargin, clutchRegSlip: b.clutchRegSlip,
+        frontDiff: b.frontDiff, rearDiff: b.rearDiff,
+        centreMaxTorque: b.centreMaxTorque, centreSlipScale: b.centreSlipScale, centreViscous: b.centreViscous,
+        shaftStiffness: b.shaftStiffness, shaftDamping: b.shaftDamping, maxSubstep: b.maxSubstep,
+        battery: b.battery, batteryThermal: b.batteryThermal, motor: b.motor,
+        maxCurrent: b.maxCurrent, maxElectricPower: b.maxElectricPower, currentGain: b.currentGain,
+        regenCurrent: b.regenCurrent, auxiliaryPower: b.auxiliaryPower
+    }
+}
+
+# Engine from a torque curve at full throttle and a curve at closed throttle (both net shaft
+# torque, N m, on the same rpm axis). The Herbie map is linear in throttle between the two curves.
+# Friction terms are zero so the net torque equals the published curve.
+export function ccEngine(rpm: ptr<f64>, full: ptr<f64>, closed: ptr<f64>, n: i32, crankInertia: f64) -> TqEngine {
+    let xs: ptr<f64> = nmAlloc(n)
+    let ys: ptr<f64> = nmAlloc(2)
+    let vs: ptr<f64> = nmAlloc(2 * n)
+    ys[0] = 0.0
+    ys[1] = 1.0
+    for i in 0 to n {
+        xs[i] = rpm[i]
+        vs[i * 2] = closed[i]
+        vs[i * 2 + 1] = full[i]
+    }
+    return TqEngine {
+        params: MappedEngineParameters {
+            crankInertia: crankInertia, viscousFriction: 0.0, constantFrictionTorque: 0.0,
+            fuelLowerHeatingValue: 43.0e6, brakeThermalEfficiency: 0.32
+        },
+        torqueMap: Table2D { xAxis: xs, yAxis: ys, values: vs, xCount: n, yCount: 2 }
+    }
+}
+
+# Assemble the parameters. Left and right corners come as four specs (0 FL, 1 FR, 2 RL, 3 RR).
+export function ccAssemble(k0: KinSpec, k1: KinSpec, k2: KinSpec, k3: KinSpec, unitFront: SuspUnit, unitRear: SuspUnit,
+                           sprungMass: f64, ixx: f64, iyy: f64, izz: f64, unsprungMass: f64, wheelInertia: f64,
+                           tire: TmParams, steer: SteerSys, drive: DtrParams, brakes: BksParams,
+                           underbodyY: f64) -> HvParams {
+    let inertia: Mat3d = mdiag(ixx, iyy, izz)
+    let arbY0: ptr<f64> = nmAlloc(4)
+    let arbR: ptr<f64> = nmAlloc(4)
+    for i in 0 to 4 {
+        let spec: KinSpec = if i == 0 { k0 } else { if i == 1 { k1 } else { if i == 2 { k2 } else { k3 } } }
+        let pose: KinPose = kinPoseDesign(spec)
+        arbY0[i] = kinArbPoint(spec, pose).y
+        arbR[i] = kinJacobian(spec, pose).dArb.y
+    }
+    return HvParams {
+        sprungMass: sprungMass, inertia: inertia, inertiaInverse: minverse(inertia),
+        k0: k0, k1: k1, k2: k2, k3: k3,
+        unitFront: unitFront, unitRear: unitRear, unsprungMass: unsprungMass, wheelInertia: wheelInertia,
+        arbY0: arbY0, arbRatio: arbR, tire: tire, coldPressure: tire.nomPressure,
+        aero: amSaloon(0), steer: steer, steerGain: kinSteerGain(k0, kinPoseDesign(k0)),
+        drive: drive, brakes: brakes,
+        wheelbase: k0.wc0.x - k2.wc0.x, underbodyY: underbodyY, work: nmAlloc(110), gravity: 9.80665
+    }
+}
+
+function ccCorner(p: HvParams, spec: KinSpec, ambient: f64) -> HvCorner {
+    return HvCorner {
+        travel: 0.0, rate: 0.0, spin: 0.0, spinAngle: 0.0, pose: kinPoseDesign(spec),
+        tire: tmInit(p.tire, ambient, p.coldPressure), brake: ThermalState { temperature: ambient },
+        rho: 0.0, brakePower: 0.0
+    }
+}
+
+# State at rest on a flat road at (x, z) with the given yaw. cgHeight is the height of the sprung
+# centre of mass above the road at the design pose.
+export function ccAtRest(p: HvParams, cgHeight: f64, x: f64, z: f64, yaw: f64, ambient: f64, gear: i32) -> HvState {
+    return HvState {
+        time: 0.0, position: vec(x, cgHeight, z), orientation: qaxis(vec(0.0, 1.0, 0.0), yaw),
+        velocity: vzero(), angularVelocity: vzero(), acceleration: vzero(), steer: stsInit(),
+        c0: ccCorner(p, p.k0, ambient), c1: ccCorner(p, p.k1, ambient), c2: ccCorner(p, p.k2, ambient),
+        c3: ccCorner(p, p.k3, ambient),
+        drive: dtrInit(p.drive, gear, 0.0, p.tire.r0, 0.8), brakes: bksInit(p.brakes, ambient)
+    }
+}
+
+# State rolling straight at speed (m/s) in the given gear, wheels turning at the effective rolling
+# radius under the static load, no heave or pitch velocity.
+export function ccAtSpeed(p: HvParams, cgHeight: f64, x: f64, z: f64, yaw: f64, speed: f64, gear: i32, ambient: f64) -> HvState {
+    let s0: HvState = ccAtRest(p, cgHeight, x, z, yaw, ambient, gear)
+    let re: f64 = tmEffectiveRadius(p.tire, 4000.0, speed / 0.33)
+    let w: f64 = speed / re
+    let fwd: Vec3d = qrotate(s0.orientation, vec(1.0, 0.0, 0.0))
+    return HvState {
+        time: 0.0, position: s0.position, orientation: s0.orientation, velocity: vscale(fwd, speed),
+        angularVelocity: vzero(), acceleration: vzero(), steer: s0.steer,
+        c0: HvCorner { travel: 0.0, rate: 0.0, spin: w, spinAngle: 0.0, pose: s0.c0.pose, tire: s0.c0.tire, brake: s0.c0.brake, rho: 0.0, brakePower: 0.0 },
+        c1: HvCorner { travel: 0.0, rate: 0.0, spin: w, spinAngle: 0.0, pose: s0.c1.pose, tire: s0.c1.tire, brake: s0.c1.brake, rho: 0.0, brakePower: 0.0 },
+        c2: HvCorner { travel: 0.0, rate: 0.0, spin: w, spinAngle: 0.0, pose: s0.c2.pose, tire: s0.c2.tire, brake: s0.c2.brake, rho: 0.0, brakePower: 0.0 },
+        c3: HvCorner { travel: 0.0, rate: 0.0, spin: w, spinAngle: 0.0, pose: s0.c3.pose, tire: s0.c3.tire, brake: s0.c3.brake, rho: 0.0, brakePower: 0.0 },
+        drive: dtrInit(p.drive, gear, speed, re, 0.8), brakes: s0.brakes
+    }
+}

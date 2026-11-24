@@ -1,0 +1,888 @@
+# @module vehicle.drivetrain
+# Drivetrain with a slipping clutch, a synchro-less gearbox, a final drive, front and rear
+# differentials, a centre coupling for all-wheel drive and compliant half-shafts. The wheels are
+# not part of this module: the caller passes the four wheel speeds and receives four wheel
+# torques, with the slope of each torque against its wheel speed for an implicit wheel update.
+#
+# Frames and signs. Wheel order 0 front left, 1 front right, 2 rear left, 3 rear right. Wheel
+# torque is positive when it drives the car forward. Speeds are rad/s of the wheel in the
+# forward-rolling direction. Reverse is not modelled.
+#
+# States: crank (or motor) speed we; axle mean speed W and difference speed D of the two side
+# gears of each driven axle (side gear speeds W +- D/2); half-shaft twist per wheel; the clutch
+# lock flag. The input shaft and propeller shaft speeds follow from kinematics.
+#
+# Equations (all are derived in docs/vehicle/drivetrain.md):
+#   engine         Je dwe/dt = Te - Tc
+#   input shaft    Ji dwi/dt = Tc - Tg,                    wi = R Wp while a gear is engaged
+#   gear mesh      Tout = e R Tg, e = eta if Tg wi >= 0, 1/eta otherwise   (Wong, ch. 3)
+#   propeller      Jp dWp/dt = Tout - Tf - Tr,             Wp = s Wf + (1 - s) Wr
+#   centre         Tf = s T' - Tb, Tr = (1 - s) T' + Tb,   Tb = Tmax tanh(dW/s0) + cv dW
+#   axle mean      2 Id dW/dt = ed Tin - Ts1 - Ts2
+#   axle difference  Id dD/dt = (t1 - t2) - (Ts1 - Ts2)
+#   half-shaft     Ts = k th + c (wd - w),  dth/dt = wd - w
+# The clutch carries Tc = Tcap clamp(slip / s0, -1, 1) while slipping and holds (locked) when
+# |slip| < lockSlip and the torque needed to hold is below lockMargin Tcap. It unlocks when the
+# needed torque exceeds Tcap. The margin gives the hysteresis that stops chatter.
+# Clutch torque capacity Tcap = mu n rm F (Gillespie, Fundamentals of Vehicle Dynamics, ch. 2 on
+# driveline torque transfer; Kelly and Wong for the dry clutch model); here Tcap is a parameter.
+#
+# Gear shifts without synchros: the gear is disengaged for shiftTime and the clutch is open. At
+# re-engagement the input shaft, which turned at engine speed, is forced to R Wp. The kinetic
+# energy mismatch 1/2 Ji (we - R Wp)^2 is reported as shift energy. The carrier side is assumed
+# heavy enough that its speed does not change in the impulse.
+
+import herbie.maps { Table2D }
+import herbie.engine { MappedEngineParameters, angularVelocityToRpm }
+import herbie.battery { BatteryParameters, BatteryState, BatteryResult, batteryStep, batteryOpenCircuitVoltage }
+import herbie.motors { DCMotorParameters, DCMotorState, dcMotorStep }
+import herbie.thermal { ThermalParameters, ThermalState, thermalStep }
+import vehicle.diffs { DifParams, DifOut, difOpen, difSplit, difLoss, difCoupling, difAbs, difWithEfficiency }
+import vehicle.torquemap { TqEngine, TqIn, TqOut, tqEvaluate }
+import vehicle.presets { engineTorqueMap }
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+}
+
+export struct DtrParams {
+    kind: i32,
+    gearRatios: ptr<f64>,
+    gearCount: i32,
+    finalDrive: f64,
+    gearEfficiency: f64,
+    frontShare: f64,
+    engine: TqEngine,
+    idleRpm: f64,
+    redlineRpm: f64,
+    upshiftRpm: f64,
+    downshiftRpm: f64,
+    shiftTime: f64,
+    inputInertia: f64,
+    propInertia: f64,
+    sideInertia: f64,
+    clutchCapacity: f64,
+    creepTorque: f64,
+    engageRpmStart: f64,
+    engageRpmSpan: f64,
+    clutchRampTime: f64,
+    clutchLockSlip: f64,
+    clutchLockMargin: f64,
+    clutchRegSlip: f64,
+    frontDiff: DifParams,
+    rearDiff: DifParams,
+    centreMaxTorque: f64,
+    centreSlipScale: f64,
+    centreViscous: f64,
+    shaftStiffness: f64,
+    shaftDamping: f64,
+    maxSubstep: f64,
+    battery: BatteryParameters,
+    batteryThermal: ThermalParameters,
+    motor: DCMotorParameters,
+    maxCurrent: f64,
+    maxElectricPower: f64,
+    currentGain: f64,
+    regenCurrent: f64,
+    auxiliaryPower: f64
+}
+
+export struct DtrState {
+    engineSpeed: f64,
+    motor: DCMotorState,
+    gear: i32,
+    pendingGear: i32,
+    shiftTimer: f64,
+    locked: i32,
+    engage: f64,
+    lockEvents: i32,
+    gearSign: f64,
+    frontSign: f64,
+    rearSign: f64,
+    wf: f64,
+    df: f64,
+    wr: f64,
+    dr: f64,
+    th0: f64,
+    th1: f64,
+    th2: f64,
+    th3: f64,
+    battery: BatteryState,
+    batteryTemperature: ThermalState,
+    fuelKg: f64
+}
+
+export struct DtrInput {
+    throttle: f64,
+    clutchPedal: f64,
+    gearRequest: i32,
+    regen: f64,
+    torqueCut: f64,
+    ambient: f64,
+    w0: f64,
+    w1: f64,
+    w2: f64,
+    w3: f64
+}
+
+export struct DtrOut {
+    state: DtrState,
+    t0: f64,
+    t1: f64,
+    t2: f64,
+    t3: f64,
+    d0: f64,
+    d1: f64,
+    d2: f64,
+    d3: f64,
+    rpm: f64,
+    engineTorque: f64,
+    enginePower: f64,
+    gear: i32,
+    clutchSlip: f64,
+    clutchTorque: f64,
+    locked: i32,
+    fuelRate: f64,
+    fuelPower: f64,
+    soc: f64,
+    batteryPower: f64,
+    batteryCurrent: f64,
+    batteryHeat: f64,
+    motorPower: f64,
+    motorLoss: f64,
+    clutchLoss: f64,
+    gearLoss: f64,
+    diffLoss: f64,
+    couplingLoss: f64,
+    shaftLoss: f64,
+    shiftEnergy: f64,
+    wheelPower: f64,
+    storedRate: f64,
+    elasticRate: f64,
+    engineFrictionPower: f64
+}
+
+# ---- Parameters ------------------------------------------------------------------------
+
+function dtrGearbox() -> ptr<f64> {
+    let g: ptr<f64> = malloc(56) as ptr<f64>
+    g[6] = 3.4
+    g[0] = 3.6
+    g[1] = 2.2
+    g[2] = 1.5
+    g[3] = 1.14
+    g[4] = 0.9
+    g[5] = 0.75
+    return g
+}
+
+function dtrBaseBattery() -> BatteryParameters {
+    return BatteryParameters {
+        capacityAmpHours: 60.0, nominalVoltage: 355.0, openCircuitSlope: 60.0,
+        ohmicResistance: 0.045, polarizationResistance: 0.02, polarizationCapacitance: 1500.0
+    }
+}
+
+function dtrBaseMotor() -> DCMotorParameters {
+    return DCMotorParameters {
+        resistance: 0.015, inductance: 0.0004, torqueConstant: 0.5, backEmfConstant: 0.5,
+        rotorInertia: 0.06, viscousDamping: 0.002
+    }
+}
+
+function dtrBaseParams(kind: i32) -> DtrParams {
+    let eng: MappedEngineParameters = MappedEngineParameters {
+        crankInertia: 0.18, viscousFriction: 0.03, constantFrictionTorque: 12.0,
+        fuelLowerHeatingValue: 43.0e6, brakeThermalEfficiency: 0.32
+    }
+    return DtrParams {
+        kind: kind, gearRatios: dtrGearbox(), gearCount: 6, finalDrive: 3.9, gearEfficiency: 0.96,
+        frontShare: 0.0,
+        engine: TqEngine { params: eng, torqueMap: engineTorqueMap() },
+        idleRpm: 900.0, redlineRpm: 7200.0, upshiftRpm: 6500.0, downshiftRpm: 2200.0, shiftTime: 0.25,
+        inputInertia: 0.02, propInertia: 0.05, sideInertia: 0.05,
+        clutchCapacity: 450.0, creepTorque: 15.0, engageRpmStart: 1100.0, engageRpmSpan: 1300.0,
+        clutchRampTime: 0.25, clutchLockSlip: 0.5, clutchLockMargin: 0.9, clutchRegSlip: 0.5,
+        frontDiff: difOpen(), rearDiff: difOpen(),
+        centreMaxTorque: 400.0, centreSlipScale: 2.0, centreViscous: 5.0,
+        shaftStiffness: 6000.0, shaftDamping: 25.0, maxSubstep: 0.00025,
+        battery: dtrBaseBattery(),
+        batteryThermal: ThermalParameters { mass: 300.0, specificHeatCapacity: 1000.0, heatTransferCoefficient: 8.0, exposedArea: 3.0 },
+        motor: dtrBaseMotor(),
+        maxCurrent: 600.0, maxElectricPower: 150000.0, currentGain: 0.5, regenCurrent: 250.0, auxiliaryPower: 400.0
+    }
+}
+
+# Combustion saloon as in vehicle.presets: six speeds 3.6 to 0.75, final drive 3.9, the same
+# torque map and Herbie engine parameters, rear wheel drive. Efficiencies 0.96 for the gearbox
+# and 0.97 for each differential give about 0.93 overall, close to the 0.92 of the existing model.
+export function dtrCombustionSaloon() -> DtrParams {
+    return dtrBaseParams(0)
+}
+
+# Electric car as in vehicle.presets: one ratio of 6.0, the same pack and motor, rear drive.
+export function dtrElectricCar() -> DtrParams {
+    let b: DtrParams = dtrBaseParams(1)
+    return DtrParams {
+        kind: 1, gearRatios: b.gearRatios, gearCount: 1, finalDrive: 6.0, gearEfficiency: 0.97,
+        frontShare: 0.0, engine: b.engine,
+        idleRpm: 0.0, redlineRpm: 1.0e9, upshiftRpm: 1.0e9, downshiftRpm: 0.0, shiftTime: 0.0,
+        inputInertia: 0.0, propInertia: 0.05, sideInertia: 0.05,
+        clutchCapacity: 1.0e9, creepTorque: 0.0, engageRpmStart: 0.0, engageRpmSpan: 1.0,
+        clutchRampTime: 0.0, clutchLockSlip: 0.5, clutchLockMargin: 0.9, clutchRegSlip: 0.5,
+        frontDiff: b.frontDiff, rearDiff: b.rearDiff,
+        centreMaxTorque: b.centreMaxTorque, centreSlipScale: b.centreSlipScale, centreViscous: b.centreViscous,
+        shaftStiffness: b.shaftStiffness, shaftDamping: b.shaftDamping, maxSubstep: b.maxSubstep,
+        battery: b.battery, batteryThermal: b.batteryThermal, motor: b.motor,
+        maxCurrent: 600.0, maxElectricPower: 150000.0, currentGain: 0.5, regenCurrent: 250.0, auxiliaryPower: 400.0
+    }
+}
+
+export function dtrWithDrive(p: DtrParams, frontShare: f64, frontDiff: DifParams, rearDiff: DifParams) -> DtrParams {
+    return DtrParams {
+        kind: p.kind, gearRatios: p.gearRatios, gearCount: p.gearCount, finalDrive: p.finalDrive,
+        gearEfficiency: p.gearEfficiency, frontShare: frontShare, engine: p.engine,
+        idleRpm: p.idleRpm, redlineRpm: p.redlineRpm, upshiftRpm: p.upshiftRpm, downshiftRpm: p.downshiftRpm,
+        shiftTime: p.shiftTime, inputInertia: p.inputInertia, propInertia: p.propInertia, sideInertia: p.sideInertia,
+        clutchCapacity: p.clutchCapacity, creepTorque: p.creepTorque, engageRpmStart: p.engageRpmStart,
+        engageRpmSpan: p.engageRpmSpan, clutchRampTime: p.clutchRampTime, clutchLockSlip: p.clutchLockSlip,
+        clutchLockMargin: p.clutchLockMargin, clutchRegSlip: p.clutchRegSlip,
+        frontDiff: frontDiff, rearDiff: rearDiff,
+        centreMaxTorque: p.centreMaxTorque, centreSlipScale: p.centreSlipScale, centreViscous: p.centreViscous,
+        shaftStiffness: p.shaftStiffness, shaftDamping: p.shaftDamping, maxSubstep: p.maxSubstep,
+        battery: p.battery, batteryThermal: p.batteryThermal, motor: p.motor,
+        maxCurrent: p.maxCurrent, maxElectricPower: p.maxElectricPower, currentGain: p.currentGain,
+        regenCurrent: p.regenCurrent, auxiliaryPower: p.auxiliaryPower
+    }
+}
+
+# Copy with new half-shaft stiffness and damping (per half-shaft) and clutch capacity.
+export function dtrWithShaft(p: DtrParams, stiffness: f64, damping: f64) -> DtrParams {
+    let r: DtrParams = dtrWithDrive(p, p.frontShare, p.frontDiff, p.rearDiff)
+    return DtrParams {
+        kind: r.kind, gearRatios: r.gearRatios, gearCount: r.gearCount, finalDrive: r.finalDrive,
+        gearEfficiency: r.gearEfficiency, frontShare: r.frontShare, engine: r.engine,
+        idleRpm: r.idleRpm, redlineRpm: r.redlineRpm, upshiftRpm: r.upshiftRpm, downshiftRpm: r.downshiftRpm,
+        shiftTime: r.shiftTime, inputInertia: r.inputInertia, propInertia: r.propInertia, sideInertia: r.sideInertia,
+        clutchCapacity: r.clutchCapacity, creepTorque: r.creepTorque, engageRpmStart: r.engageRpmStart,
+        engageRpmSpan: r.engageRpmSpan, clutchRampTime: r.clutchRampTime, clutchLockSlip: r.clutchLockSlip,
+        clutchLockMargin: r.clutchLockMargin, clutchRegSlip: r.clutchRegSlip,
+        frontDiff: r.frontDiff, rearDiff: r.rearDiff,
+        centreMaxTorque: r.centreMaxTorque, centreSlipScale: r.centreSlipScale, centreViscous: r.centreViscous,
+        shaftStiffness: stiffness, shaftDamping: damping, maxSubstep: r.maxSubstep,
+        battery: r.battery, batteryThermal: r.batteryThermal, motor: r.motor,
+        maxCurrent: r.maxCurrent, maxElectricPower: r.maxElectricPower, currentGain: r.currentGain,
+        regenCurrent: r.regenCurrent, auxiliaryPower: r.auxiliaryPower
+    }
+}
+
+export function dtrGearRatio(p: DtrParams, gear: i32) -> f64 {
+    if p.kind == 1 {
+        return p.finalDrive
+    }
+    if gear < 1 {
+        return 0.0
+    }
+    return p.gearRatios[gear - 1] * p.finalDrive
+}
+
+# ---- State -----------------------------------------------------------------------------
+
+# State for a car rolling at the given speed with wheel radius r, in the given gear, clutch locked
+# when the engine speed is above idle. Speed 0 gives idle in the given gear with the clutch slipping.
+export function dtrInit(p: DtrParams, gear: i32, speed: f64, wheelRadius: f64, soc: f64) -> DtrState {
+    let wp: f64 = speed / wheelRadius
+    let r: f64 = dtrGearRatio(p, gear)
+    let mut we: f64 = r * wp
+    let mut locked: i32 = 1
+    let mut engage: f64 = 1.0
+    if p.kind == 0 {
+        let idle: f64 = p.idleRpm * 0.10471975511965977
+        if we < idle {
+            we = idle
+            locked = 0
+            engage = 0.0
+        }
+    }
+    if p.kind == 1 {
+        locked = 1
+    }
+    return DtrState {
+        engineSpeed: we,
+        motor: DCMotorState { current: 0.0, angle: 0.0, angularVelocity: we },
+        gear: gear, pendingGear: gear, shiftTimer: 0.0, locked: locked, engage: engage, lockEvents: 0,
+        gearSign: 1.0, frontSign: 1.0, rearSign: 1.0,
+        wf: wp, df: 0.0, wr: wp, dr: 0.0, th0: 0.0, th1: 0.0, th2: 0.0, th3: 0.0,
+        battery: BatteryState { stateOfCharge: soc, polarizationVoltage: 0.0 },
+        batteryTemperature: ThermalState { temperature: 25.0 },
+        fuelKg: 0.0
+    }
+}
+
+# Kinetic energy of the rotating driveline plus half-shaft elastic energy, in joules. Undriven
+# axles are left out because they have no power path from the engine.
+export function dtrStoredEnergy(p: DtrParams, s: DtrState) -> f64 {
+    let r: f64 = if s.gear > 0 and s.shiftTimer <= 0.0 { dtrGearRatio(p, s.gear) } else { 0.0 }
+    let sh: f64 = p.frontShare
+    let wp: f64 = sh * s.wf + (1.0 - sh) * s.wr
+    let mut je: f64 = p.engine.params.crankInertia
+    if p.kind == 1 {
+        je = p.motor.rotorInertia
+    }
+    let mut wi: f64 = s.engineSpeed
+    if r > 0.0 {
+        wi = r * wp
+    }
+    let mut e: f64 = 0.5 * je * s.engineSpeed * s.engineSpeed + 0.5 * p.inputInertia * wi * wi + 0.5 * p.propInertia * wp * wp
+    if sh > 0.0 {
+        e = e + p.sideInertia * (s.wf * s.wf + 0.25 * s.df * s.df)
+        e = e + 0.5 * p.shaftStiffness * (s.th0 * s.th0 + s.th1 * s.th1)
+    }
+    if sh < 1.0 {
+        e = e + p.sideInertia * (s.wr * s.wr + 0.25 * s.dr * s.dr)
+        e = e + 0.5 * p.shaftStiffness * (s.th2 * s.th2 + s.th3 * s.th3)
+    }
+    if p.kind == 1 {
+        e = e + 0.5 * p.motor.inductance * s.motor.current * s.motor.current
+    }
+    return e
+}
+
+export function dtrElasticEnergy(p: DtrParams, s: DtrState) -> f64 {
+    return 0.5 * p.shaftStiffness * (s.th0 * s.th0 + s.th1 * s.th1 + s.th2 * s.th2 + s.th3 * s.th3)
+}
+
+# ---- Step ------------------------------------------------------------------------------
+
+function dtrSgn(x: f64) -> f64 {
+    if x < 0.0 {
+        return -1.0
+    }
+    return 1.0
+}
+
+function dtrEff(eta: f64, sign: f64) -> f64 {
+    if sign >= 0.0 {
+        return eta
+    }
+    return 1.0 / eta
+}
+
+function dtrClamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+struct DtrCtx {
+    r: f64,
+    eg: f64,
+    ji: f64,
+    je: f64,
+    jp: f64,
+    id: f64,
+    s: f64,
+    edf: f64,
+    edr: f64,
+    tsf: f64,
+    tsr: f64,
+    tb: f64,
+    te: f64
+}
+
+struct DtrSol {
+    af: f64,
+    ar: f64,
+    tc: f64
+}
+
+# Axle accelerations for a given reflected inertia jx and drive term x (the torque entering the
+# gear mesh from the engine side).
+function dtrAxles(c: DtrCtx, jx: f64, x: f64) -> DtrSol {
+    let s: f64 = c.s
+    let er: f64 = c.eg * c.r
+    let a11: f64 = 2.0 * c.id + c.edf * s * s * jx
+    let a12: f64 = c.edf * s * (1.0 - s) * jx
+    let a21: f64 = c.edr * s * (1.0 - s) * jx
+    let a22: f64 = 2.0 * c.id + c.edr * (1.0 - s) * (1.0 - s) * jx
+    let b1: f64 = c.edf * (s * er * x - c.tb) - c.tsf
+    let b2: f64 = c.edr * ((1.0 - s) * er * x + c.tb) - c.tsr
+    let det: f64 = a11 * a22 - a12 * a21
+    return DtrSol { af: (b1 * a22 - a12 * b2) / det, ar: (a11 * b2 - a21 * b1) / det, tc: x }
+}
+
+function dtrSolveSlip(c: DtrCtx, tc: f64) -> DtrSol {
+    let jx: f64 = c.eg * c.r * c.r * c.ji + c.jp
+    return dtrAxles(c, jx, tc)
+}
+
+# Locked clutch: the engine follows the propeller shaft, ae = R ap. Tc is the torque needed.
+function dtrSolveLocked(c: DtrCtx) -> DtrSol {
+    let jx: f64 = c.eg * c.r * c.r * (c.je + c.ji) + c.jp
+    let a: DtrSol = dtrAxles(c, jx, c.te)
+    let ap: f64 = c.s * a.af + (1.0 - c.s) * a.ar
+    return DtrSol { af: a.af, ar: a.ar, tc: c.te - c.je * c.r * ap }
+}
+
+function dtrBatteryCurrent(s: DtrState, p: DtrParams, power: f64) -> f64 {
+    let voc: f64 = batteryOpenCircuitVoltage(s.battery, p.battery) - s.battery.polarizationVoltage
+    let r0: f64 = p.battery.ohmicResistance
+    let disc: f64 = voc * voc - 4.0 * r0 * power
+    if disc < 0.0 {
+        return voc / (2.0 * r0)
+    }
+    return (voc - sqrt(disc)) / (2.0 * r0)
+}
+
+# Gear selection. Returns the engaged gear, the pending gear, the timer, and whether a shift just
+# completed (engagement impulse this step).
+struct DtrGearPlan {
+    gear: i32,
+    pending: i32,
+    timer: f64,
+    engagedNow: bool
+}
+
+function dtrPlanGear(p: DtrParams, s: DtrState, u: DtrInput, wp: f64, dt: f64) -> DtrGearPlan {
+    if p.kind == 1 {
+        return DtrGearPlan { gear: 1, pending: 1, timer: 0.0, engagedNow: false }
+    }
+    if s.shiftTimer > 0.0 {
+        let t: f64 = s.shiftTimer - dt
+        if t <= 0.0 {
+            return DtrGearPlan { gear: s.pendingGear, pending: s.pendingGear, timer: 0.0, engagedNow: s.pendingGear > 0 }
+        }
+        return DtrGearPlan { gear: 0, pending: s.pendingGear, timer: t, engagedNow: false }
+    }
+    let rpm: f64 = angularVelocityToRpm(s.engineSpeed)
+    let mut target: i32 = s.gear
+    if u.gearRequest >= 0 {
+        target = u.gearRequest
+        # gearCount + 1 is reverse, ratio gearRatios[gearCount] (see vehicle.hifi, reverse request -2)
+        if target > p.gearCount + 1 {
+            target = p.gearCount + 1
+        }
+    } else {
+        # Shift decisions use the kinematic engine speed of the current gear, wp times the ratio.
+        # Engine speed is not used: a slipping clutch or a speed that fell during a shift would
+        # trigger spurious shifts.
+        let kin: f64 = angularVelocityToRpm(wp * dtrGearRatio(p, s.gear))
+        if s.gear < p.gearCount and kin > p.upshiftRpm {
+            target = s.gear + 1
+        }
+        if s.gear > 1 {
+            let lower: f64 = angularVelocityToRpm(wp * dtrGearRatio(p, s.gear - 1))
+            if kin < p.downshiftRpm and lower < 0.92 * p.upshiftRpm {
+                target = s.gear - 1
+            }
+        }
+        if s.gear == 0 {
+            target = 1
+        }
+    }
+    if target != s.gear {
+        if target == 0 {
+            return DtrGearPlan { gear: 0, pending: 0, timer: 0.0, engagedNow: false }
+        }
+        return DtrGearPlan { gear: 0, pending: target, timer: p.shiftTime, engagedNow: false }
+    }
+    return DtrGearPlan { gear: s.gear, pending: s.pendingGear, timer: 0.0, engagedNow: false }
+}
+
+# One driveline step with the engine torque record supplied by the caller. dtrStep builds that
+# record from the default Herbie engine. A crank-resolved engine calls this function directly.
+export function dtrStepWithTorque(p: DtrParams, s: DtrState, u: DtrInput, tq: TqOut, dt: f64) -> DtrOut {
+    return dtrSub(p, s, u, tq, 0.0, dt)
+}
+
+function dtrMixOut(a: DtrOut, o: DtrOut, f: f64) -> DtrOut {
+    return DtrOut {
+        state: o.state,
+        t0: a.t0 + f * (o.t0 - a.t0), t1: a.t1 + f * (o.t1 - a.t1), t2: a.t2 + f * (o.t2 - a.t2), t3: a.t3 + f * (o.t3 - a.t3),
+        d0: o.d0, d1: o.d1, d2: o.d2, d3: o.d3,
+        rpm: o.rpm, engineTorque: a.engineTorque + f * (o.engineTorque - a.engineTorque),
+        enginePower: a.enginePower + f * (o.enginePower - a.enginePower),
+        gear: o.gear, clutchSlip: o.clutchSlip, clutchTorque: a.clutchTorque + f * (o.clutchTorque - a.clutchTorque),
+        locked: o.locked, fuelRate: a.fuelRate + f * (o.fuelRate - a.fuelRate),
+        fuelPower: a.fuelPower + f * (o.fuelPower - a.fuelPower), soc: o.soc,
+        batteryPower: a.batteryPower + f * (o.batteryPower - a.batteryPower),
+        batteryCurrent: a.batteryCurrent + f * (o.batteryCurrent - a.batteryCurrent),
+        batteryHeat: a.batteryHeat + f * (o.batteryHeat - a.batteryHeat),
+        motorPower: a.motorPower + f * (o.motorPower - a.motorPower),
+        motorLoss: a.motorLoss + f * (o.motorLoss - a.motorLoss),
+        clutchLoss: a.clutchLoss + f * (o.clutchLoss - a.clutchLoss),
+        gearLoss: a.gearLoss + f * (o.gearLoss - a.gearLoss),
+        diffLoss: a.diffLoss + f * (o.diffLoss - a.diffLoss),
+        couplingLoss: a.couplingLoss + f * (o.couplingLoss - a.couplingLoss),
+        shaftLoss: a.shaftLoss + f * (o.shaftLoss - a.shaftLoss),
+        shiftEnergy: a.shiftEnergy + o.shiftEnergy,
+        wheelPower: a.wheelPower + f * (o.wheelPower - a.wheelPower),
+        storedRate: a.storedRate + f * (o.storedRate - a.storedRate),
+        elasticRate: a.elasticRate + f * (o.elasticRate - a.elasticRate),
+        engineFrictionPower: a.engineFrictionPower + f * (o.engineFrictionPower - a.engineFrictionPower)
+    }
+}
+
+# Sub-stepping: the half-shaft and difference modes are stiff, so a long step is split into
+# substeps of at most maxSubstep. Wheel speeds and the engine record are held over the step.
+# Torques and power terms are averages over the substeps. The torque slopes assume the average
+# of a twist that grows over the step: d = -(c + k dt / 2).
+function dtrSub(p: DtrParams, s: DtrState, u: DtrInput, tq: TqOut, vCmd: f64, dt: f64) -> DtrOut {
+    let mut n: i32 = 1
+    if p.maxSubstep > 0.0 {
+        n = ceil(dt / p.maxSubstep - 1.0e-9) as i32
+    }
+    if n < 1 {
+        n = 1
+    }
+    let h: f64 = dt / (n as f64)
+    let mut acc: DtrOut = dtrCore(p, s, u, tq, vCmd, h)
+    for i in 1 to n {
+        let o: DtrOut = dtrCore(p, acc.state, u, tq, vCmd, h)
+        acc = dtrMixOut(acc, o, 1.0 / ((i + 1) as f64))
+    }
+    let dd: f64 = -(p.shaftDamping + 0.5 * p.shaftStiffness * dt)
+    return DtrOut {
+        state: acc.state, t0: acc.t0, t1: acc.t1, t2: acc.t2, t3: acc.t3, d0: dd, d1: dd, d2: dd, d3: dd,
+        rpm: acc.rpm, engineTorque: acc.engineTorque, enginePower: acc.enginePower, gear: acc.gear,
+        clutchSlip: acc.clutchSlip, clutchTorque: acc.clutchTorque, locked: acc.locked, fuelRate: acc.fuelRate,
+        fuelPower: acc.fuelPower, soc: acc.soc, batteryPower: acc.batteryPower, batteryCurrent: acc.batteryCurrent,
+        batteryHeat: acc.batteryHeat, motorPower: acc.motorPower, motorLoss: acc.motorLoss, clutchLoss: acc.clutchLoss,
+        gearLoss: acc.gearLoss, diffLoss: acc.diffLoss, couplingLoss: acc.couplingLoss, shaftLoss: acc.shaftLoss,
+        shiftEnergy: acc.shiftEnergy, wheelPower: acc.wheelPower, storedRate: acc.storedRate,
+        elasticRate: acc.elasticRate, engineFrictionPower: acc.engineFrictionPower
+    }
+}
+
+function dtrCore(p: DtrParams, s: DtrState, u: DtrInput, tq: TqOut, vCmd: f64, dt: f64) -> DtrOut {
+    let sh: f64 = dtrClamp(p.frontShare, 0.0, 1.0)
+    let fd: bool = sh > 0.0
+    let rd: bool = sh < 1.0
+    let k: f64 = p.shaftStiffness
+    let cs: f64 = p.shaftDamping
+    let id: f64 = p.sideInertia
+    # Side gear speeds from the axle states. An undriven axle follows its wheels.
+    let mut wf: f64 = s.wf
+    let mut df: f64 = s.df
+    let mut wr: f64 = s.wr
+    let mut dr: f64 = s.dr
+    if not fd {
+        wf = 0.5 * (u.w0 + u.w1)
+        df = u.w0 - u.w1
+    }
+    if not rd {
+        wr = 0.5 * (u.w2 + u.w3)
+        dr = u.w2 - u.w3
+    }
+    let wd0: f64 = wf + 0.5 * df
+    let wd1: f64 = wf - 0.5 * df
+    let wd2: f64 = wr + 0.5 * dr
+    let wd3: f64 = wr - 0.5 * dr
+    let wp: f64 = sh * wf + (1.0 - sh) * wr
+    # Gear and clutch.
+    let plan: DtrGearPlan = dtrPlanGear(p, s, u, wp, dt)
+    let gearOn: bool = plan.gear > 0 and plan.timer <= 0.0
+    let r: f64 = if gearOn { dtrGearRatio(p, plan.gear) } else { 0.0 }
+    let ev: bool = p.kind == 1
+    let we: f64 = s.engineSpeed
+    let rpm: f64 = angularVelocityToRpm(we)
+    let mut je: f64 = tq.inertia
+    let mut ji: f64 = 0.0
+    if r > 0.0 {
+        ji = p.inputInertia
+    } else {
+        je = je + p.inputInertia
+    }
+    if ev {
+        ji = 0.0
+    }
+    let mut cap: f64 = 0.0
+    let mut engage: f64 = s.engage
+    if ev {
+        cap = 1.0e12
+        engage = 1.0
+    } else {
+        if r > 0.0 {
+            if u.clutchPedal >= 0.0 {
+                engage = dtrClamp(1.0 - u.clutchPedal, 0.0, 1.0)
+                cap = p.clutchCapacity * engage
+            } else {
+                let target: f64 = dtrClamp((rpm - p.engageRpmStart) / p.engageRpmSpan, 0.0, 1.0)
+                let ramp: f64 = if p.clutchRampTime > 0.0 { dt / p.clutchRampTime } else { 1.0 }
+                engage = target
+                if s.engage + ramp < target {
+                    engage = s.engage + ramp
+                }
+                cap = p.creepTorque + (p.clutchCapacity - p.creepTorque) * engage
+            }
+        } else {
+            engage = 0.0
+        }
+    }
+    let eg: f64 = dtrEff(p.gearEfficiency, s.gearSign)
+    let edf: f64 = dtrEff(p.frontDiff.efficiency, s.frontSign)
+    let edr: f64 = dtrEff(p.rearDiff.efficiency, s.rearSign)
+    # Half-shaft torques from the start-of-step states.
+    let ts0: f64 = if fd { k * s.th0 + cs * (wd0 - u.w0) } else { 0.0 }
+    let ts1: f64 = if fd { k * s.th1 + cs * (wd1 - u.w1) } else { 0.0 }
+    let ts2: f64 = if rd { k * s.th2 + cs * (wd2 - u.w2) } else { 0.0 }
+    let ts3: f64 = if rd { k * s.th3 + cs * (wd3 - u.w3) } else { 0.0 }
+    let mut tb: f64 = 0.0
+    if fd and rd {
+        tb = difCoupling(p.centreMaxTorque, p.centreSlipScale, p.centreViscous, wf - wr)
+    }
+    let c: DtrCtx = DtrCtx {
+        r: r, eg: eg, ji: ji, je: je, jp: p.propInertia, id: id, s: sh, edf: edf, edr: edr,
+        tsf: ts0 + ts1, tsr: ts2 + ts3, tb: tb, te: tq.torque
+    }
+    let slip: f64 = we - r * wp
+    let mut sol: DtrSol = dtrSolveSlip(c, 0.0)
+    let mut locked: i32 = 0
+    let mut events: i32 = s.lockEvents
+    if r > 0.0 {
+        if s.locked == 1 or ev {
+            let lk: DtrSol = dtrSolveLocked(c)
+            if difAbs(lk.tc) <= cap {
+                sol = lk
+                locked = 1
+            } else {
+                sol = dtrSolveSlip(c, dtrSgn(lk.tc) * cap)
+                events = events + 1
+            }
+        } else {
+            let tcs: f64 = cap * dtrClamp(slip / p.clutchRegSlip, -1.0, 1.0)
+            sol = dtrSolveSlip(c, tcs)
+            if difAbs(slip) < p.clutchLockSlip and cap > 0.0 {
+                let lk: DtrSol = dtrSolveLocked(c)
+                if difAbs(lk.tc) < p.clutchLockMargin * cap {
+                    sol = lk
+                    locked = 1
+                    events = events + 1
+                }
+            }
+        }
+    }
+    let ap: f64 = sh * sol.af + (1.0 - sh) * sol.ar
+    let mut ae: f64 = (tq.torque - sol.tc) / je
+    if locked == 1 {
+        ae = r * ap
+    }
+    let tg: f64 = if r > 0.0 { sol.tc - ji * r * ap } else { 0.0 }
+    let tout: f64 = if r > 0.0 { eg * r * tg } else { 0.0 }
+    let tprime: f64 = tout - p.propInertia * ap
+    let tfIn: f64 = sh * tprime - tb
+    let trIn: f64 = (1.0 - sh) * tprime + tb
+    # Differential splits and the axle difference modes (semi-implicit in the difference speed).
+    let sf: DifOut = difSplit(p.frontDiff, edf * tfIn, wd0, wd1)
+    let sr: DifOut = difSplit(p.rearDiff, edr * trIn, wd2, wd3)
+    let mut wfN: f64 = wf
+    let mut dfN: f64 = df
+    let mut wrN: f64 = wr
+    let mut drN: f64 = dr
+    let mut th0: f64 = s.th0
+    let mut th1: f64 = s.th1
+    let mut th2: f64 = s.th2
+    let mut th3: f64 = s.th3
+    if fd {
+        wfN = wf + dt * sol.af
+        let force: f64 = (sf.t1 - sf.t2) - (ts0 - ts1)
+        let jac: f64 = 2.0 * sf.slope - cs
+        dfN = df + dt * force / (id - dt * jac)
+        th0 = s.th0 + dt * ((wfN + 0.5 * dfN) - u.w0)
+        th1 = s.th1 + dt * ((wfN - 0.5 * dfN) - u.w1)
+    } else {
+        wfN = wf
+        dfN = df
+        th0 = 0.0
+        th1 = 0.0
+    }
+    if rd {
+        wrN = wr + dt * sol.ar
+        let force: f64 = (sr.t1 - sr.t2) - (ts2 - ts3)
+        let jac: f64 = 2.0 * sr.slope - cs
+        drN = dr + dt * force / (id - dt * jac)
+        th2 = s.th2 + dt * ((wrN + 0.5 * drN) - u.w2)
+        th3 = s.th3 + dt * ((wrN - 0.5 * drN) - u.w3)
+    } else {
+        wrN = wr
+        drN = dr
+        th2 = 0.0
+        th3 = 0.0
+    }
+    let mut weN: f64 = we + dt * ae
+    if not ev and weN < 0.0 {
+        weN = 0.0
+    }
+    if locked == 1 {
+        weN = r * (sh * wfN + (1.0 - sh) * wrN)
+    }
+    # Shift engagement impulse.
+    let mut shiftEnergy: f64 = 0.0
+    if plan.engagedNow {
+        let dw: f64 = we - r * wp
+        shiftEnergy = 0.5 * p.inputInertia * dw * dw
+    }
+    # Source side: fuel or electrical.
+    let mut fuelRate: f64 = 0.0
+    let mut fuelPower: f64 = 0.0
+    let mut soc: f64 = s.battery.stateOfCharge
+    let mut battery: BatteryState = s.battery
+    let mut bTemp: ThermalState = s.batteryTemperature
+    let mut motor: DCMotorState = s.motor
+    let mut batteryPower: f64 = 0.0
+    let mut batteryCurrent: f64 = 0.0
+    let mut batteryHeat: f64 = 0.0
+    let mut motorPower: f64 = 0.0
+    let mut motorLoss: f64 = 0.0
+    let mut elecStored: f64 = 0.0
+    if ev {
+        let mp: DCMotorParameters = p.motor
+        motorPower = vCmd * s.motor.current
+        let pTerm: f64 = motorPower + p.auxiliaryPower
+        batteryCurrent = dtrBatteryCurrent(s, p, pTerm)
+        let br: BatteryResult = batteryStep(s.battery, p.battery, batteryCurrent, dt)
+        battery = br.state
+        soc = br.state.stateOfCharge
+        batteryPower = br.terminalPower
+        batteryHeat = batteryCurrent * batteryCurrent * p.battery.ohmicResistance
+            + s.battery.polarizationVoltage * s.battery.polarizationVoltage / p.battery.polarizationResistance
+        bTemp = thermalStep(s.batteryTemperature, p.batteryThermal, u.ambient, batteryHeat, dt)
+        let m: DCMotorState = dcMotorStep(s.motor, mp, vCmd, sol.tc, dt)
+        motor = DCMotorState { current: m.current, angle: s.motor.angle + dt * weN, angularVelocity: weN }
+        motorLoss = mp.resistance * s.motor.current * s.motor.current + mp.viscousDamping * we * we
+        elecStored = mp.inductance * s.motor.current * (m.current - s.motor.current) / dt
+    } else {
+        fuelRate = tq.fuelRate
+        fuelPower = tq.fuelPower
+        motor = DCMotorState { current: 0.0, angle: 0.0, angularVelocity: weN }
+    }
+    let nextEngage: f64 = if plan.engagedNow { 0.0 } else { engage }
+    let ns: DtrState = DtrState {
+        engineSpeed: weN, motor: motor, gear: plan.gear, pendingGear: plan.pending, shiftTimer: plan.timer,
+        locked: locked, engage: nextEngage, lockEvents: events,
+        gearSign: dtrSgn(tg * r * wp), frontSign: dtrSgn(tfIn * wf), rearSign: dtrSgn(trIn * wr),
+        wf: wfN, df: dfN, wr: wrN, dr: drN, th0: th0, th1: th1, th2: th2, th3: th3,
+        battery: battery, batteryTemperature: bTemp, fuelKg: s.fuelKg + fuelRate * dt
+    }
+    # Ledger.
+    let clutchLoss: f64 = if r > 0.0 and locked == 0 { sol.tc * slip } else { 0.0 }
+    let gearLoss: f64 = if r > 0.0 { tg * r * wp * (1.0 - eg) } else { 0.0 }
+    let mut diffLoss: f64 = 0.0
+    let mut shaftLoss: f64 = 0.0
+    if fd {
+        diffLoss = diffLoss + difLoss(tfIn, sf, wd0, wd1)
+        shaftLoss = shaftLoss + cs * ((wd0 - u.w0) * (wd0 - u.w0) + (wd1 - u.w1) * (wd1 - u.w1))
+    }
+    if rd {
+        diffLoss = diffLoss + difLoss(trIn, sr, wd2, wd3)
+        shaftLoss = shaftLoss + cs * ((wd2 - u.w2) * (wd2 - u.w2) + (wd3 - u.w3) * (wd3 - u.w3))
+    }
+    let couplingLoss: f64 = tb * (wf - wr)
+    diffLoss = diffLoss + couplingLoss
+    let wheelPower: f64 = ts0 * u.w0 + ts1 * u.w1 + ts2 * u.w2 + ts3 * u.w3
+    let eOld: f64 = dtrStoredEnergy(p, DtrState {
+        engineSpeed: we, motor: s.motor, gear: s.gear, pendingGear: s.pendingGear, shiftTimer: s.shiftTimer,
+        locked: s.locked, engage: s.engage, lockEvents: s.lockEvents, gearSign: s.gearSign,
+        frontSign: s.frontSign, rearSign: s.rearSign, wf: wf, df: df, wr: wr, dr: dr,
+        th0: s.th0, th1: s.th1, th2: s.th2, th3: s.th3, battery: s.battery,
+        batteryTemperature: s.batteryTemperature, fuelKg: s.fuelKg })
+    let eNew: f64 = dtrStoredEnergy(p, ns)
+    let elasticOld: f64 = dtrElasticEnergy(p, s)
+    let elasticNew: f64 = dtrElasticEnergy(p, ns)
+    return DtrOut {
+        state: ns,
+        t0: ts0, t1: ts1, t2: ts2, t3: ts3,
+        d0: -(cs + k * dt), d1: -(cs + k * dt), d2: -(cs + k * dt), d3: -(cs + k * dt),
+        rpm: angularVelocityToRpm(we), engineTorque: tq.torque, enginePower: tq.torque * we,
+        gear: plan.gear, clutchSlip: slip, clutchTorque: sol.tc, locked: locked,
+        fuelRate: fuelRate, fuelPower: fuelPower, soc: soc,
+        batteryPower: batteryPower, batteryCurrent: batteryCurrent, batteryHeat: batteryHeat,
+        motorPower: motorPower, motorLoss: motorLoss,
+        clutchLoss: clutchLoss, gearLoss: gearLoss, diffLoss: diffLoss, couplingLoss: couplingLoss,
+        shaftLoss: shaftLoss, shiftEnergy: shiftEnergy, wheelPower: wheelPower,
+        storedRate: (eNew - eOld) / dt,
+        elasticRate: (elasticNew - elasticOld) / dt,
+        engineFrictionPower: tq.frictionPower
+    }
+}
+
+# Step with the default Herbie engine (combustion) or the DC motor (electric).
+export function dtrStep(p: DtrParams, s: DtrState, u: DtrInput, dt: f64) -> DtrOut {
+    if p.kind == 1 {
+        let src: DtrElectric = dtrElectricSource(p, s, u, dt)
+        return dtrSub(p, s, u, src.tq, src.voltage, dt)
+    }
+    let rpm: f64 = angularVelocityToRpm(s.engineSpeed)
+    let mut thr: f64 = u.throttle * (1.0 - dtrClamp(u.torqueCut, 0.0, 1.0))
+    if s.shiftTimer > 0.0 or s.gear == 0 {
+        thr = 0.0
+    }
+    let idleThrottle: f64 = dtrClamp(0.12 + 0.0015 * (p.idleRpm - rpm), 0.0, 0.6)
+    if idleThrottle > thr {
+        thr = idleThrottle
+    }
+    if rpm > p.redlineRpm {
+        thr = 0.0
+    }
+    let tq: TqOut = tqEvaluate(p.engine, TqIn { crankSpeed: s.engineSpeed, throttle: dtrClamp(thr, 0.0, 1.0), crankAngle: 0.0, dt: dt })
+    return dtrStepWithTorque(p, s, u, tq, dt)
+}
+
+# Electric source as a TqOut (net shaft torque Kt i - b w) and the commanded motor voltage.
+struct DtrElectric {
+    tq: TqOut,
+    voltage: f64
+}
+
+function dtrElectricSource(p: DtrParams, s: DtrState, u: DtrInput, dt: f64) -> DtrElectric {
+    let mp: DCMotorParameters = p.motor
+    let wm: f64 = s.engineSpeed
+    let backEmf: f64 = mp.backEmfConstant * wm
+    let iPower: f64 = (-backEmf + sqrt(backEmf * backEmf + 4.0 * mp.resistance * p.maxElectricPower)) / (2.0 * mp.resistance)
+    let mut iMax: f64 = p.maxCurrent
+    if iPower < iMax {
+        iMax = iPower
+    }
+    let mut iCmd: f64 = dtrClamp(u.throttle * (1.0 - dtrClamp(u.torqueCut, 0.0, 1.0)), 0.0, 1.0) * iMax
+    if u.regen > 0.0 and wm > 20.0 {
+        iCmd = -dtrClamp(u.regen, 0.0, 1.0) * p.regenCurrent
+    }
+    let vBus: f64 = batteryOpenCircuitVoltage(s.battery, p.battery) - s.battery.polarizationVoltage
+    let mut gain: f64 = p.currentGain
+    if 0.5 * mp.inductance / dt < gain {
+        gain = 0.5 * mp.inductance / dt
+    }
+    let vCmd: f64 = dtrClamp(backEmf + mp.resistance * iCmd + gain * (iCmd - s.motor.current), -vBus, vBus)
+    let tNet: f64 = mp.torqueConstant * s.motor.current - mp.viscousDamping * wm
+    return DtrElectric {
+        tq: TqOut {
+            torque: tNet, grossTorque: mp.torqueConstant * s.motor.current, frictionTorque: mp.viscousDamping * wm,
+            inertia: mp.rotorInertia, fuelRate: 0.0, fuelPower: 0.0, frictionPower: mp.viscousDamping * wm * wm
+        },
+        voltage: vCmd
+    }
+}
+
+# Copy with the gearbox and differential efficiencies replaced (1.0 gives a lossless mesh).
+export function dtrWithEfficiency(p: DtrParams, gear: f64, diff: f64) -> DtrParams {
+    let r: DtrParams = dtrWithDrive(p, p.frontShare, difWithEfficiency(p.frontDiff, diff), difWithEfficiency(p.rearDiff, diff))
+    return DtrParams {
+        kind: r.kind, gearRatios: r.gearRatios, gearCount: r.gearCount, finalDrive: r.finalDrive,
+        gearEfficiency: gear, frontShare: r.frontShare, engine: r.engine,
+        idleRpm: r.idleRpm, redlineRpm: r.redlineRpm, upshiftRpm: r.upshiftRpm, downshiftRpm: r.downshiftRpm,
+        shiftTime: r.shiftTime, inputInertia: r.inputInertia, propInertia: r.propInertia, sideInertia: r.sideInertia,
+        clutchCapacity: r.clutchCapacity, creepTorque: r.creepTorque, engageRpmStart: r.engageRpmStart,
+        engageRpmSpan: r.engageRpmSpan, clutchRampTime: r.clutchRampTime, clutchLockSlip: r.clutchLockSlip,
+        clutchLockMargin: r.clutchLockMargin, clutchRegSlip: r.clutchRegSlip,
+        frontDiff: r.frontDiff, rearDiff: r.rearDiff,
+        centreMaxTorque: r.centreMaxTorque, centreSlipScale: r.centreSlipScale, centreViscous: r.centreViscous,
+        shaftStiffness: r.shaftStiffness, shaftDamping: r.shaftDamping, maxSubstep: r.maxSubstep,
+        battery: r.battery, batteryThermal: r.batteryThermal, motor: r.motor,
+        maxCurrent: r.maxCurrent, maxElectricPower: r.maxElectricPower, currentGain: r.currentGain,
+        regenCurrent: r.regenCurrent, auxiliaryPower: r.auxiliaryPower
+    }
+}

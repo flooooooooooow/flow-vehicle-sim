@@ -1,0 +1,73 @@
+import vehicle.metrics.lanechange { DlcCourse, DlcRun, dlcCourse, dlcCentre, dlcHalfWidth, dlcExcursion, dlcRun, dlcMaxSpeed, dlcDriverDefault, dlcRef }
+import vehicle.hifipreset { hpSaloon }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.roadsurface { rsfFlat }
+import vehicle.vmath { absd }
+
+function main() -> i32 {
+    let c: DlcCourse = dlcCourse(1.8)
+    # Geometry: lane widths 1.1 B + 0.25, 1.2 B + 0.25, 1.3 B + 0.25 for B = 1.8.
+    if absd(c.w1 - 2.23) > 1.0e-12 or absd(c.w3 - 2.41) > 1.0e-12 or absd(c.w5 - 2.59) > 1.0e-12 {
+        println("FAIL lane widths")
+        return 1
+    }
+    if absd(dlcCentre(c, 57.0) + 3.5) > 1.0e-12 or absd(dlcCentre(c, 30.0) + 1.75) > 1.0e-12 or dlcHalfWidth(c, 30.0) > 0.0 {
+        println("FAIL course centre line")
+        return 2
+    }
+    # Cone test: a car aligned in section 1 has 0.215 m of clearance each side. Shift it 0.3 m: a hit.
+    let e0: f64 = dlcExcursion(c, 5.0, 0.0, 0.0)
+    let e1: f64 = dlcExcursion(c, 5.0, 0.3, 0.0)
+    println("clearance centred, excursion shifted 0.3 m:")
+    println(e0)
+    println(e1)
+    if absd(e0 + 0.215) > 1.0e-9 or absd(e1 - 0.085) > 1.0e-9 {
+        println("FAIL footprint excursion")
+        return 3
+    }
+    # A yawed car puts its far corners across: 0.1 rad adds about 2.4 * 0.1 sin to a rear corner.
+    let e2: f64 = dlcExcursion(c, 5.0, 0.0, 0.1)
+    if e2 < e0 + 0.15 {
+        println("FAIL yaw raises the excursion")
+        return 4
+    }
+    let p = hpSaloon(dtrCombustionSaloon(), false)
+    let road = rsfFlat()
+    let d = dlcDriverDefault()
+    println("speed km/h, worst excursion m, max lateral error m, max ay:")
+    let mut ok: bool = true
+    for k in 0 to 4 {
+        let v: f64 = 50.0 + 10.0 * (k as f64)
+        let r: DlcRun = dlcRun(p, road, v / 3.6, if v < 80.0 { 4 } else { 5 }, d, 0.001, null, 0, null)
+        println(v)
+        println(r.worstExcursion)
+        println(r.maxLateralError)
+        println(r.maxAy)
+        if v <= 70.0 and not r.passed {
+            ok = false
+        }
+        if v >= 90.0 and r.passed {
+            ok = false
+        }
+    }
+    if not ok {
+        println("FAIL pass or fail by speed")
+        return 5
+    }
+    let vmax: f64 = dlcMaxSpeed(p, road, 4, d, 50.0, 120.0, 10.0, 2.0, 0.001)
+    println("max passable speed (km/h):")
+    println(vmax)
+    if vmax < 70.0 or vmax > 85.0 {
+        println("FAIL maximum speed out of band")
+        return 6
+    }
+    # Determinism.
+    let a: DlcRun = dlcRun(p, road, 70.0 / 3.6, 4, d, 0.001, null, 0, null)
+    let b: DlcRun = dlcRun(p, road, 70.0 / 3.6, 4, d, 0.001, null, 0, null)
+    if a.worstExcursion != b.worstExcursion {
+        println("FAIL determinism")
+        return 7
+    }
+    println("PASS dlc")
+    return 0
+}

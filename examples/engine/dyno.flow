@@ -1,0 +1,129 @@
+# Dyno sweeps for the reference engine (2014 Mazda SKYACTIV-G 2.0 L). Writes CSV files into
+# examples/engine/data: the full-load curve, the engine map the vehicle simulation loads, the
+# part-load comparison with the EPA fuel map, crank-angle telemetry and an emissions sweep.
+#
+# Run: flow run examples/engine/dyno.flow
+# Plots: python3 examples/engine/plot.py
+
+import engine.eng_util { eng_alloc, eng_clock, eng_open, eng_close }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_engine { EngSys, EngCycle, eng_sys_new, eng_run_steady, eng_set_phi }
+import engine.eng_dyno { eng_wot_point, eng_find_throttle, eng_part_load_best_ivc, eng_dyno_point, ENG_SPARK_KNOCK, ENG_SPARK_MBT }
+import engine.eng_map { EngMap, eng_map_build, eng_map_write }
+import engine.eng_telemetry { eng_log_crank, eng_cycle_header, eng_cycle_row }
+import engine.eng_thermo { eng_lhv }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+    function fprintf(f: ptr<void>, fmt: string, ...) -> i32
+}
+
+const OUT: string = "examples/engine/data/"
+
+function wot_curve(pr: EngParams, ivcs: ptr<f64>, n: i32) -> void {
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    let fk: ptr<void> = eng_open("examples/engine/data/wot_model_knock.csv")
+    let fm: ptr<void> = eng_open("examples/engine/data/wot_model_mbt.csv")
+    eng_cycle_header(fk)
+    eng_cycle_header(fm)
+    let mut rpm: f64 = 1000.0
+    while rpm <= 6500.0 {
+        let ck: EngCycle = eng_wot_point(s, rpm, ivcs, n, ENG_SPARK_KNOCK)
+        eng_cycle_row(fk, ck)
+        let cm: EngCycle = eng_wot_point(s, rpm, ivcs, n, ENG_SPARK_MBT)
+        eng_cycle_row(fm, cm)
+        rpm = rpm + 250.0
+    }
+    eng_close(fk)
+    eng_close(fm)
+}
+
+function part_load(pr: EngParams, ivcs: ptr<f64>, n: i32) -> void {
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    let f: ptr<void> = eng_open("examples/engine/data/part_load_vs_epa.csv")
+    fprintf(f, "rpm,torque_target_Nm,torque_Nm,throttle,ivc_deg,spark_deg,bsfc_gpkWh,bte,ve,p_im_kPa,bte_fixed_ivc\n")
+    let rpms: ptr<f64> = eng_alloc(8)
+    rpms[0] = 1498.3
+    rpms[1] = 1998.5
+    rpms[2] = 2968.7
+    rpms[3] = 3970.7
+    let tqs: ptr<f64> = eng_alloc(8)
+    tqs[0] = 59.67
+    tqs[1] = 99.51
+    tqs[2] = 138.61
+    let lhv: f64 = eng_lhv(s.th)
+    for i in 0 to 4 {
+        for j in 0 to 3 {
+            s.pr.ivc = -133.0
+            let cf: EngCycle = eng_find_throttle(s, rpms[i], tqs[j], ENG_SPARK_KNOCK)
+            let c: EngCycle = eng_part_load_best_ivc(s, rpms[i], tqs[j], ivcs, n, ENG_SPARK_KNOCK)
+            let bte: f64 = c.eta_brake
+            fprintf(f, "%.1f,%.2f,%.3f,%.4f,%.1f,%.2f,%.2f,%.4f,%.4f,%.2f,%.4f\n", rpms[i], tqs[j], c.torque, s.throttle, s.pr.ivc, s.adv, c.bsfc, bte, c.ve, c.p_im / 1000.0, cf.eta_brake)
+            printf("%.0f rpm %.0f N m: ivc %.0f throttle %.3f bsfc %.1f bte %.3f (fixed ivc -133: %.3f)\n", rpms[i], tqs[j], s.pr.ivc, s.throttle, c.bsfc, bte, cf.eta_brake)
+        }
+    }
+    eng_close(f)
+}
+
+function telemetry(pr: EngParams, ivcs: ptr<f64>, n: i32) -> void {
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    let c: EngCycle = eng_wot_point(s, 3000.0, ivcs, n, ENG_SPARK_KNOCK)
+    eng_log_crank(s, "examples/engine/data/crank_3000_wot.csv", 1)
+    let c2: EngCycle = eng_find_throttle(s, 2000.0, 100.0, ENG_SPARK_KNOCK)
+    eng_log_crank(s, "examples/engine/data/crank_2000_100Nm.csv", 1)
+    let c3: EngCycle = eng_wot_point(s, 6000.0, ivcs, n, ENG_SPARK_KNOCK)
+    eng_log_crank(s, "examples/engine/data/crank_6000_wot.csv", 1)
+}
+
+function lambda_sweep(pr: EngParams) -> void {
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    let f: ptr<void> = eng_open("examples/engine/data/lambda_sweep.csv")
+    eng_cycle_header(f)
+    let mut lam: f64 = 0.8
+    while lam <= 1.51 {
+        eng_set_phi(s, 1.0 / lam)
+        let c: EngCycle = eng_dyno_point(s, 2500.0, 0.6, ENG_SPARK_MBT)
+        eng_cycle_row(f, c)
+        lam = lam + 0.05
+    }
+    eng_close(f)
+}
+
+function main() -> i32 {
+    let pr: EngParams = eng_params_skyactiv()
+    let ivcs: ptr<f64> = eng_alloc(8)
+    ivcs[0] = -133.0
+    ivcs[1] = -115.0
+    ivcs[2] = -95.0
+    ivcs[3] = -75.0
+    ivcs[4] = -58.0
+    let t0: f64 = eng_clock()
+    wot_curve(pr, ivcs, 5)
+    printf("full-load curve done %.1f s\n", eng_clock() - t0)
+    let rpm: ptr<f64> = eng_alloc(16)
+    for i in 0 to 12 {
+        rpm[i] = 1000.0 + 500.0 * (i as f64)
+    }
+    let thr: ptr<f64> = eng_alloc(16)
+    thr[0] = 0.0
+    thr[1] = 0.02
+    thr[2] = 0.04
+    thr[3] = 0.06
+    thr[4] = 0.09
+    thr[5] = 0.12
+    thr[6] = 0.16
+    thr[7] = 0.22
+    thr[8] = 0.3
+    thr[9] = 0.45
+    thr[10] = 0.7
+    thr[11] = 1.0
+    let m: EngMap = eng_map_build(pr, rpm, 12, thr, 12, ivcs, 5, ENG_SPARK_KNOCK)
+    eng_map_write(m, "examples/engine/data/engine_map.csv")
+    printf("engine map done %.1f s\n", eng_clock() - t0)
+    part_load(pr, ivcs, 5)
+    printf("part load done %.1f s\n", eng_clock() - t0)
+    telemetry(pr, ivcs, 5)
+    lambda_sweep(pr)
+    printf("all done %.1f s\n", eng_clock() - t0)
+    return 0
+}

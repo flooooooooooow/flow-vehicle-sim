@@ -1,0 +1,95 @@
+import vehicle.drivetrain { DtrParams, DtrState, DtrOut, dtrCombustionSaloon, dtrInit, dtrWithEfficiency, dtrStoredEnergy, dtrGearRatio }
+import vehicle.drivetrainrig { DtrRig, DtrWheels, DtrRigOut, dtrRigStepTorque }
+import vehicle.torquemap { TqOut }
+import vehicle.vmath { absd }
+
+# Clutch engagement of a spinning engine against a stationary load, first gear, rear wheel drive.
+# No engine torque (the record is supplied with torque 0), lossless gear meshes, so the only
+# dissipation is the clutch slip and the half-shaft damper.
+#
+# Closed forms (ideal gears, ratio R, engine inertia Je, wheel-side inertia Jw referred to the
+# wheel shaft):
+#   momentum   R Je we0 = (Je R^2 + Jw) W
+#   energy lost = 1/2 Jred we0^2,  Jred = Je (Jw / R^2) / (Je + Jw / R^2)
+# Jw = Ji R^2 + Jp + 2 Id + 2 Iw (the two rear wheels of the bench).
+function runCase(dt: f64) -> f64 {
+    let p: DtrParams = dtrWithEfficiency(dtrCombustionSaloon(), 1.0, 1.0)
+    let r: f64 = dtrGearRatio(p, 1)
+    let je: f64 = p.engine.params.crankInertia
+    let iw: f64 = 40.0
+    let g: DtrRig = DtrRig { wheelInertia: iw, rollTorque: 0.0, linearLoad: 0.0, quadLoad: 0.0 }
+    let s0: DtrState = dtrInit(p, 1, 0.0, 0.315, 0.9)
+    let we0: f64 = 300.0
+    let mut s: DtrState = DtrState {
+        engineSpeed: we0, motor: s0.motor, gear: 1, pendingGear: 1, shiftTimer: 0.0, locked: 0, engage: 1.0, lockEvents: 0,
+        gearSign: 1.0, frontSign: 1.0, rearSign: 1.0, wf: 0.0, df: 0.0, wr: 0.0, dr: 0.0,
+        th0: 0.0, th1: 0.0, th2: 0.0, th3: 0.0, battery: s0.battery, batteryTemperature: s0.batteryTemperature, fuelKg: 0.0
+    }
+    let mut w: DtrWheels = DtrWheels { w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
+    let tq: TqOut = TqOut { torque: 0.0, grossTorque: 0.0, frictionTorque: 0.0, inertia: je, fuelRate: 0.0, fuelPower: 0.0, frictionPower: 0.0 }
+    let e0: f64 = dtrStoredEnergy(p, s)
+    let mut diss: f64 = 0.0
+    let mut lastEvent: f64 = 0.0
+    let mut prevEvents: i32 = 0
+    let steps: i32 = (8.0 / dt) as i32
+    for i in 0 to steps {
+        let o: DtrRigOut = dtrRigStepTorque(p, g, s, w, tq, 0.0, 1, dt)
+        diss = diss + (o.out.clutchLoss + o.out.shaftLoss + o.out.gearLoss + o.out.diffLoss) * dt
+        s = o.out.state
+        w = o.wheels
+        if s.lockEvents != prevEvents {
+            prevEvents = s.lockEvents
+            lastEvent = (i as f64) * dt
+        }
+    }
+    let jw: f64 = p.inputInertia * r * r + p.propInertia + 2.0 * p.sideInertia + 2.0 * iw
+    let wPred: f64 = r * je * we0 / (je * r * r + jw)
+    let jred: f64 = je * (jw / (r * r)) / (je + jw / (r * r))
+    let ePred: f64 = 0.5 * jred * we0 * we0
+    let eFinal: f64 = dtrStoredEnergy(p, s) + 0.5 * iw * (w.w0 * w.w0 + w.w1 * w.w1 + w.w2 * w.w2 + w.w3 * w.w3)
+    let eRatio: f64 = diss / ePred
+    println("dt (ms), lock events, last event at (s):")
+    println(dt * 1000.0)
+    println(s.lockEvents)
+    println(lastEvent)
+    println("final wheel speed, closed form, error %:")
+    println(w.w2)
+    println(wPred)
+    println(100.0 * (w.w2 - wPred) / wPred)
+    println("dissipated energy, closed form 1/2 Jred we0^2, error %:")
+    println(diss)
+    println(ePred)
+    println(100.0 * (eRatio - 1.0))
+    println("initial minus final stored energy against dissipated, error %:")
+    println(100.0 * ((e0 - eFinal) / diss - 1.0))
+    if s.lockEvents > 4 or lastEvent > 1.0 {
+        println("FAIL clutch chatter")
+        return -1.0
+    }
+    if absd(w.w2 - wPred) / wPred > 0.003 {
+        println("FAIL momentum")
+        return -2.0
+    }
+    return eRatio
+}
+
+function main() -> i32 {
+    let a: f64 = runCase(0.001)
+    if a < 0.0 {
+        return 1
+    }
+    let b: f64 = runCase(0.00025)
+    if b < 0.0 {
+        return 2
+    }
+    if absd(a - 1.0) > 0.03 or absd(b - 1.0) > 0.01 {
+        println("FAIL slip energy against closed form")
+        return 3
+    }
+    if absd(b - 1.0) > absd(a - 1.0) + 1.0e-6 {
+        println("FAIL no convergence")
+        return 4
+    }
+    println("PASS dtr clutch")
+    return 0
+}

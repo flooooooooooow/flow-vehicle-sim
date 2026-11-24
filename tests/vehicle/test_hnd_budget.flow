@@ -1,0 +1,45 @@
+import vehicle.metrics.handling { HndRamp, HndBudget, hndRamp, hndUndersteerBudget }
+import vehicle.metrics.linear { LinBicycle, linBicycle }
+import vehicle.hifipreset { hpSaloon }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.roadsurface { rsfFlat }
+import vehicle.vmath { absd }
+
+function main() -> i32 {
+    let p = hpSaloon(dtrCombustionSaloon(), false)
+    let m: LinBicycle = linBicycle(p, 20.0)
+    let r: HndRamp = hndRamp(p, rsfFlat(), 50.0, 8.0, 0.15, 14.5, 0.001)
+    let b: HndBudget = hndUndersteerBudget(p, r, m.k)
+    println("understeer budget, deg/g: K fit, measured slip part, kinematic part:")
+    println(b.kFit)
+    println(b.slipMeasured)
+    println(b.kinematic)
+    println("rebuilt slip part: linear, nonlinear static, with transfer, with measured loads and camber; residual:")
+    println(b.linear)
+    println(b.secantStatic)
+    println(b.withTransfer)
+    println(b.withMeasured)
+    println(b.residual)
+    # Closure of the measured split.
+    if absd(b.slipMeasured + b.kinematic - b.kFit) > 1.0e-9 {
+        println("FAIL closure")
+        return 1
+    }
+    # The rebuilt steps are ordered by the physics: each added effect raises the gradient.
+    if not (b.secantStatic > b.linear and b.withTransfer > b.secantStatic and b.withMeasured > b.withTransfer) {
+        println("FAIL ordering of the rebuilt steps")
+        return 2
+    }
+    # The MF rebuild with measured loads and camber explains most of the measured slip part.
+    if absd(b.residual) > 0.30 * b.slipMeasured {
+        println("FAIL rebuild residual above 30 percent")
+        return 3
+    }
+    # Kinematic steer is small against the tire part.
+    if absd(b.kinematic) > 0.25 * b.kFit {
+        println("FAIL kinematic part")
+        return 4
+    }
+    println("PASS hnd_budget")
+    return 0
+}

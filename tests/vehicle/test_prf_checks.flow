@@ -1,0 +1,158 @@
+import vehicle.metrics.performance { PrfLedger, PrfClosure, PrfLaunch, PrfBrake, prfLedgerNew, prfLedgerAdd, prfLedgerClose, prfLaunch, prfBrake }
+import vehicle.metrics.ride { RidEigen, RidRoad, ridEquilibrium, ridEigen, ridRoadRun }
+import vehicle.metrics.roadprofile { rdpGenerate, rdpClassGd }
+import vehicle.metrics.rig { rgInput, rgSpeed, rgSpeedStep, RgSpeed, RgPedals, rgWheelFromRoad, rgLateralAccel }
+import vehicle.brakesys { BksState }
+import vehicle.hifipreset { hpSaloon, hpAtRest, hpAtSpeed }
+import vehicle.hifi { HvParams, HvState, HvInput, HvResult, hvStep }
+import vehicle.roadsurface { RoadSurface, rsfFlat, rsfWithProfile }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.vmath { absd }
+
+function report(name: string, c: PrfClosure) -> void {
+    println(name)
+    println(c.residual) println(c.relativeToThroughput * 100.0) println(c.deltaE) println(c.input)
+}
+
+function main() -> i32 {
+    let p: HvParams = hpSaloon(dtrCombustionSaloon(), false)
+    let flat: RoadSurface = rsfFlat()
+    let dt: f64 = 0.001
+    println("energy closure: residual J, percent of throughput (|input| + dissipated), dE J, input J")
+    # 1. Launch with shifts.
+    let mut s: HvState = hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1)
+    let mut u: HvInput = rgInput()
+    u.throttle = 1.0
+    u.absOn = 0
+    let mut l: PrfLedger = prfLedgerNew(s, p, flat)
+    for i in 0 to 6000 {
+        let r: HvResult = hvStep(s, p, u, flat, dt)
+        l = prfLedgerAdd(l, r.diag, s, p, flat, dt)
+        s = r.state
+    }
+    let c1: PrfClosure = prfLedgerClose(l, s, p, flat)
+    report("launch with shifts, 6 s:", c1)
+    # 2. Hard braking with ABS from 100 km/h.
+    let mut s2: HvState = hpAtSpeed(p, 0.0, 0.0, 0.0, 27.78, 4, 20.0)
+    let mut u2: HvInput = rgInput()
+    u2.gearRequest = 0
+    u2.brake = 1.0
+    u2.absOn = 1
+    let mut l2: PrfLedger = prfLedgerNew(s2, p, flat)
+    for i in 0 to 3500 {
+        let r: HvResult = hvStep(s2, p, u2, flat, dt)
+        l2 = prfLedgerAdd(l2, r.diag, s2, p, flat, dt)
+        s2 = r.state
+    }
+    let c2: PrfClosure = prfLedgerClose(l2, s2, p, flat)
+    report("ABS stop from 100 km/h, 3.5 s:", c2)
+    # 3. 0.5 g circle: speed held at 15.7 m/s, steering wheel angle for R = 50 m (bicycle geometry, no
+    # understeer term), ramped in over 2 s, then held for 6 s.
+    let mut s3: HvState = hpAtSpeed(p, 0.0, 0.0, 0.0, 15.7, 3, 20.0)
+    let mut u3: HvInput = rgInput()
+    u3.absOn = 0
+    let mut ctl: RgSpeed = RgSpeed { integral: 0.0 }
+    let target: f64 = rgWheelFromRoad(p, p.wheelbase / 50.0)
+    let mut l3: PrfLedger = prfLedgerNew(s3, p, flat)
+    let mut ay: f64 = 0.0
+    for i in 0 to 8000 {
+        let t: f64 = (i as f64) * dt
+        let ramp: f64 = if t < 2.0 { t / 2.0 } else { 1.0 }
+        u3.steerWheel = target * ramp
+        u3.steerWheelRate = if t < 2.0 { target / 2.0 } else { 0.0 }
+        let pd: RgPedals = rgSpeedStep(ctl, 15.7, rgSpeed(s3), dt)
+        ctl = pd.ctl
+        u3.throttle = pd.throttle
+        u3.brake = pd.brake
+        let r: HvResult = hvStep(s3, p, u3, flat, dt)
+        l3 = prfLedgerAdd(l3, r.diag, s3, p, flat, dt)
+        s3 = r.state
+        if i == 7999 {
+            ay = rgLateralAccel(s3)
+        }
+    }
+    let c3: PrfClosure = prfLedgerClose(l3, s3, p, flat)
+    report("circle, 8 s:", c3)
+    println("lateral acceleration magnitude at the end (m/s^2). The kinematic value for a 50 m circle at 15.7 m/s is 4.93, the car understeers so the radius grows:")
+    println(absd(ay))
+    # 4. Rough road: class B, 80 km/h, 12 s.
+    let cnt: i32 = 8000
+    let lb = rdpGenerate(rdpClassGd(1), 0.03, 4.0, cnt, 0.05, 5)
+    let rb = rdpGenerate(rdpClassGd(1), 0.03, 4.0, cnt, 0.05, 9)
+    let rough: RoadSurface = rsfWithProfile(rsfFlat(), lb, rb, cnt, 0.05)
+    let mut s4: HvState = hpAtSpeed(p, 3.0, 0.0, 0.0, 22.2, 4, 20.0)
+    let mut u4: HvInput = rgInput()
+    u4.absOn = 0
+    let mut ctl4: RgSpeed = RgSpeed { integral: 0.0 }
+    let mut l4: PrfLedger = prfLedgerNew(s4, p, rough)
+    for i in 0 to 12000 {
+        let pd: RgPedals = rgSpeedStep(ctl4, 22.2, rgSpeed(s4), dt)
+        ctl4 = pd.ctl
+        u4.throttle = pd.throttle
+        u4.brake = pd.brake
+        let r: HvResult = hvStep(s4, p, u4, rough, dt)
+        l4 = prfLedgerAdd(l4, r.diag, s4, p, rough, dt)
+        s4 = r.state
+    }
+    let c4: PrfClosure = prfLedgerClose(l4, s4, p, rough)
+    report("rough road 80 km/h, 12 s:", c4)
+    if absd(c1.relativeToThroughput) > 0.02 { println("FAIL launch closure") return 1 }
+    if absd(c2.relativeToThroughput) > 0.03 { println("FAIL ABS closure") return 2 }
+    if absd(c3.relativeToThroughput) > 0.03 { println("FAIL circle closure") return 3 }
+    if absd(c4.relativeToThroughput) > 0.03 { println("FAIL rough road closure") return 4 }
+    if absd(ay) < 3.0 or absd(ay) > 5.0 { println("FAIL circle lateral acceleration") return 5 }
+    # Step-size convergence of two headline metrics.
+    let b0: BksState = hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1).brakes
+    let d2: PrfBrake = prfBrake(p, 27.78, 1.0, 1, b0, 0.002)
+    let d1: PrfBrake = prfBrake(p, 27.78, 1.0, 1, b0, 0.001)
+    let d05: PrfBrake = prfBrake(p, 27.78, 1.0, 1, b0, 0.0005)
+    let d025: PrfBrake = prfBrake(p, 27.78, 1.0, 1, b0, 0.00025)
+    let l2m: PrfLaunch = prfLaunch(p, 0.002)
+    let l1m: PrfLaunch = prfLaunch(p, 0.001)
+    let l05: PrfLaunch = prfLaunch(p, 0.0005)
+    println("ABS stopping distance m at dt 2, 1, 0.5, 0.25 ms :")
+    println(d2.distance) println(d1.distance) println(d05.distance) println(d025.distance)
+    println("error of dt 2 and 1 ms against 0.25 ms, %:")
+    println((d2.distance / d025.distance - 1.0) * 100.0) println((d1.distance / d025.distance - 1.0) * 100.0)
+    println("0-100 km/h s at dt 2, 1, 0.5 ms:")
+    println(l2m.t100) println(l1m.t100) println(l05.t100)
+    if absd(d1.distance / d025.distance - 1.0) > 0.01 or absd(d2.distance / d025.distance - 1.0) > 0.01 or d2.distance > d1.distance or d1.distance > d05.distance { println("FAIL stopping distance convergence") return 6 }
+    if absd(l2m.t100 / l05.t100 - 1.0) > 0.02 { println("FAIL 0-100 convergence") return 7 }
+    # Determinism: two identical runs, bit-identical raw state.
+    let mut a: HvState = hpAtSpeed(p, 0.0, 0.0, 0.0, 20.0, 4, 20.0)
+    let mut b: HvState = hpAtSpeed(p, 0.0, 0.0, 0.0, 20.0, 4, 20.0)
+    let mut ud: HvInput = rgInput()
+    for i in 0 to 3000 {
+        ud.throttle = 0.5
+        ud.steerWheel = 0.3 * sin(0.004 * (i as f64))
+        ud.steerWheelRate = 0.3 * 0.004 * cos(0.004 * (i as f64)) * 1000.0
+        a = hvStep(a, p, ud, flat, dt).state
+        b = hvStep(b, p, ud, flat, dt).state
+    }
+    println("determinism, differences of x, y, z, travel 0, spin 3 (all must be exactly 0):")
+    println(a.position.x - b.position.x) println(a.position.y - b.position.y) println(a.position.z - b.position.z)
+    println(a.c0.travel - b.c0.travel) println(a.c3.spin - b.c3.spin)
+    if a.position.x != b.position.x or a.position.y != b.position.y or a.position.z != b.position.z or a.c0.travel != b.c0.travel or a.c3.spin != b.c3.spin or a.orientation.w != b.orientation.w or a.drive.engineSpeed != b.drive.engineSpeed {
+        println("FAIL determinism")
+        return 8
+    }
+    # MacPherson front axle: eigenvalues and ride on the same road.
+    let pm: HvParams = hpSaloon(dtrCombustionSaloon(), true)
+    let eD: RidEigen = ridEigen(ridEquilibrium(p, 6.0, 0.001), p, 0.001, 1.0e-5)
+    let eM: RidEigen = ridEigen(ridEquilibrium(pm, 6.0, 0.001), pm, 0.001, 1.0e-5)
+    println("MacPherson front: complex pairs, heave Hz, roll Hz, front hop Hz; double wishbone: same:")
+    println(eM.count) println(eM.frequency[0]) println(eM.frequency[2]) println(eM.frequency[3])
+    println(eD.count) println(eD.frequency[0]) println(eD.frequency[2]) println(eD.frequency[3])
+    if eM.count != 7 or absd(eM.frequency[0] / eD.frequency[0] - 1.0) > 0.2 { println("FAIL MacPherson eigenvalues") return 9 }
+    let cnt2: i32 = 21000
+    let lr = rdpGenerate(rdpClassGd(1), 0.03, 4.0, cnt2, 0.05, 5)
+    let rm: RidRoad = ridRoadRun(pm, lr, lr, cnt2, 0.05, 22.2222, 45.0, 0.001)
+    let rd: RidRoad = ridRoadRun(p, lr, lr, cnt2, 0.05, 22.2222, 45.0, 0.001)
+    println("class B road, wrms seat and DLC, MacPherson then double wishbone:")
+    println(rm.wrmsSeat) println(rm.dlc) println(rd.wrmsSeat) println(rd.dlc)
+    # The preset gives both front topologies the same spring and damper rates, and the strut has a larger
+    # motion ratio, so the damper acts harder at the wheel: comfort is worse, the load variation is the same.
+    if rm.wrmsSeat / rd.wrmsSeat < 0.8 or rm.wrmsSeat / rd.wrmsSeat > 2.0 or absd(rm.dlc / rd.dlc - 1.0) > 0.2 { println("FAIL MacPherson ride") return 10 }
+    println("PASS prf_checks")
+    return 0
+}

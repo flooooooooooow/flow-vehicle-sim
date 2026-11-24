@@ -1,0 +1,150 @@
+# @module electric.foc
+# Field oriented control of the PMSM with current PI loops and a time domain drive plant. Prefix foc_ and dp_.
+#
+# Controller (Krause chapter 5 and Mohan, Electric Drives; internal model pole placement):
+#   e = i* - i,  v = Kp e + xi + v_ff,  xi' = Ki e
+#   Kp = alpha L,  Ki = alpha R   (closed loop current dynamics of first order with bandwidth alpha, in rad/s)
+#   decoupling feedforward v_d,ff = -we Lq i_q, v_q,ff = we (psi_f + Ld i_d)
+#   voltage limit: |v| <= vdc / sqrt(3), the vector is scaled to the limit and the integrator is held
+#   while the limit is active (conditional integration).
+#   Computation delay: the voltage computed in one period of length Ts is applied in the next.
+# The d and q axes use the nominal parameters of the controller (a separate PmParams value can be used
+# for the plant, to test parameter mismatch).
+#
+# Plant. State vector x (dp_ layout, 11 entries):
+#   0 id  1 iq  2 wm  3 vc (DC link voltage)  4 E_in  5 E_cu  6 E_fe  7 E_mech  8 E_inv  9 E_load  10 theta_e
+# with the machine equations of electric.pmsm (incremental inductances in the current derivatives), a DC
+# link capacitor C fed by a source (vb, rb), the inverter average loss, and a load torque
+# T_L = tl0 + tl1 wm. The energy entries integrate the power terms with the state, so that
+#   E_in = E_cu + E_fe + E_mech + E_inv + E_load + dE_cap + dE_mag + dE_kin
+# is a statement about the integrator and not about the quadrature. Classical RK4 over the control period.
+# E_mag = (3/4)(Ld id^2 + Lq iq^2) holds for the linear machine.
+
+import electric.pmsm { PmParams, pm_psid, pm_psiq, pm_psi_f, pm_r, pm_torque, pm_fe_loss, pm_mech_loss }
+import electric.inverter { InvParams, InvLoss, inv_loss_dq }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function fabs(x: f64) -> f64
+}
+
+export struct FocState {
+    xd: f64,
+    xq: f64,
+    vdPending: f64,
+    vqPending: f64,
+    saturated: i32,
+    kp_d: f64,
+    ki_d: f64,
+    kp_q: f64,
+    ki_q: f64
+}
+
+export function foc_new(p: ptr<PmParams>, tw: f64, alpha: f64) -> FocState {
+    let r: f64 = pm_r(p, tw)
+    return FocState { xd: 0.0, xq: 0.0, vdPending: 0.0, vqPending: 0.0, saturated: 0, kp_d: alpha * p.ld, ki_d: alpha * r, kp_q: alpha * p.lq, ki_q: alpha * r }
+}
+
+# One controller update. Measured currents id, iq, electrical speed we, DC voltage vdc, timestep ts.
+# Stores the new voltage in vdPending, vqPending (applied during the next period).
+export function foc_update(c: ptr<FocState>, p: ptr<PmParams>, id_ref: f64, iq_ref: f64, id: f64, iq: f64, we: f64, tm: f64, vdc: f64, ts: f64) -> void {
+    let ed: f64 = id_ref - id
+    let eq: f64 = iq_ref - iq
+    let vd_ff: f64 = -we * p.lq * iq
+    let vq_ff: f64 = we * (pm_psi_f(p, tm) + p.ld * id)
+    let mut vd: f64 = c.kp_d * ed + c.xd + vd_ff
+    let mut vq: f64 = c.kp_q * eq + c.xq + vq_ff
+    let vmax: f64 = vdc / 1.7320508075688772
+    let vm: f64 = sqrt(vd * vd + vq * vq)
+    if vm > vmax {
+        let k: f64 = vmax / vm
+        vd = vd * k
+        vq = vq * k
+        c.saturated = 1
+    } else {
+        c.saturated = 0
+        c.xd = c.xd + c.ki_d * ed * ts
+        c.xq = c.xq + c.ki_q * eq * ts
+    }
+    c.vdPending = vd
+    c.vqPending = vq
+}
+
+export struct DpParams {
+    cDc: f64,
+    vb: f64,
+    rb: f64,
+    tl0: f64,
+    tl1: f64,
+    tw: f64,
+    tm: f64
+}
+
+# State derivative for the drive plant. x and dx are arrays of 11 entries.
+export function dp_deriv(x: ptr<f64>, dx: ptr<f64>, p: ptr<PmParams>, inv: ptr<InvParams>, d: ptr<DpParams>, vd: f64, vq: f64) -> void {
+    let id: f64 = x[0]
+    let iq: f64 = x[1]
+    let wm: f64 = x[2]
+    let vc: f64 = x[3]
+    let we: f64 = p.p * wm
+    let r: f64 = pm_r(p, d.tw)
+    let psid: f64 = pm_psid(p, id, d.tm)
+    let psiq: f64 = pm_psiq(p, iq)
+    let ld_inc: f64 = p.ld / (1.0 + (id / p.isd) * (id / p.isd))
+    let lq_inc: f64 = p.lq / (1.0 + (iq / p.isq) * (iq / p.isq))
+    dx[0] = (vd - r * id + we * psiq) / ld_inc
+    dx[1] = (vq - r * iq - we * psid) / lq_inc
+    let te: f64 = 1.5 * p.p * (psid * iq - psiq * id)
+    let sgn: f64 = if wm < 0.0 { -1.0 } else { 1.0 }
+    let w_abs: f64 = fabs(wm)
+    # drag torques from iron and mechanical loss, written as P / wm
+    let t_fe: f64 = (p.kh * p.p + p.ke * p.p * p.p * w_abs) * (psid * psid + psiq * psiq) * sgn
+    let t_mech: f64 = p.cf * sgn + p.kw * wm * w_abs
+    let t_load: f64 = d.tl0 + d.tl1 * wm
+    dx[2] = (te - t_fe - t_mech - t_load) / p.inertia
+    let p_ac: f64 = 1.5 * (vd * id + vq * iq)
+    let loss: InvLoss = inv_loss_dq(inv, vd, vq, id, iq, vc)
+    let i_inv: f64 = (p_ac + loss.total) / vc
+    let i_b: f64 = (d.vb - vc) / d.rb
+    dx[3] = (i_b - i_inv) / d.cDc
+    dx[4] = vc * i_b
+    dx[5] = 1.5 * r * (id * id + iq * iq)
+    dx[6] = t_fe * wm
+    dx[7] = t_mech * wm
+    dx[8] = loss.total
+    dx[9] = t_load * wm
+    dx[10] = we
+}
+
+# One RK4 step of length h with constant applied voltage. scratch holds 5 arrays of 11 (55 doubles).
+export function dp_step(x: ptr<f64>, p: ptr<PmParams>, inv: ptr<InvParams>, d: ptr<DpParams>, vd: f64, vq: f64, h: f64, s: ptr<f64>) -> void {
+    let k1: ptr<f64> = s
+    let k2: ptr<f64> = s + 11
+    let k3: ptr<f64> = s + 22
+    let k4: ptr<f64> = s + 33
+    let xt: ptr<f64> = s + 44
+    dp_deriv(x, k1, p, inv, d, vd, vq)
+    for i in 0 to 11 {
+        xt[i] = x[i] + 0.5 * h * k1[i]
+    }
+    dp_deriv(xt, k2, p, inv, d, vd, vq)
+    for i in 0 to 11 {
+        xt[i] = x[i] + 0.5 * h * k2[i]
+    }
+    dp_deriv(xt, k3, p, inv, d, vd, vq)
+    for i in 0 to 11 {
+        xt[i] = x[i] + h * k3[i]
+    }
+    dp_deriv(xt, k4, p, inv, d, vd, vq)
+    for i in 0 to 11 {
+        x[i] = x[i] + h / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i])
+    }
+}
+
+export function dp_alloc_state() -> ptr<f64> {
+    return calloc(11, 8) as ptr<f64>
+}
+
+export function dp_alloc_scratch() -> ptr<f64> {
+    return calloc(55, 8) as ptr<f64>
+}

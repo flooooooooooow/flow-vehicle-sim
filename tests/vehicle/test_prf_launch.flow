@@ -1,0 +1,51 @@
+import vehicle.metrics.performance { PrfLaunch, PrfRegen, prfLaunch, prfReferenceLaunch, prfTopSpeedReference, prfTerminalSpeed, prfRegen }
+import vehicle.hifipreset { hpSaloon }
+import vehicle.hifi { HvParams }
+import vehicle.drivetrain { dtrCombustionSaloon, dtrElectricCar }
+import vehicle.vmath { absd }
+
+function rel(a: f64, b: f64) -> f64 {
+    return (a / b - 1.0) * 100.0
+}
+
+function main() -> i32 {
+    let pc: HvParams = hpSaloon(dtrCombustionSaloon(), false)
+    let pe: HvParams = hpSaloon(dtrElectricCar(), false)
+    let rc: PrfLaunch = prfReferenceLaunch(pc)
+    let sc: PrfLaunch = prfLaunch(pc, 0.001)
+    println("combustion standing start: 0-100 s, 0-200 s, 400 m s, speed at 400 m (m/s)")
+    println("reference:") println(rc.t100) println(rc.t200) println(rc.tQuarter) println(rc.vQuarter)
+    println("full model:") println(sc.t100) println(sc.t200) println(sc.tQuarter) println(sc.vQuarter)
+    println("error % (0-100, 0-200, 400 m, speed):")
+    println(rel(sc.t100, rc.t100)) println(rel(sc.t200, rc.t200)) println(rel(sc.tQuarter, rc.tQuarter)) println(rel(sc.vQuarter, rc.vQuarter))
+    println("peak rear slip ratio during launch:")
+    println(sc.peakSlip)
+    if absd(rel(sc.t100, rc.t100)) > 8.0 { println("FAIL 0-100") return 1 }
+    if absd(rel(sc.t200, rc.t200)) > 8.0 { println("FAIL 0-200") return 2 }
+    if absd(rel(sc.tQuarter, rc.tQuarter)) > 5.0 { println("FAIL 400 m time") return 3 }
+    if absd(rel(sc.vQuarter, rc.vQuarter)) > 5.0 { println("FAIL 400 m speed") return 4 }
+    # Top speed from the power balance against the terminal speed of a long run.
+    let vRef: f64 = prfTopSpeedReference(pc)
+    let vSim: f64 = prfTerminalSpeed(pc, 40.0, 5, 150.0, 0.002)
+    println("top speed km/h: power balance, simulation, error %:")
+    println(vRef * 3.6) println(vSim * 3.6) println(rel(vSim, vRef))
+    if absd(rel(vSim, vRef)) > 3.0 { println("FAIL top speed") return 5 }
+    # Electric car.
+    let re: PrfLaunch = prfReferenceLaunch(pe)
+    let se: PrfLaunch = prfLaunch(pe, 0.001)
+    println("electric 0-100 s: reference, full model, error %; 400 m s and speed (reference, model):")
+    println(re.t100) println(se.t100) println(rel(se.t100, re.t100)) println(re.tQuarter) println(se.tQuarter) println(re.vQuarter) println(se.vQuarter)
+    if absd(rel(se.t100, re.t100)) > 8.0 { println("FAIL electric 0-100") return 6 }
+    if absd(rel(se.tQuarter, re.tQuarter)) > 8.0 { println("FAIL electric 400 m") return 7 }
+    if se.reached200 != re.reached200 { println("FAIL electric 200 km/h reachability") return 8 }
+    # Regeneration.
+    let rg: PrfRegen = prfRegen(pe, 27.78, 1.0, 5.0, 0.001)
+    let co: PrfRegen = prfRegen(pe, 27.78, 0.0, 5.0, 0.001)
+    println("regen: decel m/s^2, battery energy kJ, kinetic energy lost kJ, fraction, SOC change; coast decel:")
+    println(rg.decel) println(rg.batteryEnergy / 1000.0) println(rg.kineticLost / 1000.0) println(rg.fraction) println(rg.socChange) println(co.decel)
+    # Energy returned cannot exceed the kinetic energy lost and must be a plausible share of it after drag.
+    if rg.fraction > 1.0 or rg.fraction < 0.5 or rg.socChange <= 0.0 { println("FAIL regeneration energy") return 9 }
+    if rg.decel < 3.0 * co.decel { println("FAIL regeneration should out-decelerate coasting") return 10 }
+    println("PASS prf_launch")
+    return 0
+}

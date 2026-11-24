@@ -1,0 +1,68 @@
+# Full-throttle gear pull with upshifts, in the in-car (interior) camera. The preset combustion car
+# is driven by the vehicle model (the acceleration test's start: a short hold, then full throttle
+# on a flat plane), and every 10 ms the audio model renders a block from the vehicle state through
+# aud_drive_block. Writes examples/audio/out/audio_gear_pull.wav (mono, 22.05 kHz) and a CSV of
+# time, engine speed, gear, speed and pedal. No audio device is opened.
+# Usage (from the repository root): flow run examples/audio/audio_gear_pull.flow
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, vehicleStep, vehicleAtRest, forwardSpeed }
+import vehicle.presets { combustionCar, combustionDriveState }
+import vehicle.terrain { Terrain, terrainPlane }
+import herbie.engine { angularVelocityToRpm }
+import audio.aud_util { aud_alloc, aud_clock }
+import audio.aud_render { AudState, AudParams }
+import audio.aud_harness { aud_load_state, aud_new_params, aud_write_clip, aud_laeq }
+import audio.aud_spec { AUD_ENG_I4 }
+import audio.aud_vehicle { aud_drive_block }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fprintf(f: ptr<void>, fmt: string, ...) -> i32
+    function fclose(f: ptr<void>) -> i32
+}
+
+function main() -> i32 {
+    let car: VehicleParams = combustionCar()
+    let terr: Terrain = terrainPlane(20000.0, 0.0, 0.0, 0.0)
+    let mut s: VehicleState = vehicleAtRest(car, 0.0, 0.0, 0.0, terr, combustionDriveState(car.drive), 20.0)
+    let st: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let prm: ptr<AudParams> = aud_new_params()
+    let nb: i32 = 1300
+    let ol: ptr<f64> = aud_alloc(nb * 441)
+    let or_: ptr<f64> = aud_alloc(nb * 441)
+    let f: ptr<void> = fopen("examples/audio/out/audio_gear_pull.csv", "wb")
+    fprintf(f, "t_s,rpm,gear,speed_ms,pedal\n")
+    let t0: f64 = aud_clock()
+    let mut worst_budget: f64 = 0.0
+    let mut gear_prev: i32 = 1
+    for b in 0 to nb {
+        let t: f64 = (b as f64) * 0.01
+        let mut pedal: f64 = 0.0
+        let mut brake: f64 = 0.3
+        if t > 1.2 {
+            pedal = 1.0
+            brake = 0.0
+        }
+        let u: VehicleInputs = VehicleInputs { steer: 0.0, throttle: pedal, brake: brake, regen: 0.0, ambient: 20.0 }
+        for k in 0 to 5 {
+            s = vehicleStep(s, car, u, terr, 0.002).state
+        }
+        let a0: f64 = aud_clock()
+        aud_drive_block(st, prm, car, s, pedal, 0.0, 0.0, 0.0, 0.0, 1, 441, ol + b * 441, or_ + b * 441)
+        let cost: f64 = aud_clock() - a0
+        if cost > worst_budget {
+            worst_budget = cost
+        }
+        fprintf(f, "%.3f,%.1f,%d,%.3f,%.2f\n", t, angularVelocityToRpm(s.drive.engine.angularVelocity), s.drive.gear, forwardSpeed(s), pedal)
+        if s.drive.gear != gear_prev {
+            printf("t %.2f s: gear %d to %d at %.0f rpm, %.1f km/h\n", t, gear_prev, s.drive.gear, angularVelocityToRpm(s.drive.engine.angularVelocity), forwardSpeed(s) * 3.6)
+            gear_prev = s.drive.gear
+        }
+    }
+    fclose(f)
+    let el: f64 = aud_clock() - t0
+    printf("gear pull: 13 s of audio plus vehicle simulation in %.3f s; worst 10 ms audio block took %.3f ms\n", el, worst_budget * 1000.0)
+    printf("final speed %.1f km/h; interior LAeq (whole clip) %.1f dB\n", forwardSpeed(s) * 3.6, aud_laeq(ol, 0, nb * 441, 44100.0))
+    aud_write_clip("examples/audio/out/audio_gear_pull.wav", ol, or_, nb * 441, false)
+    return 0
+}

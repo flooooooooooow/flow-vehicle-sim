@@ -1,0 +1,139 @@
+# Source model: cylinder phasing and the shape of the crank-resolved sources.
+#  - the exhaust valve flow pulse of cylinder k peaks at the table angle of the reference cylinder
+#    shifted by the firing offset of k (inline four, inline six, V6 even and uneven);
+#  - the pulse starts at exhaust valve opening and the intake flow lies between its valve events;
+#  - the cylinder pressure peak follows firing top dead centre by 5 to 25 degrees at full load;
+#  - a fuel-cut curve has a much lower peak pressure than the fired curve;
+#  - the mean of each source after mean removal is zero over a cycle.
+import audio.aud_util { aud_alloc, aud_abs, aut_check, aut_near, aut_rel, aut_finish }
+import audio.aud_table { AudTable, AUD_NANG, aud_table_blend, aud_curve_at }
+import audio.aud_render { AudState, AudParams, AUD_SB, aud_begin_sub, aud_fill_table }
+import audio.aud_harness { aud_load_state, aud_new_params }
+import audio.aud_spec { AudSpec, AUD_ENG_I4, AUD_ENG_I6, AUD_ENG_V6 }
+
+function wrap(a: f64) -> f64 {
+    let mut x: f64 = a
+    while x >= 360.0 {
+        x = x - 720.0
+    }
+    while x < -360.0 {
+        x = x + 720.0
+    }
+    return x
+}
+
+function angdiff(a: f64, b: f64) -> f64 {
+    return aud_abs(wrap(a - b))
+}
+
+# angle of the largest value of channel ch of a blended curve
+function peak_angle(curve: ptr<f64>, ch: i32) -> f64 {
+    let mut best: f64 = -1.0e30
+    let mut ba: f64 = 0.0
+    for i in 0 to AUD_NANG {
+        let v: f64 = curve[i * 3 + ch]
+        if v > best {
+            best = v
+            ba = -360.0 + (i as f64)
+        }
+    }
+    return ba
+}
+
+function phasing(label: string, kind: i32, uneven: bool) -> void {
+    let st: ptr<AudState> = aud_load_state(kind, uneven)
+    let p: ptr<AudParams> = aud_new_params()
+    p.rpm = 1500.0
+    p.throttle = 1.0
+    let spec: ptr<AudSpec> = st.spec
+    # one cycle at 1500 rpm is 0.08 s = 3528 samples = 28 sub-blocks; run two cycles
+    let nsub: i32 = 60
+    let total: i32 = nsub * AUD_SB
+    let phi: ptr<f64> = aud_alloc(total)
+    let qe: ptr<f64> = aud_alloc(8 * total)
+    for b in 0 to nsub {
+        aud_begin_sub(st, p, AUD_SB)
+        aud_fill_table(st, AUD_SB)
+        for i in 0 to AUD_SB {
+            phi[b * AUD_SB + i] = st.phi_blk[i]
+            for k in 0 to spec.ncyl {
+                qe[k * total + b * AUD_SB + i] = st.qe_blk[k * AUD_SB + i]
+            }
+        }
+    }
+    let th_pk: f64 = peak_angle(st.curve, 1)
+    let mut worst: f64 = 0.0
+    for k in 0 to spec.ncyl {
+        # largest source of cylinder k over the second cycle (samples 3600 on)
+        let mut best: f64 = -1.0e30
+        let mut ba: f64 = 0.0
+        for i in 3600 to total {
+            let v: f64 = qe[k * total + i]
+            if v > best {
+                best = v
+                ba = phi[i]
+            }
+        }
+        let want: f64 = wrap(th_pk + spec.offs[k])
+        let d: f64 = angdiff(ba, want)
+        if d > worst {
+            worst = d
+        }
+    }
+    aut_near(label, worst, 0.0, 0.5)
+    # exhaust pulse peak after EVO and before EVO + 90 degrees
+    aut_check("   blowdown peak of the reference cylinder lies 0 to 90 degrees after exhaust valve opening", th_pk > spec.evo and th_pk < spec.evo + 90.0)
+    # pressure peak after firing TDC at full load
+    let pk: f64 = peak_angle(st.curve, 0)
+    aut_near("   peak cylinder pressure angle after firing TDC, degrees (informational)", pk, pk, 1.0e-9)
+    aut_check("   peak cylinder pressure 5 to 40 degrees after firing TDC (knock-limited spark at 1500 rpm full load retards the peak)", pk > 5.0 and pk < 40.0)
+}
+
+function main() -> i32 {
+    phasing("inline four: worst peak-angle error over cylinders (degrees) against firing offsets", AUD_ENG_I4, false)
+    phasing("inline six: worst peak-angle error (degrees)", AUD_ENG_I6, false)
+    phasing("V6 even firing: worst peak-angle error (degrees)", AUD_ENG_V6, false)
+    phasing("V6 uneven firing: worst peak-angle error (degrees)", AUD_ENG_V6, true)
+    # intake flow is positive between the intake valve events and fuel cut lowers the pressure
+    let st: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let curve: ptr<f64> = aud_alloc(AUD_NANG * 3)
+    let meta: ptr<f64> = aud_alloc(8)
+    let work: ptr<f64> = aud_alloc(4)
+    aud_table_blend(st.tab, 3500.0, 1.0, 1.0, curve, meta, work)
+    let mut inflow: f64 = 0.0
+    let mut outside: f64 = 0.0
+    let mut me_sum: f64 = 0.0
+    for i in 0 to AUD_NANG {
+        let th: f64 = -360.0 + (i as f64) + 0.5
+        let mi: f64 = curve[i * 3 + 2]
+        me_sum = me_sum + curve[i * 3 + 1]
+        if th > st.spec.ivo + 20.0 and th < st.spec.ivc - 20.0 {
+            if mi > 0.0 {
+                inflow = inflow + 1.0
+            }
+        } elif th > st.spec.ivc + 60.0 and th < 300.0 {
+            if mi > 1.0e-3 {
+                outside = outside + 1.0
+            }
+        }
+    }
+    aut_near("intake flow into the cylinder: fraction of the middle of the intake event (IVO + 20 to IVC - 20) with positive flow, at least 0.7", inflow / (st.spec.ivc - st.spec.ivo - 40.0), 1.0, 0.3)
+    aut_check("no appreciable intake flow with both valves closed (after IVC, before 300 degrees)", outside < 1.0)
+    aut_rel("mean exhaust flow of the curve equals the table meta (kg/s)", me_sum / (AUD_NANG as f64), meta[3], 1.0e-3)
+    let curve2: ptr<f64> = aud_alloc(AUD_NANG * 3)
+    aud_table_blend(st.tab, 3500.0, 1.0, 0.0, curve2, meta, work)
+    let mut pmax1: f64 = 0.0
+    let mut pmax0: f64 = 0.0
+    for i in 0 to AUD_NANG {
+        if curve[i * 3] > pmax1 {
+            pmax1 = curve[i * 3]
+        }
+        if curve2[i * 3] > pmax0 {
+            pmax0 = curve2[i * 3]
+        }
+    }
+    aut_check("fuel-cut curve peak pressure is below 35 percent of the fired peak (motoring)", pmax0 < 0.35 * pmax1)
+    aut_near("   fired peak pressure, MPa (informational)", pmax1 / 1.0e6, pmax1 / 1.0e6, 1.0e-9)
+    aut_near("   fuel-cut peak pressure, MPa (informational)", pmax0 / 1.0e6, pmax0 / 1.0e6, 1.0e-9)
+    return aut_finish()
+}

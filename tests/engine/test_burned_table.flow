@@ -1,0 +1,74 @@
+# The tabulated burned-gas properties against direct equilibrium solves at off-grid points.
+import engine.eng_util { eng_alloc, eng_abs, eng_clock, ENG_RU }
+import engine.eng_testkit { etk_check, etk_near, etk_rel, etk_finish }
+import engine.eng_thermo { EngThermo, EngBurned, eng_th_new, eng_bt_new, eng_bt_h, eng_bt_n, eng_bt_u, eng_bt_gamma, eng_bt_x, eng_basis, eng_eq_solve, eng_mix_h, eng_mix_n, ENG_SP_CO, ENG_SP_NO }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    let th: EngThermo = eng_th_new()
+    let t0: f64 = eng_clock()
+    let bt: EngBurned = eng_bt_new(th)
+    let t1: f64 = eng_clock()
+    printf("table build %.3f s, %d points\n", t1 - t0, bt.nT * bt.nP * bt.nF)
+    let b: ptr<f64> = eng_alloc(4)
+    let nj: ptr<f64> = eng_alloc(12)
+    let w: ptr<f64> = eng_alloc(128)
+    # Off-grid probes (T, p bar, phi).
+    let probes: ptr<f64> = eng_alloc(30)
+    probes[0] = 1337.0
+    probes[1] = 7.3
+    probes[2] = 0.87
+    probes[3] = 2411.0
+    probes[4] = 33.0
+    probes[5] = 1.0
+    probes[6] = 2987.0
+    probes[7] = 91.0
+    probes[8] = 1.12
+    probes[9] = 811.0
+    probes[10] = 2.2
+    probes[11] = 0.62
+    probes[12] = 1955.0
+    probes[13] = 17.0
+    probes[14] = 1.22
+    probes[15] = 3211.0
+    probes[16] = 5.5
+    probes[17] = 0.97
+    let mut worst_h: f64 = 0.0
+    let mut worst_n: f64 = 0.0
+    for k in 0 to 6 {
+        let T: f64 = probes[k * 3]
+        let p: f64 = probes[k * 3 + 1] * 1.0e5
+        let phi: f64 = probes[k * 3 + 2]
+        eng_basis(th, phi, b)
+        nj[0] = 0.0
+        eng_eq_solve(th, T, p, b, nj, w)
+        let hd: f64 = eng_mix_h(th, T, nj)
+        let nd: f64 = eng_mix_n(nj)
+        let ht: f64 = eng_bt_h(bt, T, p, phi)
+        let nt: f64 = eng_bt_n(bt, T, p, phi)
+        # Enthalpy error as a fraction of the sensible enthalpy above 298 K (about 1 to 3 MJ/kg).
+        let eh: f64 = eng_abs(ht - hd) / 1.0e6
+        let en: f64 = eng_abs(nt - nd) / nd
+        printf("T %.0f p %.1f bar phi %.2f  h err %.4f MJ/kg  n rel err %.2e\n", T, p / 1.0e5, phi, eh, en)
+        if eh > worst_h {
+            worst_h = eh
+        }
+        if en > worst_n {
+            worst_n = en
+        }
+    }
+    etk_check("table h error under 0.02 MJ/kg (about 1 percent of sensible enthalpy)", worst_h < 0.02)
+    etk_check("table n error under 0.3 percent", worst_n < 0.003)
+    # Behaviour checks: gamma at 600 K lean burned gas near 1.30 (Heywood, burned gas 1.25 to 1.3),
+    # dissociation raises CO with temperature at fixed phi.
+    let g600: f64 = eng_bt_gamma(bt, 600.0, 1.0e5, 0.9)
+    etk_check("gamma at 600 K lean in 1.28 to 1.34", g600 > 1.28 and g600 < 1.34)
+    let g2800: f64 = eng_bt_gamma(bt, 2800.0, 4.0e6, 1.0)
+    etk_check("equilibrium gamma at 2800 K below frozen gamma", g2800 < g600)
+    etk_check("CO fraction rises with temperature", eng_bt_x(bt, 2800.0, 1.0e6, 1.0, ENG_SP_CO) > eng_bt_x(bt, 2000.0, 1.0e6, 1.0, ENG_SP_CO))
+    etk_check("NO fraction rises with temperature", eng_bt_x(bt, 2800.0, 1.0e6, 0.9, ENG_SP_NO) > eng_bt_x(bt, 2000.0, 1.0e6, 0.9, ENG_SP_NO))
+    return etk_finish()
+}

@@ -1,0 +1,68 @@
+# A lap of the generated track on the physics engine: heightfield ground, raycast wheels, the
+# same autopilot, tire and drivetrain models as the standalone lap in test_lap.flow.
+import physics.world { World, world_new, world_pos, world_rot, world_lin_vel }
+import vehicle.vmath { Vec3d, absd }
+import vehicle.terrain { Terrain }
+import vehicle.track { Track, trackBuild, trackTerrain }
+import vehicle.driver { Path }
+import vehicle.vehicle { VehicleParams, VehicleInputs, StepDiag, getWheelDiag }
+import vehicle.presets { combustionCar, combustionDriveState }
+import vehicle.autopilot { Autopilot, AutopilotResult, autopilotInit, autopilotDrive }
+import vehicle.enginecar { EngineCar, EngineStep, engineCarCreate, engineCarStep, fromPhys, fromPhysQ }
+
+function main() -> i32 {
+    let track: Track = trackBuild(30.0, 4.5, 3.5, 4.0)
+    let terrain: Terrain = trackTerrain(track, 181, 1.5, -135.0, -135.0)
+    let path: Path = track.path
+    let p: VehicleParams = combustionCar()
+    let dt: f64 = 0.002
+    let yaw0: f64 = atan2(-(path.z[1] - path.z[0]), path.x[1] - path.x[0])
+    let mut w: World = world_new(8, 2)
+    let mut c: EngineCar = engineCarCreate(&w, p, terrain, path.x[0], path.z[0], yaw0, combustionDriveState(p.drive), 20.0)
+    let hold: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.4, regen: 0.0, ambient: 20.0 }
+    for k in 0 to 1000 {
+        c = engineCarStep(&w, c, p, hold, dt).car
+    }
+    let mut ap: Autopilot = autopilotInit(path, world_pos(&w, c.chassis).x, world_pos(&w, c.chassis).z)
+    let mut maxCross: f64 = 0.0
+    let mut noContact: i32 = 0
+    let mut passedHalf: bool = false
+    let mut lapTime: f64 = -1.0
+    let mut k: i32 = 0
+    while k < 40000 and lapTime < 0.0 {
+        let r: AutopilotResult = autopilotDrive(ap, fromPhys(world_pos(&w, c.chassis)), fromPhysQ(world_rot(&w, c.chassis)), fromPhys(world_lin_vel(&w, c.chassis)), p, path, 1.0, 20.0, dt)
+        ap = r.autopilot
+        let e: EngineStep = engineCarStep(&w, c, p, r.inputs, dt)
+        c = e.car
+        if ap.crossTrack > maxCross {
+            maxCross = ap.crossTrack
+        }
+        for i in 0 to 4 {
+            if not getWheelDiag(e.diag, i).contact {
+                noContact = noContact + 1
+            }
+        }
+        if ap.nearest > path.count / 2 {
+            passedHalf = true
+        }
+        if passedHalf and ap.nearest < 5 {
+            lapTime = (k as f64) * dt
+        }
+        k = k + 1
+    }
+    println("engine lap: time (s), max cross-track (m), wheel-steps without contact:")
+    println(lapTime)
+    println(maxCross)
+    println(noContact)
+    # The standalone combustion lap of the same track takes 44.6 s (tests/vehicle/test_lap.flow).
+    if lapTime < 0.0 or absd(lapTime - 44.6) / 44.6 > 0.08 {
+        println("FAIL engine lap time differs from the standalone lap by more than 8 percent")
+        return 1
+    }
+    if maxCross > 3.0 {
+        println("FAIL left the road")
+        return 2
+    }
+    println("PASS engine lap")
+    return 0
+}

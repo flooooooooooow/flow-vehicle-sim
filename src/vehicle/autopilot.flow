@@ -1,0 +1,61 @@
+# @module vehicle.autopilot
+# Path-following driver: herbie.control PID on speed, pure pursuit on steering.
+
+import herbie.control { PIDParameters, PIDState }
+import vehicle.vmath { Vec3d, Quatd, vec, vnorm, vdot, qrotate, clampd, maxd, mind }
+import vehicle.driver { Path, Pedals, PedalResult, Pursuit, speedController, speedPidInit, speedPidParams, pathNearest, purePursuit }
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, forwardSpeed }
+
+export struct Autopilot {
+    pid: PIDState,
+    nearest: i32,
+    targetSpeed: f64,
+    crossTrack: f64,
+    targetIndex: i32
+}
+
+export struct AutopilotResult {
+    autopilot: Autopilot,
+    inputs: VehicleInputs
+}
+
+export function autopilotInit(path: Path, x: f64, z: f64) -> Autopilot {
+    return Autopilot {
+        pid: speedPidInit(),
+        nearest: pathNearest(path, x, z, 0, path.count),
+        targetSpeed: 0.0, crossTrack: 0.0, targetIndex: 0
+    }
+}
+
+# Brake pedal is limited to 0.45 so trail braking stays below the rear axle's grip.
+# speedScale multiplies the path speed profile (1.0 follows the profile).
+export function autopilotStep(a: Autopilot, s: VehicleState, p: VehicleParams, path: Path, speedScale: f64,
+                              ambient: f64, dt: f64) -> AutopilotResult {
+    return autopilotDrive(a, s.position, s.orientation, s.velocity, p, path, speedScale, ambient, dt)
+}
+
+# The same driver from a bare pose and velocity, for integrators with their own state type.
+export function autopilotDrive(a: Autopilot, position: Vec3d, orientation: Quatd, velocity: Vec3d, p: VehicleParams,
+                               path: Path, speedScale: f64, ambient: f64, dt: f64) -> AutopilotResult {
+    let forward: Vec3d = qrotate(orientation, vec(1.0, 0.0, 0.0))
+    let heading: Vec3d = vnorm(vec(forward.x, 0.0, forward.z))
+    let speed: f64 = vdot(velocity, forward)
+    let near: i32 = pathNearest(path, position.x, position.z, a.nearest, 12)
+    let wb: f64 = p.frontAxle + p.rearAxle
+    let pp: Pursuit = purePursuit(path, position.x, position.z, heading, speed, wb, near, 5.0, 0.45)
+    # Target speed: the slowest profile value over the next 1.2 s of travel.
+    let ahead: i32 = (maxd(speed, 3.0) * 1.2 / path.spacing) as i32 + 1
+    let mut target: f64 = path.speed[near]
+    for k in 1 to ahead + 1 {
+        let i: i32 = (near + k) % path.count
+        if path.speed[i] < target {
+            target = path.speed[i]
+        }
+    }
+    target = target * speedScale
+    let pr: PedalResult = speedController(a.pid, speedPidParams(), target, speed, dt)
+    return AutopilotResult {
+        autopilot: Autopilot { pid: pr.state, nearest: near, targetSpeed: target, crossTrack: pp.crossTrack, targetIndex: pp.targetIndex },
+        inputs: VehicleInputs { steer: pp.steer, throttle: pr.pedals.throttle, brake: mind(pr.pedals.brake, 0.45), regen: 0.0, ambient: ambient }
+    }
+}

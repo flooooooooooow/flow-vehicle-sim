@@ -1,0 +1,311 @@
+# @module vehicle.drivesession
+# The drivable car without any graphics: one session holds the validated vehicle model, the
+# terrain and track, the smoothed driver controls, the lap timer and the assists. A frame takes a
+# key mask and advances the model by a number of fixed steps of DT. The live window and the
+# scripted replay call the same `sessionFrame`.
+
+import herbie.engine { angularVelocityToRpm }
+import vehicle.vmath { Vec3d, vec, qrotate, clampd, absd, maxd, mind }
+import vehicle.terrain { Terrain, terrainHeight }
+import vehicle.track { Track, trackBuild, trackTerrain }
+import vehicle.driver { Path, pathNearest }
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, StepDiag, vehicleStep, vehicleAtRest, forwardSpeed }
+import vehicle.presets { electricCar, combustionCar, electricDriveState, combustionDriveState, combustionDriveStateAt, withBrake }
+import vehicle.brakes { BrakeParams }
+import vehicle.driveline { DrivelineParams, DrivelineState, gearRatio }
+import vehicle.driveinput { Controls, K_RESET, K_CAMERA, K_DRIVE, K_ASSIST, controlsZero, controlsStep, keysTargets, driveInputs, pressedEdges, hasKey }
+
+# Physics step. The validated tests and the other examples use the same value.
+export const DRIVE_DT: f64 = 0.002
+
+# Assists off means a slip threshold no wheel reaches, so the existing ABS and traction code
+# never acts.
+const ASSIST_OFF: f64 = 9.0
+
+# Lap timer and counter. Progress is the index of the nearest track node.
+export struct LapState {
+    laps: i32,
+    time: f64,
+    last: f64,
+    best: f64,
+    prevNear: i32,
+    midSeen: bool
+}
+
+export function lapNew(near: i32, best: f64) -> LapState {
+    return LapState { laps: 0, time: 0.0, last: 0.0, best: best, prevNear: near, midSeen: false }
+}
+
+# Advance the timer by dt and update the counter from the nearest node index. A lap counts when
+# the index wraps forward past the start after the car was seen near the middle of the track.
+# Crossing the line backwards clears that, so rolling back and forth over the line counts nothing.
+export function lapUpdate(l: LapState, near: i32, count: i32, dt: f64) -> LapState {
+    let mut r: LapState = l
+    r.time = l.time + dt
+    let half: i32 = count / 2
+    let jump: i32 = near - l.prevNear
+    if jump < -half {
+        if l.midSeen {
+            r.laps = l.laps + 1
+            r.last = r.time
+            if l.best <= 0.0 or r.time < l.best {
+                r.best = r.time
+            }
+            r.time = 0.0
+        }
+        r.midSeen = false
+    } elif jump > half {
+        r.midSeen = false
+    }
+    if absi(near - half) < count / 10 {
+        r.midSeen = true
+    }
+    r.prevNear = near
+    return r
+}
+
+function absi(x: i32) -> i32 {
+    if x < 0 {
+        return -x
+    }
+    return x
+}
+
+export struct DriveSession {
+    terrain: Terrain,
+    path: Path,
+    electric: bool,
+    assist: bool,
+    soc: f64,
+    car: VehicleParams,
+    state: VehicleState,
+    diag: StepDiag,
+    controls: Controls,
+    inputs: VehicleInputs,
+    lap: LapState,
+    near: i32,
+    prevMask: i32,
+    camMode: i32,
+    lost: bool,
+    time: f64,
+    frames: i32,
+    startX: f64,
+    startZ: f64,
+    startYaw: f64
+}
+
+# ---- parameters ---------------------------------------------------------
+
+function withTractionSlip(d: DrivelineParams, slip: f64) -> DrivelineParams {
+    return DrivelineParams {
+        kind: d.kind, gearRatios: d.gearRatios, gearCount: d.gearCount, finalDrive: d.finalDrive,
+        efficiency: d.efficiency, couplingDamping: d.couplingDamping, frontShare: d.frontShare,
+        engine: d.engine, torqueMap: d.torqueMap, idleRpm: d.idleRpm, redlineRpm: d.redlineRpm,
+        upshiftRpm: d.upshiftRpm, downshiftRpm: d.downshiftRpm, shiftTime: d.shiftTime,
+        clutchCapacity: d.clutchCapacity, tractionSlip: slip, battery: d.battery,
+        batteryThermal: d.batteryThermal, motor: d.motor, maxCurrent: d.maxCurrent,
+        maxElectricPower: d.maxElectricPower, currentGain: d.currentGain, regenCurrent: d.regenCurrent,
+        auxiliaryPower: d.auxiliaryPower
+    }
+}
+
+function withDrive(p: VehicleParams, drive: DrivelineParams) -> VehicleParams {
+    return VehicleParams {
+        sprungMass: p.sprungMass, inertia: p.inertia, inertiaInverse: p.inertiaInverse,
+        frontAxle: p.frontAxle, rearAxle: p.rearAxle, frontTrack: p.frontTrack, rearTrack: p.rearTrack,
+        attachHeight: p.attachHeight, front: p.front, rear: p.rear,
+        tire: p.tire, wheelInertia: p.wheelInertia, aero: p.aero, brake: p.brake, brakeThermal: p.brakeThermal,
+        maxSteer: p.maxSteer, steerRate: p.steerRate, drive: drive
+    }
+}
+
+# The preset car for a drive unit, with ABS and the traction control active or switched off.
+export function driveCar(electric: bool, assist: bool) -> VehicleParams {
+    let mut base: VehicleParams = combustionCar()
+    if electric {
+        base = electricCar()
+    }
+    if assist {
+        return base
+    }
+    let b: BrakeParams = base.brake
+    let noAbs: BrakeParams = BrakeParams {
+        maxTorqueFront: b.maxTorqueFront, maxTorqueRear: b.maxTorqueRear,
+        fadeStartTemperature: b.fadeStartTemperature, fadeRange: b.fadeRange,
+        minimumFade: b.minimumFade, absSlip: ASSIST_OFF
+    }
+    return withDrive(withBrake(base, noAbs), withTractionSlip(base.drive, ASSIST_OFF))
+}
+
+export function wheelbase(p: VehicleParams) -> f64 {
+    return p.frontAxle + p.rearAxle
+}
+
+# ---- state --------------------------------------------------------------
+
+function settle(car: VehicleParams, terrain: Terrain, s0: VehicleState) -> VehicleState {
+    let hold: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.4, regen: 0.0, ambient: 20.0 }
+    let mut s: VehicleState = s0
+    for k in 0 to 1000 {
+        s = vehicleStep(s, car, hold, terrain, DRIVE_DT).state
+    }
+    return s
+}
+
+function restState(car: VehicleParams, terrain: Terrain, electric: bool, soc: f64, x: f64, z: f64, yaw: f64) -> VehicleState {
+    let mut d: DrivelineState = combustionDriveState(car.drive)
+    if electric {
+        d = electricDriveState(car.drive, soc)
+    }
+    return settle(car, terrain, vehicleAtRest(car, x, z, yaw, terrain, d, 20.0))
+}
+
+export function sessionNew(electric: bool) -> DriveSession {
+    let track: Track = trackBuild(30.0, 4.5, 3.5, 4.0)
+    let terrain: Terrain = trackTerrain(track, 181, 1.5, -135.0, -135.0)
+    let path: Path = track.path
+    let yaw0: f64 = atan2(-(path.z[1] - path.z[0]), path.x[1] - path.x[0])
+    let car: VehicleParams = driveCar(electric, true)
+    let s: VehicleState = restState(car, terrain, electric, 0.9, path.x[0], path.z[0], yaw0)
+    let hold: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.0, regen: 0.0, ambient: 20.0 }
+    return DriveSession {
+        terrain: terrain, path: path, electric: electric, assist: true, soc: 0.9, car: car, state: s,
+        diag: vehicleStep(s, car, hold, terrain, DRIVE_DT).diag,
+        controls: controlsZero(), inputs: hold, lap: lapNew(0, 0.0), near: 0, prevMask: 0, camMode: 0,
+        lost: false, time: 0.0, frames: 0, startX: path.x[0], startZ: path.z[0], startYaw: yaw0
+    }
+}
+
+# Back to the start line at rest with a full battery. The lap timer and the counter restart and
+# the best lap stays.
+export function sessionReset(ss: DriveSession) -> DriveSession {
+    let mut r: DriveSession = ss
+    r.soc = 0.9
+    r.car = driveCar(ss.electric, ss.assist)
+    r.state = restState(r.car, ss.terrain, ss.electric, 0.9, ss.startX, ss.startZ, ss.startYaw)
+    r.controls = controlsZero()
+    r.lap = lapNew(0, ss.lap.best)
+    r.near = 0
+    r.lost = false
+    return r
+}
+
+# The lowest gear that keeps the engine under 4900 rpm at this wheel speed.
+function gearForSpeed(d: DrivelineParams, wheelSpin: f64) -> i32 {
+    for g in 1 to d.gearCount + 1 {
+        let rpm: f64 = angularVelocityToRpm(wheelSpin * gearRatio(d, g))
+        if rpm <= 4900.0 {
+            return g
+        }
+    }
+    return d.gearCount
+}
+
+# The drive state for the other drive unit at the car's current wheel speed, so the swap does not
+# jolt the wheels.
+function driveStateFor(car: VehicleParams, s: VehicleState, electric: bool, soc: f64) -> DrivelineState {
+    let spin: f64 = 0.5 * (s.c2.spin + s.c3.spin)
+    if electric {
+        let mut d: DrivelineState = electricDriveState(car.drive, soc)
+        d.motor.angularVelocity = gearRatio(car.drive, 1) * spin
+        return d
+    }
+    if spin * car.tire.radius < 1.0 {
+        return combustionDriveState(car.drive)
+    }
+    return combustionDriveStateAt(car.drive, gearForSpeed(car.drive, spin), spin * car.tire.radius, car.tire.radius)
+}
+
+function withDriveState(s: VehicleState, d: DrivelineState) -> VehicleState {
+    let mut r: VehicleState = s
+    r.drive = d
+    return r
+}
+
+export function sessionSetDrive(ss: DriveSession, electric: bool) -> DriveSession {
+    if electric == ss.electric {
+        return ss
+    }
+    let mut r: DriveSession = ss
+    if ss.electric {
+        r.soc = ss.state.drive.battery.stateOfCharge
+    }
+    r.electric = electric
+    r.car = driveCar(electric, ss.assist)
+    r.state = withDriveState(ss.state, driveStateFor(r.car, ss.state, electric, r.soc))
+    return r
+}
+
+export function sessionSetAssist(ss: DriveSession, assist: bool) -> DriveSession {
+    let mut r: DriveSession = ss
+    r.assist = assist
+    r.car = driveCar(ss.electric, assist)
+    return r
+}
+
+# True when the car is upside down or on its side, outside the terrain grid or not a number.
+export function carLost(s: VehicleState, limit: f64) -> bool {
+    let p: Vec3d = s.position
+    if p.x != p.x or p.y != p.y or p.z != p.z {
+        return true
+    }
+    let up: Vec3d = qrotate(s.orientation, vec(0.0, 1.0, 0.0))
+    if up.y < 0.3 {
+        return true
+    }
+    if absd(p.x) > limit or absd(p.z) > limit {
+        return true
+    }
+    return p.y < -10.0
+}
+
+# ---- frame --------------------------------------------------------------
+
+# One rendered frame: act on key presses, then `steps` physics steps of DRIVE_DT with the held keys.
+export function sessionFrame(ss: DriveSession, mask: i32, steps: i32) -> DriveSession {
+    let edges: i32 = pressedEdges(ss.prevMask, mask)
+    let mut r: DriveSession = ss
+    r.prevMask = mask
+    if hasKey(edges, K_RESET) {
+        r = sessionReset(r)
+        r.prevMask = mask
+    }
+    if hasKey(edges, K_CAMERA) {
+        r.camMode = (r.camMode + 1) % 3
+    }
+    if hasKey(edges, K_DRIVE) {
+        r = sessionSetDrive(r, !r.electric)
+    }
+    if hasKey(edges, K_ASSIST) {
+        r = sessionSetAssist(r, !r.assist)
+    }
+    let target: Controls = keysTargets(mask)
+    let wb: f64 = wheelbase(r.car)
+    let mut s: VehicleState = r.state
+    let mut c: Controls = r.controls
+    let mut u: VehicleInputs = r.inputs
+    let mut diag: StepDiag = r.diag
+    for k in 0 to steps {
+        c = controlsStep(c, target, DRIVE_DT)
+        u = driveInputs(c, forwardSpeed(s), r.car.maxSteer, wb, 20.0)
+        let res: StepResult = vehicleStep(s, r.car, u, r.terrain, DRIVE_DT)
+        s = res.state
+        diag = res.diag
+    }
+    r.state = s
+    r.controls = c
+    r.inputs = u
+    r.diag = diag
+    r.time = ss.time + (steps as f64) * DRIVE_DT
+    r.near = pathNearest(r.path, s.position.x, s.position.z, r.near, 12)
+    r.lap = lapUpdate(r.lap, r.near, r.path.count, (steps as f64) * DRIVE_DT)
+    r.lost = carLost(s, 125.0)
+    r.frames = ss.frames + 1
+    return r
+}
+
+# Physics steps for a frame in replay and recording: 50 steps every 3 frames, 16 or 17 each, which
+# is real time at 30 frames per second.
+export function replaySteps(frame: i32) -> i32 {
+    return (frame * 50) / 3 - ((frame - 1) * 50) / 3
+}

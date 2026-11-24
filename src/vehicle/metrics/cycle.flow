@@ -1,0 +1,217 @@
+# @module vehicle.metrics.cycle
+# A simplified four-phase drive cycle and the fuel, battery and energy metrics over it.
+#
+# THIS IS NOT THE WLTC. The WLTC class 3 speed trace (UNECE GTR 15, annex 1) is a table of 1801 second
+# by second values that is not available here. The cycle below borrows only the phase names and the
+# published phase durations and maximum speeds of WLTC class 3 (Low 589 s, 56.5 km/h; Medium 433 s,
+# 76.6 km/h; High 455 s, 97.4 km/h; Extra High 323 s, 131.3 km/h) and joins them with hand-written
+# piecewise linear segments, all with accelerations below 1.5 m/s^2. Results are indicative and must
+# not be compared with WLTP type-approval numbers. Names carry a cyc prefix.
+
+import vehicle.vmath { absd, maxd, mind, clampd }
+import vehicle.numeric { nmAlloc }
+import vehicle.roadsurface { RoadSurface, rsfFlat }
+import vehicle.drivetrain { DtrParams }
+import vehicle.hifi { HvParams, HvState, HvInput, HvResult, hvStep, hvTotalMass }
+import vehicle.hifipreset { hpAtRest }
+import vehicle.metrics.rig { rgInput, rgSpeed, rgSpeedStep, RgSpeed, RgPedals }
+import vehicle.metrics.performance { prfRollingCoeff, prfDragArea, prfEffectiveRadius }
+
+export struct CycTable {
+    t: ptr<f64>,
+    v: ptr<f64>,
+    count: i32
+}
+
+function cycSet(tab: CycTable, i: i32, t: f64, kmh: f64) -> void {
+    tab.t[i] = t
+    tab.v[i] = kmh / 3.6
+}
+
+# The simplified cycle, 1800 s, knots as (time s, speed km/h).
+export function cycSimplified() -> CycTable {
+    let n: i32 = 72
+    let tab: CycTable = CycTable { t: nmAlloc(n), v: nmAlloc(n), count: n }
+    let k: ptr<f64> = nmAlloc(2 * n)
+    let kn: array<f64, 144> = [
+        0.0, 0.0, 12.0, 0.0, 30.0, 32.0, 55.0, 32.0, 70.0, 0.0, 90.0, 0.0, 110.0, 45.0, 140.0, 45.0, 160.0, 20.0, 175.0, 20.0,
+        195.0, 56.5, 225.0, 56.5, 245.0, 35.0, 270.0, 35.0, 290.0, 0.0, 320.0, 0.0, 345.0, 40.0, 380.0, 40.0, 395.0, 25.0, 420.0, 25.0,
+        440.0, 50.0, 470.0, 50.0, 495.0, 0.0, 520.0, 0.0, 540.0, 30.0, 565.0, 30.0, 589.0, 0.0,
+        600.0, 0.0, 630.0, 56.0, 660.0, 56.0, 680.0, 40.0, 700.0, 40.0, 725.0, 76.6, 760.0, 76.6, 785.0, 50.0, 815.0, 50.0,
+        840.0, 70.0, 870.0, 70.0, 900.0, 30.0, 925.0, 30.0, 950.0, 60.0, 985.0, 60.0, 1005.0, 20.0, 1022.0, 0.0,
+        1030.0, 0.0, 1060.0, 60.0, 1090.0, 60.0, 1115.0, 97.4, 1160.0, 97.4, 1180.0, 70.0, 1215.0, 70.0, 1240.0, 90.0, 1280.0, 90.0,
+        1300.0, 55.0, 1335.0, 55.0, 1360.0, 85.0, 1400.0, 85.0, 1425.0, 50.0, 1450.0, 30.0, 1477.0, 0.0,
+        1485.0, 0.0, 1530.0, 70.0, 1550.0, 70.0, 1585.0, 131.3, 1640.0, 131.3, 1665.0, 100.0, 1700.0, 100.0, 1725.0, 125.0, 1745.0, 125.0,
+        1770.0, 60.0, 1790.0, 30.0, 1800.0, 0.0
+    ]
+    let mut m: i32 = 0
+    for i in 0 to 72 {
+        if i * 2 + 1 < 144 {
+            cycSet(tab, i, kn[i * 2], kn[i * 2 + 1])
+            m = m + 1
+        }
+    }
+    return CycTable { t: tab.t, v: tab.v, count: m }
+}
+
+export function cycSpeedAt(tab: CycTable, t: f64) -> f64 {
+    if t <= tab.t[0] {
+        return tab.v[0]
+    }
+    if t >= tab.t[tab.count - 1] {
+        return tab.v[tab.count - 1]
+    }
+    let mut i: i32 = 0
+    while tab.t[i + 1] < t {
+        i = i + 1
+    }
+    let f: f64 = (t - tab.t[i]) / (tab.t[i + 1] - tab.t[i])
+    return tab.v[i] * (1.0 - f) + tab.v[i + 1] * f
+}
+
+# Largest acceleration magnitude along the table (m/s^2).
+export function cycMaxAccel(tab: CycTable) -> f64 {
+    let mut m: f64 = 0.0
+    for i in 0 to (tab.count - 1) {
+        let a: f64 = absd(tab.v[i + 1] - tab.v[i]) / (tab.t[i + 1] - tab.t[i])
+        if a > m {
+            m = a
+        }
+    }
+    return m
+}
+
+# Distance of the cycle (m), trapezoid rule on the knots.
+export function cycDistance(tab: CycTable) -> f64 {
+    let mut d: f64 = 0.0
+    for i in 0 to (tab.count - 1) {
+        d = d + 0.5 * (tab.v[i] + tab.v[i + 1]) * (tab.t[i + 1] - tab.t[i])
+    }
+    return d
+}
+
+export struct CycResult {
+    seconds: f64,
+    distance: f64,
+    fuelKg: f64,
+    fuelLper100: f64,
+    batteryJ: f64,
+    whPerKm: f64,
+    socChange: f64,
+    engineMechJ: f64,
+    trackingRms: f64,
+    maxError: f64,
+    steps: i32
+}
+
+# Run the vehicle over the cycle for the given duration (seconds <= 1800) at step dt. The driver is the
+# rig speed controller on the cycle speed. For the electric car the negative command is split between the
+# regeneration request and the friction brake. Fuel density 745 kg/m^3. The engine map is a brake
+# torque map with a constant fuel efficiency (herbie.engine), not an emission map.
+export function cycRun(p: HvParams, tab: CycTable, seconds: f64, dt: f64) -> CycResult {
+    let road: RoadSurface = rsfFlat()
+    let mut s: HvState = hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1)
+    let mut ctl: RgSpeed = RgSpeed { integral: 0.0 }
+    let mut u: HvInput = rgInput()
+    u.absOn = 1
+    let n: i32 = (seconds / dt) as i32
+    let soc0: f64 = s.drive.battery.stateOfCharge
+    let mut fuel: f64 = 0.0
+    let mut batt: f64 = 0.0
+    let mut eng: f64 = 0.0
+    let mut err2: f64 = 0.0
+    let mut errMax: f64 = 0.0
+    let x0: f64 = s.position.x
+    let electric: bool = p.drive.kind == 1
+    for i in 0 to n {
+        let t: f64 = (i as f64) * dt
+        let vRef: f64 = cycSpeedAt(tab, t + 0.3)
+        let v: f64 = rgSpeed(s)
+        let pd: RgPedals = rgSpeedStep(ctl, vRef, v, dt)
+        ctl = pd.ctl
+        u.throttle = pd.throttle
+        u.brake = pd.brake
+        u.regen = 0.0
+        if electric {
+            let neg: f64 = pd.brake * 4.0
+            if v > 1.5 {
+                u.regen = clampd(neg, 0.0, 1.0)
+                u.brake = clampd((neg - 1.0) * 0.25, 0.0, 1.0)
+            } else {
+                u.brake = pd.brake
+            }
+        }
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        s = r.state
+        fuel = fuel + r.diag.drive.fuelRate * dt
+        batt = batt + r.diag.drive.batteryPower * dt
+        if r.diag.drive.enginePower > 0.0 {
+            eng = eng + r.diag.drive.enginePower * dt
+        }
+        let e: f64 = rgSpeed(s) - cycSpeedAt(tab, t + dt)
+        err2 = err2 + e * e
+        if absd(e) > errMax {
+            errMax = absd(e)
+        }
+    }
+    let dist: f64 = s.position.x - x0
+    return CycResult {
+        seconds: seconds, distance: dist, fuelKg: fuel, fuelLper100: fuel / 745.0 * 1000.0 / (dist / 1000.0) * 100.0,
+        batteryJ: batt, whPerKm: batt / 3600.0 / (dist / 1000.0), socChange: s.drive.battery.stateOfCharge - soc0,
+        engineMechJ: eng, trackingRms: sqrt(err2 / (n as f64)), maxError: errMax, steps: n
+    }
+}
+
+export struct CycReference {
+    wheelPositiveJ: f64,
+    wheelNegativeJ: f64,
+    engineMechJ: f64,
+    batteryJ: f64,
+    distance: f64
+}
+
+# Independent road-load integral over the speed trace at 0.1 s:
+#   F = m_eff a + f_r(v) m g + 1/2 rho CdA v^2,  P = F v
+# m_eff is the vehicle mass plus the wheel inertia (the engine and gear inertia are left out, which
+# understates the load by under 1 percent of the cycle energy). Combustion: engine shaft energy is the
+# positive wheel energy divided by the product of the gearbox and differential efficiencies. Electric:
+# motor shaft power P / (eta_g eta_d) when driving and P eta_g eta_d when recovering, electrical power
+# = shaft power + R I^2 with I = T_m / K_t, plus the auxiliary load, summed with the sign of the flow.
+export function cycReference(p: HvParams, tab: CycTable, seconds: f64) -> CycReference {
+    let mass: f64 = hvTotalMass(p)
+    let r: f64 = prfEffectiveRadius(p, 20.0)
+    let meff: f64 = mass + 4.0 * p.wheelInertia / (r * r)
+    let cda: f64 = prfDragArea(p)
+    let d: DtrParams = p.drive
+    let etaG: f64 = d.gearEfficiency * d.rearDiff.efficiency
+    let dt: f64 = 0.1
+    let n: i32 = (seconds / dt) as i32
+    let mut pos: f64 = 0.0
+    let mut neg: f64 = 0.0
+    let mut batt: f64 = 0.0
+    let mut dist: f64 = 0.0
+    for i in 0 to n {
+        let t: f64 = (i as f64) * dt + 0.5 * dt
+        let v: f64 = cycSpeedAt(tab, t)
+        let a: f64 = (cycSpeedAt(tab, t + 0.05) - cycSpeedAt(tab, t - 0.05)) / 0.1
+        let fr: f64 = prfRollingCoeff(p, maxd(v, 1.0), mass * 9.80665 / 4.0)
+        let f: f64 = meff * a + fr * mass * 9.80665 + 0.5 * p.aero.airDensity * cda * v * v
+        let pw: f64 = f * v
+        dist = dist + v * dt
+        if pw > 0.0 {
+            pos = pos + pw * dt
+        } else {
+            neg = neg - pw * dt
+        }
+        if d.kind == 1 {
+            let shaft: f64 = if pw > 0.0 { pw / etaG } else { pw * etaG }
+            let omega: f64 = maxd(v, 0.5) / r * d.finalDrive
+            let tm: f64 = shaft / omega
+            let cur: f64 = tm / d.motor.torqueConstant
+            let loss: f64 = d.motor.resistance * cur * cur
+            let elec: f64 = shaft + loss + d.auxiliaryPower
+            batt = batt + elec * dt
+        }
+    }
+    return CycReference { wheelPositiveJ: pos, wheelNegativeJ: neg, engineMechJ: pos / etaG, batteryJ: batt, distance: dist }
+}

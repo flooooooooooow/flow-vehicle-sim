@@ -1,0 +1,15 @@
+# The sports car from rest to 100 km/h at full throttle, with the combustion and the electric drivetrain.
+#   flow run examples/vehicle/hello_vehicle.flow
+
+import vehicle.hifi { HvParams }
+import vehicle.drivetrain { dtrCombustionSaloon, dtrElectricCar }
+import vehicle.params.sportscar { spSportsCar }
+import vehicle.metrics.performance { prfTime100 }
+
+function main() -> i32 {
+    let combustion: HvParams = spSportsCar(dtrCombustionSaloon())
+    let electric: HvParams = spSportsCar(dtrElectricCar())
+    println("0 to 100 km/h, combustion:", prfTime100(combustion, 0.001), "s")
+    println("0 to 100 km/h, electric:  ", prfTime100(electric, 0.001), "s")
+    return 0
+}

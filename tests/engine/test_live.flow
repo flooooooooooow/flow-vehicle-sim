@@ -1,0 +1,101 @@
+# Live coupling: the engine runs against a load with its speed free. A throttle step at
+# equilibrium makes it accelerate. The speed is checked against the flywheel closed forms.
+#
+# 1. Work-energy: d(J_red w^2 / 2) = (T_gas - T_loss - T_load) w dt over every crank step, where
+#    J_red = J + sum m_rec x'^2 is the crank-angle dependent reduced inertia. The kinetic energy
+#    at the end must equal the kinetic energy at the start plus the sum.
+# 2. Speed from the mean torque: w_end = w_0 + (integral of the mean net torque dt) / J_mean,
+#    with J_mean the crank-angle average of J_red.
+# 3. Equilibrium: with the load equal to the steady brake torque the speed holds.
+import engine.eng_util { eng_abs, eng_rad, eng_rpm_to_rads, eng_rads_to_rpm }
+import engine.eng_testkit { etk_check, etk_near, etk_rel, etk_finish }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_engine { EngSys, EngCycle, eng_sys_new, eng_run_cycle, eng_run_steady, eng_step, eng_finish_cycle, eng_loss_torque }
+import engine.eng_geom { eng_dx }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function jred_at(s: ptr<EngSys>, theta: f64) -> f64 {
+    let mut j: f64 = s.pr.j_eng
+    for k in 0 to s.pr.ncyl {
+        let x1: f64 = eng_dx(s.g, theta - s.g.offs[k])
+        j = j + s.g.m_rec * x1 * x1
+    }
+    return j
+}
+
+function main() -> i32 {
+    let pr: EngParams = eng_params_skyactiv()
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    s.adv = 25.0
+    s.throttle = 0.25
+    eng_run_steady(s, 2000.0, 1.0e-5, 80)
+    let t0: f64 = s.last.torque
+    printf("steady brake torque at 2000 rpm, throttle 0.25: %.3f Nm\n", t0)
+    # Equilibrium: load equals brake torque, speed free.
+    s.load = t0
+    s.fixed_speed = 0
+    let mut w_prev: f64 = s.omega
+    for k in 0 to 150 {
+        eng_run_cycle(s)
+        if k == 139 {
+            w_prev = s.omega
+        }
+    }
+    let w_eq: f64 = s.omega
+    printf("after 150 free cycles at the steady brake torque as load: %.3f rpm, change over the last 10 cycles %.3f rpm\n", eng_rads_to_rpm(w_eq), eng_rads_to_rpm(w_eq - w_prev))
+    # The steady brake torque was found at 2000 rpm with the speed held by the dynamometer. With
+    # the speed free the engine settles where gas torque minus losses equals the load; the
+    # pulsation of speed within a cycle shifts that point by a few percent.
+    etk_check("free speed settles within 6 percent of 2000 rpm", eng_abs(eng_rads_to_rpm(w_eq) - 2000.0) < 120.0)
+    etk_check("and has stopped drifting (under 0.5 percent over 10 cycles)", eng_abs(eng_rads_to_rpm(w_eq - w_prev)) < 10.0)
+
+    # Throttle step.
+    s.throttle = 0.6
+    let w0: f64 = s.omega
+    let th0: f64 = s.theta
+    let ke0: f64 = 0.5 * jred_at(s, th0) * w0 * w0
+    let mut work: f64 = 0.0
+    let mut tint: f64 = 0.0
+    let mut jsum: f64 = 0.0
+    let mut nsteps: i32 = 0
+    let dth: f64 = pr.dtheta
+    let ncyc: i32 = 120
+    let mut cyc: i32 = 0
+    while cyc < ncyc {
+        let n: i32 = (720.0 / dth + 0.5) as i32
+        for i in 0 to n {
+            let wa: f64 = s.omega
+            let dt: f64 = eng_rad(dth) / wa
+            eng_step(s)
+            let w: f64 = 0.5 * (wa + s.omega)
+            # tnet includes the inertia term; the external torque excludes it.
+            let tloss: f64 = eng_loss_torque(s)
+            let text: f64 = s.tgas_inst - tloss - s.load
+            work = work + text * w * dt
+            tint = tint + (s.tnet_inst) * dt
+            jsum = jsum + s.jred_inst
+            nsteps = nsteps + 1
+        }
+        eng_finish_cycle(s)
+        cyc = cyc + 1
+        if cyc % 20 == 0 {
+            printf("cycle %3d  %8.2f rpm  gas torque (mean) %.2f Nm\n", cyc, eng_rads_to_rpm(s.omega), s.last.torque_ind)
+        }
+    }
+    let w1: f64 = s.omega
+    let ke1: f64 = 0.5 * jred_at(s, s.theta) * w1 * w1
+    let dke: f64 = ke1 - ke0
+    printf("speed %.2f -> %.2f rpm; kinetic energy change %.4f J, integral of T_ext w dt %.4f J, relative difference %.2e\n", eng_rads_to_rpm(w0), eng_rads_to_rpm(w1), dke, work, eng_abs(dke - work) / dke)
+    etk_check("the engine accelerates after the throttle step", w1 > w0 * 1.05)
+    etk_check("work-energy theorem holds to 5e-3 of the kinetic energy change", eng_abs(dke - work) / dke < 5.0e-3)
+    # Mean-torque closed form.
+    let jmean: f64 = jsum / (nsteps as f64)
+    let w_pred: f64 = w0 + tint / jmean
+    printf("mean-torque closed form: %.2f rpm predicted, %.2f rpm simulated (%.2e relative)\n", eng_rads_to_rpm(w_pred), eng_rads_to_rpm(w1), eng_abs(w_pred - w1) / w1)
+    etk_check("omega_0 + integral(T) / J_mean within 5e-3 of the simulated speed", eng_abs(w_pred - w1) / w1 < 5.0e-3)
+    # Speed pulsation within a cycle exists (torque pulsation through the flywheel).
+    return etk_finish()
+}

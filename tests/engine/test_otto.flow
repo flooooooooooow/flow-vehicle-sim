@@ -1,0 +1,65 @@
+# Air-standard Otto cycle limit. Constant specific heats (gamma 1.4), no heat loss, no gas
+# exchange, heat added by the Wiebe law over a one degree burn centred on TDC. The indicated
+# efficiency W / Q_in of the closed cycle from BDC to BDC must equal 1 - r^(1 - gamma).
+import engine.eng_util { eng_abs, eng_alloc }
+import engine.eng_testkit { etk_check, etk_near, etk_rel, etk_finish }
+import engine.eng_dual { EngD, eng_dc, eng_dvar }
+import engine.eng_thermo { EngThermo, EngBurned, eng_th_new, eng_bt_new, eng_lhv }
+import engine.eng_gas { EngFluid, eng_fluid_ideal }
+import engine.eng_geom { EngGeom, eng_geom_new, eng_vol, ENG_LAYOUT_I4 }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_cyl { EngCyl, EngCtx, eng_cyl_init, eng_cyl_close, eng_closed_step }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+# Efficiency of one closed cycle at compression ratio rc and crank step dth.
+function otto_eff(th: EngThermo, bt: EngBurned, rc: f64, dth: f64, burn: f64) -> f64 {
+    let mut pr: EngParams = eng_params_skyactiv()
+    pr.rc = rc
+    pr.dtheta = dth
+    pr.burn_dur = burn
+    pr.ign_delay = 0.0
+    pr.ht_scale = 0.0
+    let g: EngGeom = eng_geom_new(pr.bore, pr.stroke, pr.rod, rc, ENG_LAYOUT_I4)
+    let fl: EngFluid = eng_fluid_ideal(th, bt, 0.5, 1.4, 287.0)
+    let e: ptr<EngCyl> = calloc(1, sizeof<EngCyl>()) as ptr<EngCyl>
+    e[0] = eng_cyl_init(g, fl, 1.0e5, 300.0, 0.0)
+    let v0: f64 = eng_vol(g, -180.0)
+    e.mF = 1.0e5 * v0 / (287.0 * 300.0)
+    e.mB = 0.0
+    e.T = 300.0
+    e.p = 1.0e5
+    let ctx: EngCtx = EngCtx { p_i: 1.0e5, t_i: 300.0, yf_i: 1.0, p_e: 1.0e5, t_e: 300.0, yf_e: 1.0, adv: eng_dc(burn / 2.0), t_cool: 350.0, omega: 300.0, pcc: 1.0e5, fuel_on: 1, eta_c: 1.0 }
+    eng_cyl_close(e, g, fl, ctx, -180.0)
+    let n: i32 = (360.0 / dth) as i32
+    for i in 0 to n {
+        eng_closed_step(e, g, pr, fl, ctx, -180.0 + dth * (i as f64))
+    }
+    let qin: f64 = e.mF * 0.0 + e.mtot * e.yfu * fl.fr.yf * eng_lhv(th)
+    return e.wd.v / qin
+}
+
+function main() -> i32 {
+    let th: EngThermo = eng_th_new()
+    let bt: EngBurned = eng_bt_new(th)
+    let mut worst: f64 = 0.0
+    let mut rc: f64 = 6.0
+    while rc <= 14.01 {
+        let eta: f64 = otto_eff(th, bt, rc, 0.25, 1.0)
+        let want: f64 = 1.0 - pow(rc, 1.0 - 1.4)
+        let err: f64 = eng_abs(eta - want)
+        printf("rc %4.1f  eta %.6f  Otto %.6f  abs err %.2e\n", rc, eta, want, err)
+        if err > worst {
+            worst = err
+        }
+        rc = rc + 2.0
+    }
+    etk_check("Otto efficiency within 2e-5 absolute over rc 6 to 14", worst < 2.0e-5)
+    # Finer step and a shorter burn move the result toward the closed form.
+    let e_fine: f64 = otto_eff(th, bt, 10.0, 0.125, 0.5)
+    etk_near("rc 10, 0.125 deg step, 0.5 deg burn", e_fine, 1.0 - pow(10.0, -0.4), 1.0e-5)
+    return etk_finish()
+}

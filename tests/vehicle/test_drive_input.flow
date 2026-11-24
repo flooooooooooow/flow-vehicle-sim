@@ -1,0 +1,173 @@
+# Keyboard to controls: the key code table, the key mask to pedal and steering targets, the
+# rate limits of the smoothing, the speed-sensitive steering limit, key press edges and the lap
+# counter. Each check compares against a number worked out by hand.
+import "stdlib/gfx.flow"
+import "stdlib/keys.flow"
+import vehicle.vmath { absd }
+import vehicle.vehicle { VehicleInputs }
+import vehicle.driveinput { HOLD_BRAKE, holdBrake, Controls, K_THROTTLE, K_BRAKE, K_LEFT, K_RIGHT, K_RESET, K_CAMERA, K_DRIVE, K_ASSIST, DKEY_COUNT, driveKeyCode, maskForKey, pressedEdges, keysTargets, controlsZero, controlsStep, steerLimit, driveInputs }
+import vehicle.drivesession { LapState, lapNew, lapUpdate }
+
+let mut failures: i32 = 0
+
+function check(name: string, ok: bool) -> void {
+    if !ok {
+        println("FAIL")
+        println(name)
+        failures = failures + 1
+    }
+}
+
+function near(a: f64, b: f64, tol: f64) -> bool {
+    return absd(a - b) <= tol
+}
+
+# Hold a target for n steps of dt.
+function hold(c: Controls, target: Controls, n: i32, dt: f64) -> Controls {
+    let mut r: Controls = c
+    for k in 0 to n {
+        r = controlsStep(r, target, dt)
+    }
+    return r
+}
+
+function main() -> i32 {
+    let dt: f64 = 0.002
+
+    # Key codes agree with the codes the gfx backend reports.
+    check("W", maskForKey(KEY_W) == K_THROTTLE)
+    check("Up", maskForKey(KEY_UP) == K_THROTTLE)
+    check("S", maskForKey(KEY_S) == K_BRAKE)
+    check("Down", maskForKey(KEY_DOWN) == K_BRAKE)
+    check("A", maskForKey(KEY_A) == K_LEFT)
+    check("Left", maskForKey(KEY_LEFT) == K_LEFT)
+    check("D", maskForKey(KEY_D) == K_RIGHT)
+    check("Right", maskForKey(KEY_RIGHT) == K_RIGHT)
+    check("R", maskForKey(KEY_R) == K_RESET)
+    check("C", maskForKey(KEY_C) == K_CAMERA)
+    check("E", maskForKey(KEY_E) == K_DRIVE)
+    check("Tab", maskForKey(KEY_TAB) == K_ASSIST)
+    check("Esc is not a drive key", maskForKey(KEY_ESC) == 0)
+    check("Space is not a drive key", maskForKey(KEY_SPACE) == 0)
+    # Every polled code maps to exactly one action bit.
+    let mut all: i32 = 0
+    for i in 0 to DKEY_COUNT {
+        let m: i32 = maskForKey(driveKeyCode(i))
+        check("polled key maps to a bit", m != 0 and (m & (m - 1)) == 0)
+        all = all | m
+    }
+    check("all eight actions are polled", all == 255)
+
+    # Targets.
+    let none: Controls = keysTargets(0)
+    check("no keys", none.throttle == 0.0 and none.brake == 0.0 and none.steer == 0.0)
+    let w: Controls = keysTargets(K_THROTTLE)
+    check("throttle", w.throttle == 1.0 and w.brake == 0.0 and w.steer == 0.0)
+    let s: Controls = keysTargets(K_BRAKE)
+    check("brake", s.throttle == 0.0 and s.brake == 1.0)
+    let ws: Controls = keysTargets(K_THROTTLE | K_BRAKE)
+    check("brake wins over throttle", ws.throttle == 0.0 and ws.brake == 1.0)
+    check("left is positive", keysTargets(K_LEFT).steer == 1.0)
+    check("right is negative", keysTargets(K_RIGHT).steer == -1.0)
+    check("left and right cancel", keysTargets(K_LEFT | K_RIGHT).steer == 0.0)
+    let wl: Controls = keysTargets(K_THROTTLE | K_LEFT)
+    check("throttle and left", wl.throttle == 1.0 and wl.steer == 1.0)
+    check("action keys do not drive", keysTargets(K_RESET | K_CAMERA | K_DRIVE | K_ASSIST).throttle == 0.0)
+
+    # Press edges.
+    check("edge on press", pressedEdges(0, K_RESET) == K_RESET)
+    check("no edge while held", pressedEdges(K_RESET, K_RESET) == 0)
+    check("no edge on release", pressedEdges(K_RESET | K_LEFT, K_LEFT) == 0)
+    check("edge among held keys", pressedEdges(K_THROTTLE, K_THROTTLE | K_CAMERA) == K_CAMERA)
+
+    # Smoothing. Throttle rises at 4 per second: 0.1 s gives 0.4.
+    let z: Controls = controlsZero()
+    let t1: Controls = hold(z, keysTargets(K_THROTTLE), 50, dt)
+    check("throttle rise", near(t1.throttle, 0.4, 1.0e-9))
+    let t2: Controls = hold(z, keysTargets(K_THROTTLE), 400, dt)
+    check("throttle reaches one and stops", t2.throttle == 1.0)
+    let t3: Controls = hold(t2, none, 25, dt)
+    check("throttle fall at 10 per second", near(t3.throttle, 0.5, 1.0e-9))
+    let b1: Controls = hold(z, s, 50, dt)
+    check("brake rise at 6 per second", near(b1.brake, 0.6, 1.0e-9))
+    let l1: Controls = hold(z, keysTargets(K_LEFT), 100, dt)
+    check("steer rise at 2.5 per second", near(l1.steer, 0.5, 1.0e-9))
+    let l2: Controls = hold(z, keysTargets(K_LEFT), 1000, dt)
+    check("steer stops at one", l2.steer == 1.0)
+    let l3: Controls = hold(l2, none, 50, dt)
+    check("steer centres at 4 per second", near(l3.steer, 0.6, 1.0e-9))
+    let l4: Controls = hold(l2, none, 400, dt)
+    check("steer returns to zero and stays", l4.steer == 0.0)
+    let l5: Controls = hold(l1, keysTargets(K_RIGHT), 50, dt)
+    check("steer reverses at 5 per second", near(l5.steer, 0.0, 1.0e-9))
+    let l6: Controls = hold(l1, keysTargets(K_RIGHT), 150, dt)
+    # The step that crosses zero may run at either rate, so allow one step of difference.
+    check("steer reverses through zero", near(l6.steer, -0.5, 0.0101) and l6.steer < 0.0)
+    # One step never moves a control by more than rate times dt.
+    let one: Controls = controlsStep(z, keysTargets(K_THROTTLE | K_LEFT), dt)
+    check("one step is small", near(one.throttle, 0.008, 1.0e-12) and near(one.steer, 0.005, 1.0e-12))
+
+    # Steering limit with a wheelbase of 2.7 m and a hardware limit of 0.5 rad.
+    check("limit at rest is the hardware limit", steerLimit(0.0, 0.5, 2.7) == 0.5)
+    check("limit at 8 m/s", near(steerLimit(8.0, 0.5, 2.7), 2.7 * 7.0 / 68.0, 1.0e-12))
+    check("limit at 20 m/s", near(steerLimit(20.0, 0.5, 2.7), 2.7 * 7.0 / 404.0, 1.0e-12))
+    check("limit has a floor", steerLimit(200.0, 0.5, 2.7) == 0.005)
+    check("limit falls with speed", steerLimit(10.0, 0.5, 2.7) > steerLimit(15.0, 0.5, 2.7))
+    check("limit ignores direction", steerLimit(-12.0, 0.5, 2.7) == steerLimit(12.0, 0.5, 2.7))
+    # The angle a full lever asks for at speed v gives v^2 delta / L below 7.5 m/s^2 from 6 to 60 m/s.
+    let mut speed: f64 = 6.0
+    while speed <= 60.0 {
+        let ay: f64 = speed * speed * steerLimit(speed, 0.5, 2.7) / 2.7
+        check("lateral acceleration command bounded", ay < 7.5)
+        speed = speed + 3.0
+    }
+
+    # Inputs.
+    let left: VehicleInputs = driveInputs(Controls { throttle: 0.7, brake: 0.0, steer: 0.5 }, 20.0, 0.5, 2.7, 20.0)
+    check("input steer", near(left.steer, 0.5 * steerLimit(20.0, 0.5, 2.7), 1.0e-12) and left.steer > 0.0)
+    check("input pedals", left.throttle == 0.7 and left.brake == 0.0 and left.regen == 0.0)
+    let right: VehicleInputs = driveInputs(Controls { throttle: 0.0, brake: 1.0, steer: -1.0 }, 0.0, 0.5, 2.7, 20.0)
+    check("input right at rest", right.steer == -0.5 and right.brake == 1.0)
+
+    # Hold brake: a stopped car without throttle gets the light brake, nothing else does.
+    check("hold at rest", holdBrake(0.0, 0.0, 0.0) == HOLD_BRAKE)
+    check("hold while creeping backwards", holdBrake(-0.2, 0.0, 0.0) == HOLD_BRAKE)
+    check("hold never lowers the pedal", holdBrake(0.0, 0.0, 0.9) == 0.9)
+    check("no hold with throttle", holdBrake(0.0, 0.5, 0.0) == 0.0)
+    check("no hold while rolling", holdBrake(2.0, 0.0, 0.0) == 0.0)
+    check("rest input carries the hold", driveInputs(controlsZero(), 0.0, 0.5, 2.7, 20.0).brake == HOLD_BRAKE)
+
+    # Lap counter on a 100 node track. A forward lap counts once.
+    let mut lap: LapState = lapNew(0, 0.0)
+    for i in 1 to 100 {
+        lap = lapUpdate(lap, i, 100, 0.5)
+    }
+    check("no lap before the wrap", lap.laps == 0)
+    lap = lapUpdate(lap, 0, 100, 0.5)
+    check("lap counted at the wrap", lap.laps == 1)
+    check("lap time is the elapsed time", near(lap.last, 50.0, 1.0e-9) and near(lap.best, 50.0, 1.0e-9))
+    check("timer restarts", lap.time == 0.0)
+    # Rolling back over the line and forward again counts nothing.
+    lap = lapUpdate(lap, 99, 100, 0.5)
+    lap = lapUpdate(lap, 98, 100, 0.5)
+    lap = lapUpdate(lap, 99, 100, 0.5)
+    lap = lapUpdate(lap, 0, 100, 0.5)
+    check("backward then forward over the line counts nothing", lap.laps == 1)
+    # A second lap, faster, updates the best time. Its timer includes the 2 s spent rolling back.
+    for i in 1 to 100 {
+        lap = lapUpdate(lap, i, 100, 0.4)
+    }
+    lap = lapUpdate(lap, 0, 100, 0.4)
+    check("second lap", lap.laps == 2 and near(lap.last, 42.0, 1.0e-9) and near(lap.best, 42.0, 1.0e-9))
+    # A reset keeps the best and starts again.
+    let again: LapState = lapNew(0, lap.best)
+    check("reset lap state", again.laps == 0 and again.time == 0.0 and near(again.best, 42.0, 1.0e-9))
+
+    if failures > 0 {
+        println("failed checks:")
+        println(failures)
+        return 1
+    }
+    println("all drive input checks passed")
+    return 0
+}

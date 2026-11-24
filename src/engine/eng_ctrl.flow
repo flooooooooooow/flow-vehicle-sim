@@ -1,0 +1,97 @@
+# @module engine.eng_ctrl
+# Engine control: pedal to throttle, an idle speed PID, spark and fuel maps, and the rev limiter
+# with fuel cut. All gains and limits are parameters in EngParams (assumptions, see there).
+#
+# The controller runs once per engine cycle (the idle PID with the cycle time as its step) and
+# the rev limiter runs every crank step. The spark map is a table of advance against engine speed
+# and intake manifold pressure, filled from the model by eng_ctrl_fill_spark (MBT limited by
+# knock at each operating point).
+
+import engine.eng_util { eng_clamp, eng_max, eng_min, eng_alloc, eng_rads_to_rpm, eng_abs }
+import engine.eng_engine { EngSys, EngCycle, eng_set_phi, eng_step, eng_finish_cycle }
+
+export struct EngCtrl {
+    on: i32,
+    pedal: f64,
+    idle_i: f64,
+    idle_prev: f64,
+    idle_out: f64,
+    # spark map: nr speeds by nm manifold pressures, values in degrees before TDC
+    nr: i32,
+    nm: i32,
+    rpm_ax: ptr<f64>,
+    map_ax: ptr<f64>,
+    spark: ptr<f64>,
+    phi_wot: f64,
+    cut: i32
+}
+
+export function eng_ctrl_new(nr: i32, nm: i32) -> EngCtrl {
+    return EngCtrl { on: 1, pedal: 0.0, idle_i: 0.0, idle_prev: 0.0, idle_out: 0.0, nr: nr, nm: nm, rpm_ax: eng_alloc(nr), map_ax: eng_alloc(nm), spark: eng_alloc(nr * nm), phi_wot: 1.0, cut: 0 }
+}
+
+# Bilinear lookup of the spark map, clamped at the edges.
+export function eng_ctrl_spark(c: EngCtrl, rpm: f64, map: f64) -> f64 {
+    let mut i: i32 = 0
+    while i + 2 < c.nr and rpm > c.rpm_ax[i + 1] {
+        i = i + 1
+    }
+    let mut j: i32 = 0
+    while j + 2 < c.nm and map > c.map_ax[j + 1] {
+        j = j + 1
+    }
+    let fx: f64 = eng_clamp((rpm - c.rpm_ax[i]) / (c.rpm_ax[i + 1] - c.rpm_ax[i]), 0.0, 1.0)
+    let fy: f64 = eng_clamp((map - c.map_ax[j]) / (c.map_ax[j + 1] - c.map_ax[j]), 0.0, 1.0)
+    let a: f64 = c.spark[i * c.nm + j]
+    let b: f64 = c.spark[i * c.nm + j + 1]
+    let cc: f64 = c.spark[(i + 1) * c.nm + j]
+    let d: f64 = c.spark[(i + 1) * c.nm + j + 1]
+    return (a + (b - a) * fy) + ((cc + (d - cc) * fy) - (a + (b - a) * fy)) * fx
+}
+
+# Rev limiter, called every crank step. Fuel is cut above rpm_limit and restored below
+# rpm_limit - hysteresis.
+export function eng_ctrl_limiter(s: ptr<EngSys>, c: ptr<EngCtrl>) -> void {
+    let rpm: f64 = eng_rads_to_rpm(s.omega)
+    if rpm > s.pr.rpm_limit {
+        c.cut = 1
+    }
+    if rpm < s.pr.rpm_limit - s.pr.rpm_limit_hyst {
+        c.cut = 0
+    }
+    if c.cut == 1 {
+        s.fuel_on = 0
+    } else {
+        s.fuel_on = 1
+    }
+}
+
+# Once per cycle: idle PID, throttle, spark and mixture.
+export function eng_ctrl_cycle(s: ptr<EngSys>, c: ptr<EngCtrl>) -> void {
+    let rpm: f64 = eng_rads_to_rpm(s.omega)
+    let dt: f64 = 4.0 * 3.141592653589793 / s.omega
+    let err: f64 = s.pr.rpm_idle - rpm
+    let mut idle: f64 = 0.0
+    if c.pedal < 0.05 {
+        c.idle_i = eng_clamp(c.idle_i + s.pr.idle_ki * err * dt, 0.0, 0.3)
+        let d: f64 = (err - c.idle_prev) / dt
+        idle = eng_clamp(s.pr.idle_kp * err + c.idle_i + s.pr.idle_kd * d, 0.0, 0.3)
+    } else {
+        c.idle_i = eng_clamp(c.idle_i * 0.9, 0.0, 0.3)
+    }
+    c.idle_prev = err
+    c.idle_out = idle
+    s.throttle = eng_clamp(c.pedal + idle, 0.0, 1.0)
+    s.adv = eng_ctrl_spark(c[0], rpm, s.last.p_im)
+}
+
+# Run one cycle under control: the limiter acts every step, the cycle controller at the end.
+export function eng_ctrl_run_cycle(s: ptr<EngSys>, c: ptr<EngCtrl>) -> void {
+    let n: i32 = (720.0 / s.pr.dtheta + 0.5) as i32
+    for i in 0 to n {
+        eng_ctrl_limiter(s, c)
+        eng_step(s)
+    }
+    eng_finish_cycle(s)
+    eng_ctrl_cycle(s, c)
+}

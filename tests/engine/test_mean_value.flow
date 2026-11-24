@@ -1,0 +1,111 @@
+# Mean-value mode against the full model. The map is precomputed from the full model; a throttle
+# step is then run on the live crank-angle engine and on the map engine with the same inertia
+# and load. The difference in speed response is the cost of the interpolated mode.
+import engine.eng_util { eng_alloc, eng_abs, eng_rad, eng_rpm_to_rads, eng_rads_to_rpm, eng_clock }
+import engine.eng_testkit { etk_check, etk_near, etk_finish }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_engine { EngSys, EngCycle, eng_sys_new, eng_run_cycle, eng_run_steady }
+import engine.eng_dyno { ENG_SPARK_KNOCK }
+import engine.eng_map { EngMap, eng_map_build, eng_torque_brake, eng_mv_step }
+import engine.eng_geom { eng_dx }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function jmean(s: ptr<EngSys>) -> f64 {
+    let mut acc: f64 = 0.0
+    let n: i32 = 720
+    for i in 0 to n {
+        let th: f64 = 360.0 * (i as f64) / (n as f64)
+        for k in 0 to s.pr.ncyl {
+            let x1: f64 = eng_dx(s.g, th - s.g.offs[k])
+            acc = acc + s.g.m_rec * x1 * x1
+        }
+    }
+    return s.pr.j_eng + acc / (n as f64)
+}
+
+function main() -> i32 {
+    let mut pr: EngParams = eng_params_skyactiv()
+    pr.j_eng = 0.35
+    let rpm: ptr<f64> = eng_alloc(12)
+    for i in 0 to 8 {
+        rpm[i] = 800.0 + 800.0 * (i as f64)
+    }
+    let thr: ptr<f64> = eng_alloc(12)
+    thr[0] = 0.0
+    thr[1] = 0.04
+    thr[2] = 0.08
+    thr[3] = 0.13
+    thr[4] = 0.2
+    thr[5] = 0.3
+    thr[6] = 0.5
+    thr[7] = 1.0
+    let ivcs: ptr<f64> = eng_alloc(2)
+    ivcs[0] = -133.0
+    let m: EngMap = eng_map_build(pr, rpm, 8, thr, 8, ivcs, 1, ENG_SPARK_KNOCK)
+
+    # Full model: settle at 2000 rpm, throttle 0.15 against a fixed load, then step to 0.4.
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    s.adv = 24.0
+    s.throttle = 0.15
+    eng_run_steady(s, 2000.0, 1.0e-5, 80)
+    let load: f64 = s.last.torque
+    s.load = load
+    s.fixed_speed = 0
+    for k in 0 to 150 {
+        eng_run_cycle(s)
+    }
+    let w_start: f64 = s.omega
+    printf("start: full model %.1f rpm at throttle 0.15, load %.1f N m\n", eng_rads_to_rpm(w_start), load)
+    s.throttle = 0.4
+    let t_start: f64 = s.time
+    let c0: f64 = eng_clock()
+    let mut w1: f64 = 0.0
+    let mut w2: f64 = 0.0
+    let mut got1: bool = false
+    let mut got2: bool = false
+    for k in 0 to 400 {
+        eng_run_cycle(s)
+        if !got1 and s.time - t_start >= 1.0 {
+            w1 = s.omega
+            got1 = true
+        }
+        if !got2 and s.time - t_start >= 2.0 {
+            w2 = s.omega
+            got2 = true
+        }
+    }
+    let w_end: f64 = s.omega
+    let wall_full: f64 = eng_clock() - c0
+    let t_full: f64 = s.time - t_start
+
+    # Map engine from the same start. The start speed is the full model's, throttle step identical.
+    let j: f64 = jmean(s)
+    let mut om: f64 = w_start
+    let dt: f64 = 0.001
+    let mut v1: f64 = 0.0
+    let mut v2: f64 = 0.0
+    let c1: f64 = eng_clock()
+    let nstep: i32 = (t_full / dt) as i32
+    for i in 0 to nstep {
+        om = eng_mv_step(m, j, om, 0.4, load, dt)
+        let t: f64 = dt * ((i + 1) as f64)
+        if t >= 1.0 and v1 == 0.0 {
+            v1 = om
+        }
+        if t >= 2.0 and v2 == 0.0 {
+            v2 = om
+        }
+    }
+    let wall_mv: f64 = eng_clock() - c1
+    printf("speed 1 s after the step: full %.1f rpm, map engine %.1f rpm\n", eng_rads_to_rpm(w1), eng_rads_to_rpm(v1))
+    printf("speed 2 s after the step: full %.1f rpm, map engine %.1f rpm\n", eng_rads_to_rpm(w2), eng_rads_to_rpm(v2))
+    printf("speed at %.1f s: full %.1f rpm, map engine %.1f rpm (difference %.2f percent)\n", t_full, eng_rads_to_rpm(w_end), eng_rads_to_rpm(om), (om - w_end) / w_end * 100.0)
+    printf("wall time: full model %.2f s for %.1f s simulated (%.1fx real time), map engine %.4f s (%.0fx real time)\n", wall_full, t_full, t_full / wall_full, wall_mv, t_full / wall_mv)
+    etk_check("map engine tracks the full model at 1 s within 10 percent", eng_abs(v1 - w1) / w1 < 0.10)
+    etk_check("map engine tracks the full model at the end within 10 percent", eng_abs(om - w_end) / w_end < 0.10)
+    etk_check("map engine is at least 50 times faster", wall_full / wall_mv > 50.0)
+    return etk_finish()
+}

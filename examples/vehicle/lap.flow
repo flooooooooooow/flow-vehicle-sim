@@ -1,0 +1,79 @@
+# One lap of a generated track in the electric car, driven by a speed PID
+# (herbie.control) and a pure-pursuit steering law. Vehicle dynamics are the
+# 6-DOF model in libraries/vehicle-sim/src/vehicle with Herbie kernels for suspension (quarter car),
+# battery, DC motor and brake thermal state.
+#
+# Record: flow record examples/vehicle/lap.flow --frames 132 --stride 1 --width 400 --gif docs/media/lap.gif
+
+import "stdlib/gfx.flow"
+import "stdlib/text.flow"
+import "stdlib/render3d.flow"
+import vehicle.vmath { Vec3d, vec, qrotate, vlen, vdot, absd }
+import vehicle.terrain { Terrain }
+import vehicle.track { Track, trackBuild, trackTerrain }
+import vehicle.driver { Path }
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, StepDiag, vehicleStep, vehicleAtRest, getWheelDiag, forwardSpeed }
+import vehicle.presets { electricCar, electricDriveState }
+import vehicle.steering { SteerAngles, ackermannAngles }
+import vehicle.autopilot { Autopilot, AutopilotResult, autopilotInit, autopilotStep }
+import vehicle.view { ChaseCamera, HudData, chaseInit, chaseStep, viewSetup, viewFrame }
+
+const WIN_W: i32 = 480
+const WIN_H: i32 = 360
+const DT: f64 = 0.002
+const STEPS_PER_FRAME: i32 = 175
+const MAX_FRAMES: i32 = 100000
+
+function main() -> i32 {
+    let track: Track = trackBuild(30.0, 4.5, 3.5, 4.0)
+    let terrain: Terrain = trackTerrain(track, 181, 1.5, -135.0, -135.0)
+    let path: Path = track.path
+    let car: VehicleParams = electricCar()
+    let yaw0: f64 = atan2(-(path.z[1] - path.z[0]), path.x[1] - path.x[0])
+    let mut s: VehicleState = vehicleAtRest(car, path.x[0], path.z[0], yaw0, terrain, electricDriveState(car.drive, 0.9), 20.0)
+    let hold: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.4, regen: 0.0, ambient: 20.0 }
+    for k in 0 to 1000 {
+        s = vehicleStep(s, car, hold, terrain, DT).state
+    }
+    let mut ap: Autopilot = autopilotInit(path, s.position.x, s.position.z)
+    let mut cam: ChaseCamera = chaseInit(s)
+    if !viewSetup(WIN_W, WIN_H) {
+        println("render3d init failed")
+        return 1
+    }
+    let g: Gfx = gfx_open(WIN_W, WIN_H, "Vehicle lap")
+    let wb: f64 = car.frontAxle + car.rearAxle
+    let mut inputs: VehicleInputs = hold
+    let mut diag: StepDiag = vehicleStep(s, car, hold, terrain, DT).diag
+    let mut frame: i32 = 0
+    let mut time: f64 = 0.0
+    while frame < MAX_FRAMES {
+        if !gfx_frame_pump(g) {
+            break
+        }
+        for k in 0 to STEPS_PER_FRAME {
+            let r: AutopilotResult = autopilotStep(ap, s, car, path, 1.0, 20.0, DT)
+            ap = r.autopilot
+            inputs = r.inputs
+            let res: StepResult = vehicleStep(s, car, inputs, terrain, DT)
+            s = res.state
+            diag = res.diag
+            time = time + DT
+        }
+        cam = chaseStep(cam, s, terrain, 8.0, 2.8, 0.85)
+        let ack: SteerAngles = ackermannAngles(wb, car.frontTrack, s.steer)
+        let hud: HudData = HudData {
+            speedKmh: forwardSpeed(s) * 3.6, rpm: 0.0, gear: 1, electric: true,
+            powerKw: diag.drive.batteryTerminalPower / 1000.0, soc: s.drive.battery.stateOfCharge,
+            load0: getWheelDiag(diag, 0).normal, load1: getWheelDiag(diag, 1).normal,
+            load2: getWheelDiag(diag, 2).normal, load3: getWheelDiag(diag, 3).normal,
+            throttle: inputs.throttle, brake: inputs.brake, time: time, label: "EV LAP",
+            gLabel: "LAT G", gValue: absd(vdot(s.acceleration, qrotate(s.orientation, vec(0.0, 0.0, 1.0)))) / 9.80665,
+            extraLabel: "BATT C", extraValue: s.drive.batteryTemperature.temperature
+        }
+        viewFrame(g, WIN_W, WIN_H, cam, s, car, terrain, path, ap.nearest, ack.left, ack.right, hud)
+        frame = frame + 1
+    }
+    gfx_close(g)
+    return 0
+}

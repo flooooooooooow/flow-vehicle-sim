@@ -1,0 +1,518 @@
+# @module engine.eng_engine
+# The assembled engine: N cylinders, intake and exhaust plenums, throttle, crankshaft dynamics,
+# friction, accessories, a lumped thermal model and per-cycle bookkeeping.
+#
+# The state advances one crank step (EngParams.dtheta) at a time. Every cylinder is simulated
+# (no phased copy of one cylinder), so the manifold sees the real interleaved flows and
+# cycle-to-cycle effects are not averaged away. Cylinder k reaches firing TDC when the reference
+# crank angle equals EngGeom.offs[k].
+#
+# Crankshaft: (J + sum m_rec x'^2) dw/dt = T_gas - T_fric - T_acc - T_load + T_inertia, with the
+# reciprocating inertia coupling from virtual work (Heywood, chapter 13). T_gas is the sum of
+# cylinder work per crank angle with the crankcase pressure subtracted.
+#
+# Friction: FMEP = scale (a + b n + c n^2) times an oil temperature factor, n = rpm / 1000
+# (Heywood, Internal Combustion Engine Fundamentals, 1988, chapter 13, speed correlation for
+# warmed-up spark-ignition engines; see docs/engine-simulation.md for the caveat on its
+# provenance). The oil factor is (nu(T) / nu(363 K))^m with Walther viscosity (ASTM D341).
+# Volumetric efficiency is air mass through the throttle per cycle over the ambient-density
+# displaced mass.
+
+import engine.eng_util { ENG_PI, ENG_RU, eng_rad, eng_abs, eng_max, eng_min, eng_clamp, eng_alloc, eng_rpm_to_rads, eng_rads_to_rpm }
+import engine.eng_dual { EngD, eng_dc }
+import engine.eng_thermo { EngThermo, EngBurned, eng_th_new, eng_bt_new, eng_lhv, eng_afr_stoich, eng_fresh_h, eng_mw_air, eng_air_cp, eng_bt_x, ENG_SP_O2, ENG_SP_CO }
+import engine.eng_gas { EngFluid, EngGasP, eng_fluid_new, eng_fluid_with_phi, eng_gas_props, eng_gas_temp_from_u }
+import engine.eng_geom { EngGeom, eng_geom_new, eng_vol, eng_dx, eng_d2x, eng_cyl_angle, eng_wrap360 }
+import engine.eng_params { EngParams }
+import engine.eng_valve { eng_orifice, eng_throttle_area }
+import engine.eng_cyl { EngCyl, EngCtx, eng_cyl_init, eng_cyl_reset_cycle, eng_cyl_step, eng_eta_c, eng_cyl_u }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export struct EngPlenum {
+    mF: f64,
+    mB: f64,
+    T: f64,
+    p: f64,
+    v: f64
+}
+
+# Results of the most recent completed cycle (all cylinders).
+export struct EngCycle {
+    rpm: f64,
+    throttle: f64,
+    spark: f64,
+    phi: f64,
+    imep_g: f64,
+    imep_n: f64,
+    pmep: f64,
+    fmep: f64,
+    amep: f64,
+    bmep: f64,
+    torque_ind: f64,
+    torque: f64,
+    power: f64,
+    ve: f64,
+    ve_trap: f64,
+    x_res: f64,
+    lambda: f64,
+    m_air: f64,
+    m_fuel: f64,
+    bsfc: f64,
+    eta_ind: f64,
+    eta_brake: f64,
+    t_exh: f64,
+    t_exh_plenum: f64,
+    p_im: f64,
+    p_im_min: f64,
+    p_im_max: f64,
+    p_em: f64,
+    p_max: f64,
+    t_max: f64,
+    knock: f64,
+    q_ht: f64,
+    q_inc: f64,
+    h_exh: f64,
+    w_ind: f64,
+    e_in: f64,
+    e_out: f64,
+    d_ucyl: f64,
+    e_close: f64,
+    fuel_tail: f64,
+    m_close: f64,
+    nox: f64,
+    hc: f64,
+    co_x: f64,
+    cycles: i32
+}
+
+export struct EngSys {
+    pr: EngParams,
+    g: EngGeom,
+    th: EngThermo,
+    bt: EngBurned,
+    fl: EngFluid,
+    cyl: ptr<EngCyl>,
+    pim: EngPlenum,
+    pex: EngPlenum,
+    theta: f64,
+    omega: f64,
+    alpha: f64,
+    time: f64,
+    # commands
+    throttle: f64,
+    adv: f64,
+    phi: f64,
+    fuel_on: i32,
+    load: f64,
+    fixed_speed: i32,
+    # thermal
+    t_cool: f64,
+    t_oil: f64,
+    th_accel: f64,
+    th_on: i32,
+    # accumulators over the running cycle
+    acc_air_th: f64,
+    acc_fuel_th: f64,
+    acc_pim: f64,
+    acc_pim_min: f64,
+    acc_pim_max: f64,
+    acc_pem: f64,
+    acc_steps: i32,
+    acc_tgas: f64,
+    acc_texh: f64,
+    acc_fuel_tail: f64,
+    acc_h_th: f64,
+    acc_h_tail: f64,
+    acc_m_th: f64,
+    acc_m_tail: f64,
+    m0: f64,
+    acc_q_exh: f64,
+    acc_tfr: f64,
+    u_cyl0: f64,
+    u_pl0: f64,
+    last: EngCycle,
+    steps_in_cycle: i32,
+    cycle_count: i32,
+    tgas_inst: f64,
+    tnet_inst: f64,
+    jred_inst: f64
+}
+
+export function eng_plenum_new(v: f64, p: f64, T: f64, fl: EngFluid) -> EngPlenum {
+    let g: EngGasP = eng_gas_props(fl, 0.0, 1.0, T, p)
+    let m: f64 = p * v / (g.r * T)
+    return EngPlenum { mF: 0.0, mB: m, T: T, p: p, v: v }
+}
+
+export function eng_cycle_zero() -> EngCycle {
+    return EngCycle { rpm: 0.0, throttle: 0.0, spark: 0.0, phi: 1.0, imep_g: 0.0, imep_n: 0.0, pmep: 0.0, fmep: 0.0, amep: 0.0, bmep: 0.0, torque_ind: 0.0, torque: 0.0, power: 0.0, ve: 0.0, ve_trap: 0.0, x_res: 0.0, lambda: 1.0, m_air: 0.0, m_fuel: 0.0, bsfc: 0.0, eta_ind: 0.0, eta_brake: 0.0, t_exh: 0.0, t_exh_plenum: 0.0, p_im: 0.0, p_im_min: 0.0, p_im_max: 0.0, p_em: 0.0, p_max: 0.0, t_max: 0.0, knock: 0.0, q_ht: 0.0, q_inc: 0.0, h_exh: 0.0, w_ind: 0.0, e_in: 0.0, e_out: 0.0, d_ucyl: 0.0, e_close: 0.0, fuel_tail: 0.0, m_close: 0.0, nox: 0.0, hc: 0.0, co_x: 0.0, cycles: 0 }
+}
+
+# Create an engine. Thermodynamic tables are built here (about 20 ms).
+export function eng_sys_new(pr: EngParams) -> ptr<EngSys> {
+    let th: EngThermo = eng_th_new()
+    let bt: EngBurned = eng_bt_new(th)
+    return eng_sys_new_tables(pr, th, bt)
+}
+
+# Create an engine that shares existing property tables.
+export function eng_sys_new_tables(pr: EngParams, th: EngThermo, bt: EngBurned) -> ptr<EngSys> {
+    let g: EngGeom = eng_geom_new(pr.bore, pr.stroke, pr.rod, pr.rc, pr.layout)
+    let fl: EngFluid = eng_fluid_new(th, bt, 1.0)
+    let s: ptr<EngSys> = calloc(1, sizeof<EngSys>()) as ptr<EngSys>
+    let cyl: ptr<EngCyl> = calloc(8, sizeof<EngCyl>()) as ptr<EngCyl>
+    for k in 0 to pr.ncyl {
+        cyl[k] = eng_cyl_init(g, fl, pr.p_amb, pr.t_amb, eng_cyl_angle(g, k, -360.0))
+    }
+    s[0] = EngSys {
+        pr: pr, g: g, th: th, bt: bt, fl: fl, cyl: cyl,
+        pim: eng_plenum_new(pr.v_im, pr.p_amb, pr.t_amb, fl),
+        pex: eng_plenum_new(pr.v_em, pr.p_amb, pr.t_amb, fl),
+        theta: -360.0, omega: eng_rpm_to_rads(1000.0), alpha: 0.0, time: 0.0,
+        throttle: 0.2, adv: 20.0, phi: 1.0, fuel_on: 1, load: 0.0, fixed_speed: 1,
+        t_cool: 363.15, t_oil: 363.15, th_accel: 1.0, th_on: 0,
+        acc_air_th: 0.0, acc_fuel_th: 0.0, acc_pim: 0.0, acc_pim_min: 1.0e9, acc_pim_max: 0.0, acc_pem: 0.0, acc_steps: 0,
+        acc_tgas: 0.0, acc_texh: 0.0, acc_fuel_tail: 0.0, acc_h_th: 0.0, acc_h_tail: 0.0, acc_m_th: 0.0, acc_m_tail: 0.0, m0: 0.0, acc_q_exh: 0.0, acc_tfr: 0.0, u_cyl0: 0.0, u_pl0: 0.0,
+        last: eng_cycle_zero(), steps_in_cycle: 0, cycle_count: 0, tgas_inst: 0.0, tnet_inst: 0.0, jred_inst: pr.j_eng
+    }
+    return s
+}
+
+# Equivalence ratio command. Rebuilds the fresh-gas description.
+export function eng_set_phi(s: ptr<EngSys>, phi: f64) -> void {
+    s.phi = phi
+    s.fl = eng_fluid_with_phi(s.fl, eng_max(phi, 0.0001))
+}
+
+# ---- Friction and accessories -------------------------------------------------------------
+
+# Kinematic viscosity of a 5W-30 class oil in cSt by the Walther equation through two
+# datasheet points (about 62 cSt at 313.15 K and 10.5 cSt at 373.15 K; assumption).
+export function eng_oil_visc(T: f64) -> f64 {
+    let x1: f64 = log(313.15)
+    let x2: f64 = log(373.15)
+    let z1: f64 = log(log(62.0 + 0.7))
+    let z2: f64 = log(log(10.5 + 0.7))
+    let b: f64 = (z1 - z2) / (x2 - x1)
+    let a: f64 = z1 + b * x1
+    let z: f64 = a - b * log(T)
+    return exp(exp(z)) - 0.7
+}
+
+# Friction mean effective pressure in Pa at engine speed rpm and oil temperature T_oil (K).
+export function eng_fmep(pr: EngParams, rpm: f64, t_oil: f64) -> f64 {
+    let n: f64 = rpm / 1000.0
+    let hot: f64 = pr.fric_scale * (pr.fric_a + pr.fric_b * n + pr.fric_c * n * n) * 1.0e5
+    let ratio: f64 = eng_oil_visc(t_oil) / eng_oil_visc(363.15)
+    return hot * pow(ratio, pr.oil_visc_exp)
+}
+
+# Friction plus accessory torque on the crankshaft, N m.
+export function eng_loss_torque(s: ptr<EngSys>) -> f64 {
+    let rpm: f64 = eng_rads_to_rpm(s.omega)
+    let fm: f64 = eng_fmep(s.pr, rpm, s.t_oil)
+    let vd_tot: f64 = s.g.vd * (s.pr.ncyl as f64)
+    return fm * vd_tot / (4.0 * ENG_PI) + s.pr.acc_a + s.pr.acc_b * s.omega
+}
+
+# ---- Lumped thermal model -----------------------------------------------------------------
+
+export struct EngThermalT {
+    t_cool: f64,
+    t_oil: f64
+}
+
+# Fraction of the radiator in use: the thermostat opens over 10 K above t_stat.
+export function eng_thermostat(pr: EngParams, t_cool: f64) -> f64 {
+    return eng_clamp((t_cool - pr.t_stat) / 10.0, 0.0, 1.0)
+}
+
+# One explicit Euler step of the coolant and oil temperatures. p_ht is the in-cylinder heat loss
+# in W and p_fr the friction power in W. Block (coolant) balance:
+#   C_b dTc/dt = f_cool p_ht + (1 - f_oil) p_fr + ha_oil (To - Tc) - s ha_rad (Tc - Tamb) - ha_pass (Tc - Tamb)
+# Oil balance: C_o dTo/dt = f_oil p_fr - ha_oil (To - Tc).
+export function eng_thermal_step(pr: EngParams, t_cool: f64, t_oil: f64, p_ht: f64, p_fr: f64, dt: f64) -> EngThermalT {
+    let sr: f64 = eng_thermostat(pr, t_cool)
+    let q_c: f64 = pr.f_cool_ht * p_ht + (1.0 - pr.f_oil_fr) * p_fr + pr.ha_oil * (t_oil - t_cool) - (sr * pr.ha_rad + pr.ha_pass) * (t_cool - pr.t_amb)
+    let q_o: f64 = pr.f_oil_fr * p_fr - pr.ha_oil * (t_oil - t_cool)
+    return EngThermalT { t_cool: t_cool + dt * q_c / pr.c_block, t_oil: t_oil + dt * q_o / pr.c_oil }
+}
+
+# ---- One crank step -----------------------------------------------------------------------
+
+export function eng_plenum_update(pl: EngPlenum, fl: EngFluid, dF: f64, dB: f64, dH: f64) -> EngPlenum {
+    let g0: EngGasP = eng_gas_props(fl, pl.mF + 1.0e-30, pl.mB + 1.0e-30, pl.T, pl.p)
+    let m0: f64 = pl.mF + pl.mB
+    let u_new: f64 = m0 * g0.u + dH
+    let mF: f64 = eng_max(pl.mF + dF, 1.0e-12)
+    let mB: f64 = eng_max(pl.mB + dB, 1.0e-12)
+    let m: f64 = mF + mB
+    let T: f64 = eng_gas_temp_from_u(fl, mF, mB, u_new / m, pl.p, pl.T)
+    let g1: EngGasP = eng_gas_props(fl, mF, mB, T, pl.p)
+    return EngPlenum { mF: mF, mB: mB, T: T, p: m * g1.r * T / pl.v, v: pl.v }
+}
+
+export function eng_step(s: ptr<EngSys>) -> void {
+    let pr: EngParams = s.pr
+    let g: EngGeom = s.g
+    let fl: EngFluid = s.fl
+    let dth: f64 = pr.dtheta
+    let dt: f64 = eng_rad(dth) / s.omega
+    let mf_i: f64 = s.pim.mF / (s.pim.mF + s.pim.mB)
+    let mf_e: f64 = s.pex.mF / (s.pex.mF + s.pex.mB)
+    let ctx: EngCtx = EngCtx { p_i: s.pim.p, t_i: s.pim.T, yf_i: mf_i, p_e: s.pex.p, t_e: s.pex.T, yf_e: mf_e, adv: eng_dc(s.adv), t_cool: s.t_cool, omega: s.omega, pcc: pr.p_amb, fuel_on: s.fuel_on, eta_c: eng_eta_c(pr, s.phi) }
+    let mut dFi: f64 = 0.0
+    let mut dBi: f64 = 0.0
+    let mut dHi: f64 = 0.0
+    let mut dFe: f64 = 0.0
+    let mut dBe: f64 = 0.0
+    let mut dHe: f64 = 0.0
+    let mut tgas: f64 = 0.0
+    let mut inert: f64 = 0.0
+    let mut jred: f64 = pr.j_eng
+    for k in 0 to pr.ncyl {
+        let e: ptr<EngCyl> = s.cyl + k
+        let th0: f64 = eng_cyl_angle(g, k, s.theta)
+        let w0: f64 = e.w_cyc
+        eng_cyl_step(e, g, pr, fl, ctx, th0)
+        let dw: f64 = e.w_cyc - w0
+        let dv: f64 = eng_vol(g, th0 + dth) - eng_vol(g, th0)
+        tgas = tgas + (dw - pr.p_amb * dv) / eng_rad(dth)
+        dFi = dFi + e.dmF_i
+        dBi = dBi + e.dmB_i
+        dHi = dHi + e.dh_i
+        dFe = dFe + e.dmF_e
+        dBe = dBe + e.dmB_e
+        dHe = dHe + e.dh_e
+        let thm: f64 = th0 + dth / 2.0
+        let x1: f64 = eng_dx(g, thm)
+        jred = jred + g.m_rec * x1 * x1
+        inert = inert - g.m_rec * s.omega * s.omega * eng_d2x(g, thm) * x1
+    }
+    # Throttle: air from ambient into the intake plenum, fuel added at the throttle outlet.
+    let a_th: f64 = eng_throttle_area(pr, s.throttle)
+    let r_air: f64 = ENG_RU / eng_mw_air(s.th)
+    let cp_air: f64 = eng_air_cp(s.th, pr.t_amb)
+    let g_air: f64 = cp_air / (cp_air - r_air)
+    let mdot_th: f64 = eng_orifice(a_th, pr.p_amb, pr.t_amb, r_air, g_air, s.pim.p)
+    let m_air: f64 = mdot_th * dt
+    let yf: f64 = fl.fr.yf
+    let mF_th: f64 = m_air / (1.0 - yf)
+    let hF_th: f64 = eng_fresh_h(s.th, fl.fr, pr.t_amb)
+    s.acc_air_th = s.acc_air_th + m_air
+    s.acc_h_th = s.acc_h_th + mF_th * hF_th
+    s.acc_m_th = s.acc_m_th + mF_th
+    s.acc_fuel_th = s.acc_fuel_th + mF_th * yf
+    s.pim = eng_plenum_update(s.pim, fl, mF_th + dFi, dBi, mF_th * hF_th + dHi)
+    # Exhaust outlet and wall loss.
+    let gx: EngGasP = eng_gas_props(fl, s.pex.mF, s.pex.mB, s.pex.T, s.pex.p)
+    let gamx: f64 = gx.cp / (gx.cp - gx.r)
+    let mdot_out: f64 = eng_orifice(pr.a_out, s.pex.p, s.pex.T, gx.r, gamx, pr.p_amb)
+    let md: f64 = mdot_out * dt
+    let mtx: f64 = s.pex.mF + s.pex.mB
+    let yfx: f64 = s.pex.mF / mtx
+    let qw: f64 = pr.ha_exh * (s.pex.T - pr.t_wall_exh) * dt
+    s.acc_fuel_tail = s.acc_fuel_tail + md * yfx * yf
+    s.acc_h_tail = s.acc_h_tail + md * gx.h
+    s.acc_m_tail = s.acc_m_tail + md
+    s.acc_q_exh = s.acc_q_exh + qw
+    s.pex = eng_plenum_update(s.pex, fl, dFe - md * yfx, dBe - md * (1.0 - yfx), dHe - md * gx.h - qw)
+    # Crankshaft.
+    let tloss: f64 = eng_loss_torque(s)
+    let tnet: f64 = tgas + inert - tloss - s.load
+    s.acc_tgas = s.acc_tgas + tgas * dth
+    s.tgas_inst = tgas
+    s.tnet_inst = tnet
+    s.jred_inst = jred
+    s.acc_tfr = s.acc_tfr + tloss * dth
+    if s.fixed_speed == 0 {
+        s.alpha = tnet / jred
+        s.omega = eng_max(s.omega + s.alpha * dt, 1.0)
+    }
+    s.time = s.time + dt
+    s.theta = s.theta + dth
+    if s.theta >= 360.0 {
+        s.theta = s.theta - 720.0
+    }
+    s.acc_pim = s.acc_pim + s.pim.p
+    s.acc_pim_min = eng_min(s.acc_pim_min, s.pim.p)
+    s.acc_pim_max = eng_max(s.acc_pim_max, s.pim.p)
+    s.acc_pem = s.acc_pem + s.pex.p
+    s.acc_steps = s.acc_steps + 1
+}
+
+# ---- Cycle bookkeeping --------------------------------------------------------------------
+
+# Close the books on the cycle that just ended. Called when the reference angle has returned to
+# -360. Fills s.last and clears the accumulators.
+export function eng_finish_cycle(s: ptr<EngSys>) -> void {
+    let pr: EngParams = s.pr
+    let g: EngGeom = s.g
+    let n: f64 = pr.ncyl as f64
+    let vd_tot: f64 = g.vd * n
+    let rpm: f64 = eng_rads_to_rpm(s.omega)
+    let mut w_n: f64 = 0.0
+    let mut w_g: f64 = 0.0
+    let mut qh: f64 = 0.0
+    let mut qi: f64 = 0.0
+    let mut hin: f64 = 0.0
+    let mut hout: f64 = 0.0
+    let mut min_ivc: f64 = 0.0
+    let mut mf_ivc: f64 = 0.0
+    let mut mivc_tot: f64 = 0.0
+    let mut pmax: f64 = 0.0
+    let mut tmax: f64 = 0.0
+    let mut kn: f64 = 0.0
+    let mut tn: f64 = 0.0
+    let mut td: f64 = 0.0
+    let mut mfuel_in: f64 = 0.0
+    let mut mf_res: f64 = 0.0
+    let mut no_sum: f64 = 0.0
+    for k in 0 to pr.ncyl {
+        let e: ptr<EngCyl> = s.cyl + k
+        w_n = w_n + e.w_cyc
+        w_g = w_g + e.w_gross
+        qh = qh + e.q_ht
+        qi = qi + e.q_inc
+        hin = hin + e.h_in
+        hout = hout + e.h_out
+        mivc_tot = mivc_tot + e.m_ivc
+        mf_ivc = mf_ivc + e.mf_ivc
+        mf_res = mf_res + (e.m_ivc - e.mf_ivc)
+        pmax = eng_max(pmax, e.p_max)
+        tmax = eng_max(tmax, e.t_max)
+        kn = eng_max(kn, e.kn_end)
+        tn = tn + e.tex_num
+        td = td + e.tex_den
+        mfuel_in = mfuel_in + e.fuel_in
+        no_sum = no_sum + e.no_end
+        eng_cyl_reset_cycle(e)
+    }
+    let imep_g: f64 = w_g / vd_tot
+    let imep_n: f64 = w_n / vd_tot
+    let fm: f64 = eng_fmep(pr, rpm, s.t_oil)
+    let am: f64 = (pr.acc_a + pr.acc_b * s.omega) * 4.0 * ENG_PI / vd_tot
+    let bmep: f64 = imep_n - fm - am
+    let tq: f64 = bmep * vd_tot / (4.0 * ENG_PI)
+    let pw: f64 = tq * s.omega
+    let steps: f64 = eng_max(1.0, s.acc_steps as f64)
+    let r_air: f64 = ENG_RU / eng_mw_air(s.th)
+    let rho: f64 = pr.p_amb / (r_air * pr.t_amb)
+    let m_air_cyc: f64 = s.acc_air_th
+    let afr_st: f64 = eng_afr_stoich(s.th)
+    let mut lambda: f64 = 1.0
+    if s.acc_fuel_th > 0.0 {
+        lambda = m_air_cyc / (s.acc_fuel_th * afr_st)
+    }
+    let lhv: f64 = eng_lhv(s.th)
+    let mut bsfc: f64 = 0.0
+    if bmep > 0.0 {
+        bsfc = s.acc_fuel_th / (tq * 4.0 * ENG_PI) * 3.6e9
+    }
+    let e_fuel: f64 = s.acc_fuel_th * lhv
+    let mut eta_i: f64 = 0.0
+    if e_fuel > 0.0 {
+        eta_i = w_n / e_fuel
+    }
+    let mut eta_b: f64 = 0.0
+    if e_fuel > 0.0 {
+        eta_b = tq * 4.0 * ENG_PI / e_fuel
+    }
+    let mut tex: f64 = 0.0
+    if td > 0.0 {
+        tex = tn / td
+    }
+    let trap_air: f64 = mf_ivc * (1.0 - s.fl.fr.yf)
+    # First-law closure over the cycle: H_in - H_out = W + Q + Q_incomplete + Q_exhaust_wall + dU.
+    let mut u_cyl: f64 = 0.0
+    for k in 0 to pr.ncyl {
+        u_cyl = u_cyl + eng_cyl_u(s.cyl + k, s.fl)
+    }
+    let gi: EngGasP = eng_gas_props(s.fl, s.pim.mF, s.pim.mB, s.pim.T, s.pim.p)
+    let gx: EngGasP = eng_gas_props(s.fl, s.pex.mF, s.pex.mB, s.pex.T, s.pex.p)
+    let u_pl: f64 = (s.pim.mF + s.pim.mB) * gi.u + (s.pex.mF + s.pex.mB) * gx.u
+    let d_u: f64 = (u_cyl - s.u_cyl0) + (u_pl - s.u_pl0)
+    let resid: f64 = s.acc_h_th - s.acc_h_tail - w_n - qh - qi - s.acc_q_exh - d_u
+    let mut m_now: f64 = s.pim.mF + s.pim.mB + s.pex.mF + s.pex.mB
+    for k in 0 to pr.ncyl {
+        let ck: ptr<EngCyl> = s.cyl + k
+        if ck.mode == 0 {
+            m_now = m_now + ck.mF + ck.mB
+        } else {
+            m_now = m_now + ck.mtot
+        }
+    }
+    let m_clo: f64 = (s.acc_m_th - s.acc_m_tail - (m_now - s.m0)) / eng_max(s.acc_m_th, 1.0e-30)
+    s.m0 = m_now
+    s.u_cyl0 = u_cyl
+    s.u_pl0 = u_pl
+    s.last = EngCycle {
+        rpm: rpm, throttle: s.throttle, spark: s.adv, phi: s.phi,
+        imep_g: imep_g, imep_n: imep_n, pmep: imep_g - imep_n, fmep: fm, amep: am, bmep: bmep,
+        torque_ind: imep_n * vd_tot / (4.0 * ENG_PI), torque: tq, power: pw,
+        ve: m_air_cyc / (rho * vd_tot), ve_trap: trap_air / (rho * vd_tot), x_res: mf_res / eng_max(mivc_tot, 1.0e-30),
+        lambda: lambda, m_air: m_air_cyc, m_fuel: s.acc_fuel_th, bsfc: bsfc,
+        eta_ind: eta_i, eta_brake: eta_b, t_exh: tex, t_exh_plenum: s.pex.T,
+        p_im: s.acc_pim / steps, p_im_min: s.acc_pim_min, p_im_max: s.acc_pim_max, p_em: s.acc_pem / steps,
+        p_max: pmax, t_max: tmax, knock: kn, q_ht: qh, q_inc: qi, h_exh: hout, w_ind: w_n,
+        e_in: hin, e_out: hout, d_ucyl: d_u, e_close: resid / eng_max(e_fuel, 1.0e-30), fuel_tail: s.acc_fuel_tail, m_close: m_clo, nox: no_sum, hc: s.acc_fuel_tail + qi / lhv, co_x: eng_bt_x(s.bt, 1700.0, 5.0e5, s.phi, ENG_SP_CO), cycles: s.cycle_count + 1
+    }
+    s.cycle_count = s.cycle_count + 1
+    s.acc_air_th = 0.0
+    s.acc_fuel_th = 0.0
+    s.acc_pim = 0.0
+    s.acc_pim_min = 1.0e9
+    s.acc_pim_max = 0.0
+    s.acc_pem = 0.0
+    s.acc_steps = 0
+    s.acc_tgas = 0.0
+    s.acc_fuel_tail = 0.0
+    s.acc_h_tail = 0.0
+    s.acc_h_th = 0.0
+    s.acc_m_th = 0.0
+    s.acc_m_tail = 0.0
+    s.acc_q_exh = 0.0
+    s.acc_tfr = 0.0
+    if s.th_on == 1 {
+        let t_cyc: f64 = 4.0 * ENG_PI / s.omega
+        let p_ht: f64 = qh / t_cyc
+        let p_fr: f64 = fm * vd_tot / (4.0 * ENG_PI) * s.omega
+        let tt: EngThermalT = eng_thermal_step(pr, s.t_cool, s.t_oil, p_ht, p_fr, t_cyc * s.th_accel)
+        s.t_cool = tt.t_cool
+        s.t_oil = tt.t_oil
+    }
+}
+
+# Advance a full cycle (720 degrees) and finish it.
+export function eng_run_cycle(s: ptr<EngSys>) -> void {
+    let n: i32 = (720.0 / s.pr.dtheta + 0.5) as i32
+    for i in 0 to n {
+        eng_step(s)
+    }
+    eng_finish_cycle(s)
+}
+
+# Run cycles at the set speed and commands until the cycle metrics have settled. Returns the
+# number of cycles run.
+export function eng_run_steady(s: ptr<EngSys>, rpm: f64, tol: f64, max_cycles: i32) -> i32 {
+    s.omega = eng_rpm_to_rads(rpm)
+    s.fixed_speed = 1
+    let mut prev: f64 = -1.0
+    let mut prev_p: f64 = -1.0
+    let mut k: i32 = 0
+    while k < max_cycles {
+        eng_run_cycle(s)
+        k = k + 1
+        let cur: f64 = s.last.imep_n
+        let curp: f64 = s.last.p_im
+        if k >= 3 and eng_abs(cur - prev) < tol * eng_max(eng_abs(cur), 1.0e4) and eng_abs(curp - prev_p) < tol * curp {
+            return k
+        }
+        prev = cur
+        prev_p = curp
+    }
+    return k
+}

@@ -1,0 +1,109 @@
+# The assembled exhaust and intake networks: gas state along the duct, low-frequency volume
+# velocity conservation from a runner to the radiating end (p = rho0 w Q / (4 pi r)), the effect of
+# the throttle resistance, and the convection option.
+import audio.aud_util { AUD_PI, aud_alloc, aud_abs, aut_check, aut_near, aut_rel, aut_finish }
+import audio.aud_air { aud_c_exh, aud_c_air }
+import audio.aud_wg { AudNet, aud_net_step }
+import audio.aud_duct { AudDuct, aud_exhaust_new, aud_intake_new, aud_duct_update }
+import audio.aud_spec { AudSpec, aud_spec_new, AUD_ENG_I4, AUD_ENG_V6 }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+const FS: f64 = 44100.0
+
+# Step response: a constant volume velocity q0 at one source (sign +1) or sink (sign -1) starting at
+# t = 0. Returns the mean volume velocity leaving the radiating end between 2 s and 6 s. The
+# transient rings and the mean of the ringing is zero, so in a lossless network with no side
+# branches the mean equals q0 (conservation of volume velocity).
+function mean_tail_flow(d: ptr<AudDuct>, src: i32, q0: f64, sign: f64) -> f64 {
+    let net: ptr<AudNet> = d.net
+    let n: i32 = 44100 * 6
+    let mut s: f64 = 0.0
+    let mut cnt: f64 = 0.0
+    for i in 0 to n {
+        net.jq[d.src[src]] = sign * q0
+        aud_net_step(net)
+        if i >= 44100 * 2 {
+            s = s + net.jqout[d.tail]
+            cnt = cnt + 1.0
+        }
+    }
+    return s / cnt
+}
+
+function test_exhaust(kind: i32, label: string) -> void {
+    let spec: ptr<AudSpec> = calloc(1, sizeof<AudSpec>()) as ptr<AudSpec>
+    spec[0] = aud_spec_new(kind, false)
+    let d: ptr<AudDuct> = aud_exhaust_new(spec, FS)
+    aud_duct_update(d, 1000.0, 293.15, 0.015, 1.0)
+    let net: ptr<AudNet> = d.net
+    let loss0: f64 = d.net.gain[0]
+    aut_check(label + ": wall loss is on by default (runner pass gain below 1)", loss0 < 1.0)
+    # sound speed along the exhaust follows c(T(x)) with the cooling law
+    let i0: i32 = 0
+    let t0: f64 = 293.15 + (1000.0 - 293.15) * exp(0.0 - d.px[i0] / 3.5)
+    aut_rel(label + ": runner sound speed against sqrt(gamma R T) at its temperature", net.cc[i0], aud_c_exh(t0), 1.0e-12)
+    let pt: i32 = d.p_tail
+    let t1: f64 = 293.15 + (1000.0 - 293.15) * exp(0.0 - d.px[pt] / 3.5)
+    aut_rel(label + ": tail pipe sound speed", net.cc[pt], aud_c_exh(t1), 1.0e-12)
+    aut_check(label + ": the tail pipe is cooler than the runner (sound speed lower)", net.cc[pt] < net.cc[i0])
+    # Low-frequency conservation of volume flow from one runner source to the radiated pressure.
+    # The two side branches (Helmholtz resonator and perforated cavity) are compliances that
+    # divert flow at low frequency, so they are switched off for the closed form and then back on.
+    # The wall loss (frequency independent, evaluated at 500 Hz) is switched off as well.
+    d.loss_scale = 0.0
+    aud_duct_update(d, 1000.0, 293.15, 0.015, 1.0)
+    d.net.gain[d.p_abs] = 1.0
+    net.jbr[9 * d.j_helm + 8] = 0.0
+    net.jbr[9 * d.j_perf + 8] = 0.0
+    let q0: f64 = 1.0e-3
+    let qm: f64 = mean_tail_flow(d, 0, q0, 1.0)
+    aut_rel(label + ": mean volume velocity at the radiating end after a step source, lossless and without side branches", qm, q0, 0.02)
+}
+
+function test_intake() -> void {
+    let spec: ptr<AudSpec> = calloc(1, sizeof<AudSpec>()) as ptr<AudSpec>
+    spec[0] = aud_spec_new(AUD_ENG_I4, false)
+    let d: ptr<AudDuct> = aud_intake_new(spec, FS)
+    aud_duct_update(d, 310.0, 293.15, 0.012, 1.0)
+    let r_open: f64 = d.net.jq[d.j_thr]
+    aud_duct_update(d, 310.0, 293.15, 0.012, 0.1)
+    let r_part: f64 = d.net.jq[d.j_thr]
+    aud_duct_update(d, 310.0, 293.15, 0.012, 0.02)
+    let r_closed: f64 = d.net.jq[d.j_thr]
+    aut_check("throttle series resistance rises as the throttle closes (clamped at 200 Z0 below 10 percent)", r_closed >= r_part and r_part > r_open)
+    aut_near("   throttle resistance, open (Pa s / m^3, informational)", r_open, r_open, 1.0e-9)
+    aut_near("   throttle resistance, 10 percent (informational)", r_part, r_part, 1.0e-9)
+    aut_near("   throttle resistance, 2 percent (informational)", r_closed, r_closed, 1.0e-9)
+    aud_duct_update(d, 310.0, 293.15, 0.012, 0.02)
+    let d2: ptr<AudDuct> = aud_intake_new(spec, FS)
+    d2.loss_scale = 0.0
+    aud_duct_update(d2, 310.0, 293.15, 0.012, 1.0)
+    let qopen: f64 = mean_tail_flow(d2, 0, 1.0e-3, -1.0)
+    aut_near("intake: mean flow at the mouth after a step sink, open throttle, against the sink (m^3/s)", qopen, 0.0 - 1.0e-3, 0.03e-3)
+}
+
+function test_convection() -> void {
+    let spec: ptr<AudSpec> = calloc(1, sizeof<AudSpec>()) as ptr<AudSpec>
+    spec[0] = aud_spec_new(AUD_ENG_I4, false)
+    let d: ptr<AudDuct> = aud_exhaust_new(spec, FS)
+    d.conv = 1
+    aud_duct_update(d, 1000.0, 293.15, 0.015, 1.0)
+    let pt: i32 = d.p_tail
+    let m: f64 = d.net.mach[pt]
+    aut_check("convection option: tail pipe Mach number is positive and below 0.2", m > 0.0 and m < 0.2)
+    aut_near("   tail pipe Mach number (informational)", m, m, 1.0e-9)
+    let m0: f64 = d.net.mach[0]
+    aut_check("   runner Mach number is below 0.3", m0 >= 0.0 and m0 < 0.3)
+    aut_near("   runner Mach number (informational)", m0, m0, 1.0e-9)
+}
+
+function main() -> i32 {
+    test_exhaust(AUD_ENG_I4, "exhaust I4")
+    test_exhaust(AUD_ENG_V6, "exhaust V6")
+    test_intake()
+    test_convection()
+    return aut_finish()
+}

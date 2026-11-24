@@ -1,0 +1,68 @@
+# Thermodynamic properties: NASA polynomials, heating value, stoichiometry, equilibrium.
+import engine.eng_util { eng_alloc, eng_abs, ENG_RU }
+import engine.eng_testkit { etk_check, etk_near, etk_rel, etk_finish }
+import engine.eng_thermo { EngThermo, eng_th_new, eng_sp_cp, eng_sp_h, eng_sp_s0, eng_afr_stoich, eng_lhv, eng_basis, eng_eq_solve, eng_mix_h, eng_mix_n, eng_flame_temp_p, ENG_SP_N2, ENG_SP_O2, ENG_SP_CO2, ENG_SP_H2O, ENG_SP_CO, ENG_SP_FUEL }
+
+function main() -> i32 {
+    let th: EngThermo = eng_th_new()
+    # JANAF/NIST values at 300 K and 1000 K: N2 cp 29.125 and 32.696 J/(mol K); CO2 cp 37.22 and 54.31.
+    etk_near("N2 cp 300 K", eng_sp_cp(th, ENG_SP_N2, 300.0), 29.125, 0.05)
+    etk_near("N2 cp 1000 K", eng_sp_cp(th, ENG_SP_N2, 1000.0), 32.696, 0.05)
+    etk_near("CO2 cp 300 K", eng_sp_cp(th, ENG_SP_CO2, 300.0), 37.22, 0.1)
+    etk_near("CO2 cp 1000 K", eng_sp_cp(th, ENG_SP_CO2, 1000.0), 54.31, 0.1)
+    # Heats of formation at 298.15 K (JANAF): CO2 -393.51, H2O(g) -241.83, CO -110.53 kJ/mol.
+    etk_near("CO2 hf", eng_sp_h(th, ENG_SP_CO2, 298.15) / 1000.0, -393.51, 0.05)
+    etk_near("H2O hf", eng_sp_h(th, ENG_SP_H2O, 298.15) / 1000.0, -241.83, 0.05)
+    etk_near("CO hf", eng_sp_h(th, ENG_SP_CO, 298.15) / 1000.0, -110.53, 0.05)
+    etk_near("N2 hf", eng_sp_h(th, ENG_SP_N2, 298.15), 0.0, 20.0)
+    # Continuity of enthalpy across the 1000 K range join.
+    etk_near("CO2 h join", eng_sp_h(th, ENG_SP_CO2, 1000.0001) - eng_sp_h(th, ENG_SP_CO2, 999.9999), 0.0, 0.05)
+    # Iso-octane: molar mass 114.23 g/mol, LHV of the vapour 44.65 MJ/kg from hf = -224.1 kJ/mol.
+    etk_near("C8H18 molar mass", th.mw[ENG_SP_FUEL] * 1000.0, 114.23, 0.02)
+    etk_near("C8H18 hf", eng_sp_h(th, ENG_SP_FUEL, 298.15) / 1000.0, -224.0, 1.0)
+    let lhv: f64 = eng_lhv(th)
+    etk_near("LHV iso-octane vapour MJ/kg", lhv / 1.0e6, 44.65, 0.15)
+    # Stoichiometric air-fuel ratio of iso-octane: 15.0 to 15.1 (Heywood, table 3.? gives 15.1).
+    etk_near("AFR stoich", eng_afr_stoich(th), 15.08, 0.1)
+
+    # Equilibrium: conservation of the elements and the CO2 <-> CO + 1/2 O2 equilibrium constant.
+    let b: ptr<f64> = eng_alloc(4)
+    let nj: ptr<f64> = eng_alloc(12)
+    let w: ptr<f64> = eng_alloc(128)
+    eng_basis(th, 1.0, b)
+    nj[0] = 0.0
+    let it: i32 = eng_eq_solve(th, 2800.0, 1.0e5, b, nj, w)
+    etk_check("equilibrium converged", it > 0)
+    let mut cC: f64 = 0.0
+    let mut cH: f64 = 0.0
+    let mut cO: f64 = 0.0
+    let mut cN: f64 = 0.0
+    for j in 0 to 10 {
+        cC = cC + nj[j] * th.elem[j * 4]
+        cH = cH + nj[j] * th.elem[j * 4 + 1]
+        cO = cO + nj[j] * th.elem[j * 4 + 2]
+        cN = cN + nj[j] * th.elem[j * 4 + 3]
+    }
+    etk_rel("C conserved", cC, b[0], 1.0e-9)
+    etk_rel("H conserved", cH, b[1], 1.0e-9)
+    etk_rel("O conserved", cO, b[2], 1.0e-9)
+    etk_rel("N conserved", cN, b[3], 1.0e-9)
+    # Kp for CO + 1/2 O2 -> CO2 from the standard Gibbs energies, against the composition.
+    let n: f64 = eng_mix_n(nj)
+    let xco: f64 = nj[ENG_SP_CO] / n
+    let xo2: f64 = nj[ENG_SP_O2] / n
+    let xco2: f64 = nj[ENG_SP_CO2] / n
+    let dg: f64 = (eng_sp_h(th, ENG_SP_CO2, 2800.0) - 2800.0 * eng_sp_s0(th, ENG_SP_CO2, 2800.0)) - (eng_sp_h(th, ENG_SP_CO, 2800.0) - 2800.0 * eng_sp_s0(th, ENG_SP_CO, 2800.0)) - 0.5 * (eng_sp_h(th, ENG_SP_O2, 2800.0) - 2800.0 * eng_sp_s0(th, ENG_SP_O2, 2800.0))
+    let kp: f64 = exp(0.0 - dg / (ENG_RU * 2800.0))
+    let kx: f64 = xco2 / (xco * sqrt(xo2) * sqrt(1.0e5 / 1.0e5))
+    etk_rel("Kp CO2 dissociation", kx, kp, 1.0e-7)
+
+    # Adiabatic flame temperature of stoichiometric iso-octane and air from 298 K at 1 atm.
+    # Literature equilibrium values for this case lie near 2280 K (recalled, not re-fetched);
+    # this model has ten species, so a 10 to 20 K difference is expected.
+    let tad: f64 = eng_flame_temp_p(th, 1.0, 298.15, 101325.0)
+    etk_near("Tad phi 1.0 (K)", tad, 2282.0, 25.0)
+    let tad_l: f64 = eng_flame_temp_p(th, 0.8, 298.15, 101325.0)
+    etk_check("Tad phi 0.8 sanity band", tad_l > 2000.0 and tad_l < 2100.0)
+    return etk_finish()
+}

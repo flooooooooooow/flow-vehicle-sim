@@ -1,0 +1,86 @@
+import vehicle.metrics.handling { HndStatic, hndMeasureRest, hndOnIncline, hndAeroCheck, hndMass, hndStaticAxleLoad }
+import vehicle.hifi { HvParams, HvState }
+import vehicle.hifipreset { hpSaloon, hpAtRest }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.roadsurface { RoadSurface, rsfFlat, rsfInclined }
+import vehicle.vmath { Vec3d, absd }
+
+function pct(a: f64, b: f64) -> f64 {
+    return 100.0 * (a - b) / b
+}
+
+function main() -> i32 {
+    let p: HvParams = hpSaloon(dtrCombustionSaloon(), false)
+    let w: f64 = hndMass(p) * p.gravity
+    # 1. Flat road: axle loads against the CG position.
+    let st: HndStatic = hndMeasureRest(hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1), p, rsfFlat(), 4.0)
+    let front: f64 = st.fz0 + st.fz1
+    let rear: f64 = st.fz2 + st.fz3
+    println("flat: front axle N measured, reference, error %:")
+    println(front)
+    println(st.refFront)
+    println(pct(front, st.refFront))
+    println("rear axle:")
+    println(rear)
+    println(st.refRear)
+    println(pct(rear, st.refRear))
+    println("left-right difference N:")
+    println(st.fz0 - st.fz1)
+    if absd(pct(front, st.refFront)) > 1.0 or absd(pct(rear, st.refRear)) > 1.0 or absd(st.fz0 - st.fz1) > 0.02 * front {
+        println("FAIL flat loads")
+        return 1
+    }
+    # 2. Graded road, 10 percent: total normal load and the longitudinal transfer.
+    let g: f64 = 0.10
+    let th: f64 = atan(g)
+    let sg: HndStatic = hndMeasureRest(hndOnIncline(p, g, 0.0), p, rsfInclined(th, 0.0), 6.0)
+    let total: f64 = sg.fz0 + sg.fz1 + sg.fz2 + sg.fz3
+    let totalRef: f64 = w * cos(th)
+    println("grade: total normal load N measured, reference, error %:")
+    println(total)
+    println(totalRef)
+    println(pct(total, totalRef))
+    # Rear minus front load: closed form (N_r - N_f) = W (cos th (a - b)/L + 2 h sin th / L) with b, a from the CG.
+    let l: f64 = p.wheelbase
+    let h: f64 = 0.494 + 0.0
+    let tx: f64 = (sg.fz2 + sg.fz3) - (sg.fz0 + sg.fz1)
+    let txRef: f64 = (st.refRear - st.refFront) * cos(th) + 2.0 * w * sin(th) * h / l
+    println("grade: rear minus front N measured, reference, error N:")
+    println(tx)
+    println(txRef)
+    println(tx - txRef)
+    if absd(pct(total, totalRef)) > 1.5 or absd(tx - txRef) > 0.05 * w * sin(th) * 2.0 * h / l + 150.0 {
+        println("FAIL graded loads")
+        return 2
+    }
+    # 3. Banked road, 8 degrees: side-to-side transfer 2 W sin(b) h / t against the measurement.
+    let b: f64 = 0.1396
+    let sb: HndStatic = hndMeasureRest(hndOnIncline(p, 0.0, b), p, rsfInclined(0.0, b), 6.0)
+    let tot2: f64 = sb.fz0 + sb.fz1 + sb.fz2 + sb.fz3
+    println("bank: total normal load N, reference, error %:")
+    println(tot2)
+    println(w * cos(b))
+    println(pct(tot2, w * cos(b)))
+    # Positive bank raises the +Z (right) side, so the left side is downhill and carries more.
+    let lat: f64 = (sb.fz0 + sb.fz2) - (sb.fz1 + sb.fz3)
+    let latRef: f64 = 2.0 * w * sin(b) * h / 1.5
+    println("bank: low minus high side load N, closed form (t = 1.5 m), error %:")
+    println(lat)
+    println(latRef)
+    println(pct(lat, latRef))
+    if absd(pct(tot2, w * cos(b))) > 1.5 or absd(pct(lat, latRef)) > 20.0 {
+        println("FAIL banked loads")
+        return 3
+    }
+    # 4. Aerodynamic loads at 40 m/s.
+    let a: Vec3d = hndAeroCheck(p, 40.0)
+    println("aero: sum of tire loads minus weight N, map downforce N:")
+    println(a.x)
+    println(a.y)
+    if absd(a.x - a.y) > 5.0 {
+        println("FAIL aero loads")
+        return 4
+    }
+    println("PASS hnd_static")
+    return 0
+}

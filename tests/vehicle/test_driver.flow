@@ -1,0 +1,119 @@
+# Pure pursuit and speed control on circles: curvature sign, constant-radius cornering
+# lateral acceleration against v^2 / R, and the steer angle against the bicycle closed form.
+import herbie.control { PIDState }
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, vehicleStep, vehicleAtRest, forwardSpeed, withVelocity, withWheelSpin, totalMass }
+import vehicle.presets { combustionCar, combustionDriveState }
+import vehicle.suspension { staticTireLoad }
+import vehicle.tire { tireCorneringStiffness }
+import vehicle.driver { Path, pathNew, pathComputeCurvature }
+import vehicle.autopilot { Autopilot, AutopilotResult, autopilotInit, autopilotStep }
+import vehicle.terrain { Terrain, terrainPlane }
+import vehicle.vmath { vec, absd, vdot, qrotate, vlen }
+
+function circle(radius: f64, left: bool) -> Path {
+    let count: i32 = ((6.283185307179586 * radius / 2.0) + 0.5) as i32
+    let path: Path = pathNew(count, true, 6.283185307179586 * radius / (count as f64))
+    let mut sgn: f64 = 1.0
+    if not left {
+        sgn = -1.0
+    }
+    for i in 0 to count {
+        let th: f64 = 6.283185307179586 * (i as f64) / (count as f64)
+        path.x[i] = radius * sin(th)
+        path.z[i] = -sgn * radius * (1.0 - cos(th))
+    }
+    pathComputeCurvature(path)
+    for i in 0 to count {
+        path.speed[i] = 16.0
+    }
+    return path
+}
+
+function run(left: bool) -> i32 {
+    let radius: f64 = 60.0
+    let speed: f64 = 16.0
+    let path: Path = circle(radius, left)
+    let kc: f64 = path.curvature[10]
+    println("path curvature at a node (1/m), expected magnitude:")
+    println(kc)
+    println(1.0 / radius)
+    let expectedSign: f64 = if left { 1.0 } else { -1.0 }
+    if kc * expectedSign < 0.97 / radius or kc * expectedSign > 1.03 / radius {
+        println("FAIL path curvature sign or magnitude")
+        return 1
+    }
+    let p: VehicleParams = combustionCar()
+    let t: Terrain = terrainPlane(20000.0, 0.0, 0.0, 0.0)
+    let mut s: VehicleState = withWheelSpin(withVelocity(vehicleAtRest(p, 0.0, 0.0, 0.0, t, combustionDriveState(p.drive), 20.0), vec(speed, 0.0, 0.0)), speed / p.tire.radius)
+    let mut ap: Autopilot = autopilotInit(path, 0.0, 0.0)
+    let mut sumAy: f64 = 0.0
+    let mut sumSteer: f64 = 0.0
+    let mut sumR: f64 = 0.0
+    let mut samples: i32 = 0
+    let mut maxErr: f64 = 0.0
+    let cz: f64 = -expectedSign * radius
+    for k in 0 to 20000 {
+        let r: AutopilotResult = autopilotStep(ap, s, p, path, 1.0, 20.0, 0.002)
+        ap = r.autopilot
+        s = vehicleStep(s, p, r.inputs, t, 0.002).state
+        if k > 12000 {
+            let ay: f64 = absd(vdot(s.acceleration, qrotate(s.orientation, vec(0.0, 0.0, 1.0))))
+            sumAy = sumAy + ay
+            sumSteer = sumSteer + s.steer * expectedSign
+            let rx: f64 = s.position.x
+            let rz: f64 = s.position.z - cz
+            sumR = sumR + sqrt(rx * rx + rz * rz)
+            let e: f64 = absd(sqrt(rx * rx + rz * rz) - radius)
+            if e > maxErr {
+                maxErr = e
+            }
+            samples = samples + 1
+        }
+    }
+    let ay: f64 = sumAy / (samples as f64)
+    let steer: f64 = sumSteer / (samples as f64)
+    let rad: f64 = sumR / (samples as f64)
+    let v: f64 = forwardSpeed(s)
+    # Closed form: delta = L / R + K v^2 / R, K = m / L (b / Cf - a / Cr) with Cf, Cr axle stiffnesses.
+    let wb: f64 = p.frontAxle + p.rearAxle
+    let cf: f64 = 2.0 * tireCorneringStiffness(p.tire, staticTireLoad(p.front))
+    let cr: f64 = 2.0 * tireCorneringStiffness(p.tire, staticTireLoad(p.rear))
+    let kus: f64 = totalMass(p) / wb * (p.rearAxle / cf - p.frontAxle / cr)
+    let deltaCf: f64 = wb / radius + kus * v * v / radius
+    println("speed (m/s), mean radius (m), max radius error (m):")
+    println(v)
+    println(rad)
+    println(maxErr)
+    println("lateral acceleration: measured, v^2/R (m/s^2):")
+    println(ay)
+    println(v * v / radius)
+    println("steer angle: measured mean, closed form (rad):")
+    println(steer)
+    println(deltaCf)
+    if maxErr > 2.0 or absd(rad - radius) / radius > 0.03 {
+        println("FAIL radius not held")
+        return 2
+    }
+    if absd(ay - v * v / radius) / (v * v / radius) > 0.04 {
+        println("FAIL lateral acceleration differs from v^2/R by more than 4 percent")
+        return 3
+    }
+    if absd(steer - deltaCf) / deltaCf > 0.12 {
+        println("FAIL steer angle differs from the bicycle closed form by more than 12 percent")
+        return 4
+    }
+    return 0
+}
+
+function main() -> i32 {
+    let a: i32 = run(true)
+    if a != 0 {
+        return a
+    }
+    let b: i32 = run(false)
+    if b != 0 {
+        return b + 10
+    }
+    println("PASS pure pursuit and constant-radius cornering")
+    return 0
+}

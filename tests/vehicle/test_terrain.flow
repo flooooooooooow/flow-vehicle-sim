@@ -1,0 +1,136 @@
+# Heightfield contact: bilinear sampling, a ridge across the road, bump stops on a kerb,
+# and convergence of the fixed step.
+import herbie.control { PIDParameters, PIDState }
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, StepDiag, WheelDiag, vehicleStep, vehicleAtRest, getWheelDiag, getCorner, forwardSpeed, withVelocity, withWheelSpin }
+import vehicle.presets { electricCar, electricDriveState, combustionCar, combustionDriveState }
+import vehicle.driver { PedalResult, speedController, speedPidInit, speedPidParams }
+import vehicle.terrain { Terrain, terrainNew, terrainSet, terrainHeight, terrainNormal, terrainPlane, terrainSlope }
+import vehicle.suspension { CornerState, restHubHeight }
+import vehicle.vmath { Vec3d, vec, absd, maxd, vlen }
+
+# A flat field with a ridge of the given height across x = 60 to 61 m (triangular profile).
+function ridgeField(height: f64) -> Terrain {
+    let n: i32 = 401
+    let t: Terrain = terrainNew(n, 0.5, -20.0, -20.0)
+    for i in 0 to n {
+        for j in 0 to n {
+            let x: f64 = -20.0 + 0.5 * (i as f64)
+            let mut h: f64 = 0.0
+            if x >= 59.5 and x <= 61.5 {
+                h = height * (1.0 - absd(x - 60.5) / 1.0)
+            }
+            terrainSet(t, i, j, h, 0.0)
+        }
+    }
+    return t
+}
+
+function cruise(p: VehicleParams, t: Terrain, speed: f64, dt: f64, seconds: f64) -> f64 {
+    let mut s: VehicleState = withWheelSpin(withVelocity(vehicleAtRest(p, 0.0, 0.0, 0.0, t, electricDriveState(p.drive, 0.9), 20.0), vec(speed, 0.0, 0.0)), speed / p.tire.radius)
+    let pid: PIDParameters = speedPidParams()
+    let mut ps: PIDState = speedPidInit()
+    let steps: i32 = (seconds / dt) as i32
+    let mut peakStop: f64 = 0.0
+    let mut minLoad: f64 = 1.0e9
+    let mut maxLoad: f64 = 0.0
+    let mut peakHub: f64 = 0.0
+    let mut peakBody: f64 = 0.0
+    let rest: f64 = restHubHeight(p.front)
+    let y0: f64 = s.position.y
+    for k in 0 to steps {
+        let pr: PedalResult = speedController(ps, pid, speed, forwardSpeed(s), dt)
+        ps = pr.state
+        let u: VehicleInputs = VehicleInputs { steer: 0.0, throttle: pr.pedals.throttle, brake: pr.pedals.brake, regen: 0.0, ambient: 20.0 }
+        let r: StepResult = vehicleStep(s, p, u, t, dt)
+        s = r.state
+        let w: WheelDiag = getWheelDiag(r.diag, 0)
+        peakStop = maxd(peakStop, w.stopForce)
+        if s.position.x > 55.0 and s.position.x < 75.0 {
+            minLoad = minf2(minLoad, w.normal)
+            maxLoad = maxd(maxLoad, w.normal)
+            peakHub = maxd(peakHub, getCorner(s, 0).hubHeight - rest)
+            peakBody = maxd(peakBody, absd(s.position.y - y0))
+        }
+    }
+    println("peak stop force (N), hub rise (m), body rise (m), tire load min and max (N):")
+    println(peakStop)
+    println(peakHub)
+    println(peakBody)
+    println(minLoad)
+    println(maxLoad)
+    if peakStop > 0.0 {
+        return 1000.0 + peakHub
+    }
+    return peakHub
+}
+
+function minf2(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+function yawAfter(p: VehicleParams, dt: f64) -> f64 {
+    let t: Terrain = terrainPlane(20000.0, 0.0, 0.0, 0.0)
+    let mut s: VehicleState = withWheelSpin(withVelocity(vehicleAtRest(p, 0.0, 0.0, 0.0, t, combustionDriveState(p.drive), 20.0), vec(20.0, 0.0, 0.0)), 20.0 / p.tire.radius)
+    let pid: PIDParameters = speedPidParams()
+    let mut ps: PIDState = speedPidInit()
+    let steps: i32 = (5.0 / dt) as i32
+    for k in 0 to steps {
+        let time: f64 = (k as f64) * dt
+        let pr: PedalResult = speedController(ps, pid, 20.0, forwardSpeed(s), dt)
+        ps = pr.state
+        let mut steer: f64 = 0.0
+        if time > 0.5 {
+            steer = 0.02
+        }
+        let u: VehicleInputs = VehicleInputs { steer: steer, throttle: pr.pedals.throttle, brake: pr.pedals.brake, regen: 0.0, ambient: 20.0 }
+        s = vehicleStep(s, p, u, t, dt).state
+    }
+    return s.angularVelocity.y
+}
+
+function main() -> i32 {
+    # 1. Bilinear surface: a plane is reproduced exactly, with the right normal.
+    let plane: Terrain = terrainPlane(100.0, 0.1, -0.05, 2.0)
+    let h: f64 = terrainHeight(plane, 12.3, -7.7)
+    let exact: f64 = 0.1 * 12.3 - 0.05 * (-7.7) + 2.0
+    let n: Vec3d = terrainNormal(plane, 12.3, -7.7)
+    println("plane height, exact, normal y:")
+    println(h)
+    println(exact)
+    println(n.y)
+    if absd(h - exact) > 1.0e-9 or absd(n.y - 1.0 / sqrt(1.0 + 0.01 + 0.0025)) > 1.0e-9 {
+        println("FAIL plane sampling")
+        return 1
+    }
+    let pe: VehicleParams = electricCar()
+    # 2. A 4 cm ridge at 15 m/s: the hub rises by about the ridge height, the body much less, no bump stop.
+    let small: f64 = cruise(pe, ridgeField(0.04), 15.0, 0.002, 6.0)
+    if small > 1000.0 or small < 0.02 {
+        println("FAIL small ridge response")
+        return 2
+    }
+    # 3. A 25 cm kerb at 15 m/s drives the suspension onto its bump stop.
+    let big: f64 = cruise(pe, ridgeField(0.25), 15.0, 0.002, 6.0)
+    if big < 1000.0 {
+        println("FAIL bump stop did not engage on a large ridge")
+        return 3
+    }
+    # 4. Step size: yaw rate after 5 s changes by under 2 percent between 4 ms and 1 ms.
+    let pc: VehicleParams = combustionCar()
+    let y4: f64 = yawAfter(pc, 0.004)
+    let y2: f64 = yawAfter(pc, 0.002)
+    let y1: f64 = yawAfter(pc, 0.001)
+    println("yaw rate at dt 4, 2, 1 ms (rad/s):")
+    println(y4)
+    println(y2)
+    println(y1)
+    if absd(y4 - y1) / absd(y1) > 0.02 or absd(y2 - y1) / absd(y1) > 0.01 {
+        println("FAIL step size convergence")
+        return 4
+    }
+    println("PASS terrain contact and step convergence")
+    return 0
+}

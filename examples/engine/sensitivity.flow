@@ -1,0 +1,81 @@
+# One-at-a-time sensitivity of the full-load brake torque to the assumed parameters of the
+# reference engine. Each row changes one parameter and reports the torque at 3000 and 6000 rpm
+# (knock-limited spark, intake cam phase chosen from the published authority).
+# Run: flow run examples/engine/sensitivity.flow
+
+import engine.eng_util { eng_alloc }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_engine { EngSys, EngCycle, eng_sys_new }
+import engine.eng_dyno { eng_wot_point, ENG_SPARK_KNOCK }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function row(label: string, pr: EngParams, ivcs: ptr<f64>) -> void {
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    let a: EngCycle = eng_wot_point(s, 3000.0, ivcs, 3, ENG_SPARK_KNOCK)
+    let b: EngCycle = eng_wot_point(s, 6000.0, ivcs, 3, ENG_SPARK_KNOCK)
+    printf("%-44s %7.1f %7.1f   %5.1f kW at 6000 rpm\n", label, a.torque, b.torque, b.power / 1000.0)
+}
+
+function main() -> i32 {
+    let ivcs: ptr<f64> = eng_alloc(4)
+    ivcs[0] = -133.0
+    ivcs[1] = -105.0
+    ivcs[2] = -75.0
+    let base: EngParams = eng_params_skyactiv()
+    printf("%-44s %7s %7s\n", "case", "T 3000", "T 6000")
+    row("baseline", base, ivcs)
+    let mut p: EngParams = base
+    p.fric_scale = 0.7
+    row("friction x 0.7", p, ivcs)
+    p = base
+    p.fric_scale = 1.3
+    row("friction x 1.3", p, ivcs)
+    p = base
+    p.lmax_i = base.lmax_i * 1.2
+    p.lmax_e = base.lmax_e * 1.2
+    row("valve lift x 1.2", p, ivcs)
+    p = base
+    p.lmax_i = base.lmax_i * 0.8
+    p.lmax_e = base.lmax_e * 0.8
+    row("valve lift x 0.8", p, ivcs)
+    p = base
+    p.dur_i = 270.0
+    row("intake duration 270 deg", p, ivcs)
+    p = base
+    p.dur_i = 220.0
+    row("intake duration 220 deg", p, ivcs)
+    p = base
+    p.a_out = 1.2e-3
+    row("exhaust outlet area 1.2e-3 m2", p, ivcs)
+    p = base
+    p.a_out = 6.0e-4
+    row("exhaust outlet area 6e-4 m2", p, ivcs)
+    p = base
+    p.burn_dur = 40.0
+    row("burn duration 40 deg", p, ivcs)
+    p = base
+    p.burn_dur = 65.0
+    row("burn duration 65 deg", p, ivcs)
+    p = base
+    p.octane = 100.0
+    row("octane number 100", p, ivcs)
+    p = base
+    p.octane = 90.0
+    row("octane number 90", p, ivcs)
+    p = base
+    p.ht_scale = 0.8
+    row("heat transfer x 0.8", p, ivcs)
+    p = base
+    p.ht_scale = 1.2
+    row("heat transfer x 1.2", p, ivcs)
+    p = base
+    p.eta_c0 = 0.99
+    row("combustion efficiency 0.99", p, ivcs)
+    p = base
+    p.v_im = 0.0045
+    row("intake plenum 4.5 L", p, ivcs)
+    return 0
+}

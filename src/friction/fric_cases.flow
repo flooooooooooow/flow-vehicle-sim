@@ -1,0 +1,72 @@
+# @module friction.fric_cases
+# The three manoeuvres of the friction demo, as functions of time, shared by the telemetry example, the
+# viewer and the tests. All start on a straight line along +x.
+#   0 hard braking from 100 km/h, brakes at full pressure from 0.5 s, wheels lock (no ABS)
+#   1 handbrake turn from 80 km/h: steer right 0.2 rad from 0.5 s, handbrake from 1.0 s to 3.0 s,
+#     steering reversed to 0.1 rad left from 1.5 s to 4.0 s
+#   2 donut: from 8 m/s, 70 percent throttle from 0.2 s, steering ramps to 0.45 rad over 0.5 s and stays
+
+import friction.fric_rig { RigInput, rig_input }
+
+export const CASE_BRAKE: i32 = 0
+export const CASE_HANDBRAKE: i32 = 1
+export const CASE_DONUT: i32 = 2
+
+export function case_name(c: i32) -> string {
+    if c == CASE_BRAKE {
+        return "brake"
+    }
+    if c == CASE_HANDBRAKE {
+        return "handbrake"
+    }
+    return "donut"
+}
+
+export function case_speed(c: i32) -> f64 {
+    if c == CASE_BRAKE {
+        return 27.78
+    }
+    if c == CASE_HANDBRAKE {
+        return 22.2
+    }
+    return 8.0
+}
+
+export function case_duration(c: i32) -> f64 {
+    if c == CASE_BRAKE {
+        return 9.0
+    }
+    if c == CASE_HANDBRAKE {
+        return 6.0
+    }
+    return 12.0
+}
+
+export function case_input(c: i32, t: f64, surface: i32, wet: f64) -> RigInput {
+    let mut u: RigInput = rig_input(surface)
+    u.wetness = wet
+    if c == CASE_BRAKE {
+        if t > 0.5 {
+            u.brake = 1.0
+        }
+        return u
+    }
+    if c == CASE_HANDBRAKE {
+        if t > 0.5 and t < 1.5 {
+            u.steer = 0.2
+        }
+        if t >= 1.5 and t < 4.0 {
+            u.steer = -0.1
+        }
+        if t > 1.0 and t < 3.0 {
+            u.handbrake = 1.0
+        }
+        return u
+    }
+    if t > 0.2 {
+        u.throttle = 0.7
+    }
+    let k: f64 = if t < 0.5 { t / 0.5 } else { 1.0 }
+    u.steer = 0.45 * k
+    return u
+}

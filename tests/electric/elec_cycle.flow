@@ -1,0 +1,183 @@
+# Drive cycle through the electric powertrain with thermal state (WLTC-like synthetic trace, see electric.cycle).
+#   1  trace statistics
+#   2  baseline at 23 C, no HVAC: consumption, range, final SOC, peak temperatures
+#   3  energy ledger closure: battery terminal energy against road work, aero, rolling, gear, machine, inverter,
+#      auxiliary and friction brake terms
+#   4  heat ledger closure: heat generated against stored and rejected
+#   5  charge throughput against the SOC change
+#   6  hot day with air conditioning and cold day with heating
+#   7  determinism: a second run gives identical results
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import electric.pack { PkParams, pk_params_default }
+import electric.cycle { DcVehicle, DcConfig, DcSim, DcLedger, DcStep, dc_vehicle_default, dc_config_default, dc_new, dc_free, dc_step, dc_thermal_stored, dc_pack_mean_soc, dc_trace_build, dc_speed, dc_kinetic }
+
+extern {
+    function fabs(x: f64) -> f64
+}
+
+struct Run {
+    consumption: f64,
+    range: f64,
+    socEnd: f64,
+    eTerm: f64,
+    ledgerRes: f64,
+    heatRes: f64,
+    dist: f64,
+    tCellMax: f64,
+    tWindMax: f64,
+    tCoolMax: f64,
+    unmet: f64,
+    regen: f64,
+    traction: f64,
+    chargeAh: f64,
+    socDrop: f64,
+    limitSteps: i32,
+    eAux: f64,
+    tCabinEnd: f64
+}
+
+function run_cycle(cfg: DcConfig, verbose: bool) -> Run {
+    let veh: DcVehicle = dc_vehicle_default()
+    let pp: PkParams = pk_params_default(96, 2, 12)
+    let mut sim: DcSim = dc_new(veh, cfg, pp)
+    let n: i32 = (1800.0 / cfg.dt + 0.5) as i32
+    let soc0: f64 = dc_pack_mean_soc(&sim)
+    let st0: f64 = dc_thermal_stored(&sim)
+    let mut charge: f64 = 0.0
+    let mut last: DcStep = dc_step(&sim)
+    charge = charge + last.iPack * cfg.dt
+    for k in 1 to n {
+        last = dc_step(&sim)
+        charge = charge + last.iPack * cfg.dt
+    }
+    let l: DcLedger = sim.led
+    let soc1: f64 = dc_pack_mean_soc(&sim)
+    let loads: f64 = l.eAux + l.eInertia + l.eAero + l.eRoll + l.eFric + l.eGear + l.eCu + l.eFe + l.eMech + l.eInv - l.eUnmet
+    let ledger_res: f64 = l.eTermReq - loads
+    let stored: f64 = dc_thermal_stored(&sim) - st0
+    let gen: f64 = l.ePackHeat + l.eCu + l.eFe + l.eMech + l.eInv
+    let heat_res: f64 = gen - (stored + l.eRad + l.eAmb)
+    let kwh: f64 = l.eTerm / 3.6e6
+    let cons: f64 = kwh * 1000.0 / (l.dist / 1000.0)
+    let range: f64 = (l.dist / 1000.0) * (soc0 - cfg.socFloor) / (soc0 - soc1)
+    if verbose {
+        tk_value("distance [km]", l.dist / 1000.0)
+        tk_value("net battery energy [kWh]", kwh)
+        tk_value("traction energy from the pack [kWh]", l.eTraction / 3.6e6)
+        tk_value("regenerated energy to the pack [kWh]", l.eRegen / 3.6e6)
+        tk_value("consumption [Wh/km]", cons)
+        tk_value("SOC start", soc0)
+        tk_value("SOC end", soc1)
+        tk_value("range to 5 percent SOC [km]", range)
+        tk_value("peak cell module temperature [K]", l.tCellMax)
+        tk_value("peak winding temperature [K]", l.tWindMax)
+        tk_value("peak magnet temperature [K]", l.tMagMax)
+        tk_value("peak inverter temperature [K]", l.tInvMax)
+        tk_value("peak coolant temperature [K]", l.tCoolMax)
+        tk_value("peak pack current [A]", l.iMax)
+        tk_value("peak regen current [A]", l.iMin)
+        tk_value("peak terminal power [kW]", l.pMax / 1000.0)
+        tk_value("E aux [kWh]", l.eAux / 3.6e6)
+        tk_value("E inertia (kinetic change) [kWh]", l.eInertia / 3.6e6)
+        tk_value("E aero [kWh]", l.eAero / 3.6e6)
+        tk_value("E rolling [kWh]", l.eRoll / 3.6e6)
+        tk_value("E friction brakes [kWh]", l.eFric / 3.6e6)
+        tk_value("E gear [kWh]", l.eGear / 3.6e6)
+        tk_value("E copper [kWh]", l.eCu / 3.6e6)
+        tk_value("E iron [kWh]", l.eFe / 3.6e6)
+        tk_value("E mechanical [kWh]", l.eMech / 3.6e6)
+        tk_value("E inverter [kWh]", l.eInv / 3.6e6)
+        tk_value("E unmet [kWh]", l.eUnmet / 3.6e6)
+        tk_value("E pack heat [kJ]", l.ePackHeat / 1000.0)
+        tk_value("E radiator [kJ]", l.eRad / 1000.0)
+        tk_value("terminal energy requested minus sum of the terms [J]", ledger_res)
+        tk_value("terminal energy delivered minus requested (pack tracking) [J]", l.eTerm - l.eTermReq)
+        tk_value("heat generated minus stored minus rejected [J]", heat_res)
+        tk_value("steps in current limit", l.limitSteps as f64)
+    }
+    let r: Run = Run {
+        consumption: cons, range: range, socEnd: soc1, eTerm: l.eTerm, ledgerRes: ledger_res / fabs(l.eTermReq), heatRes: heat_res / gen,
+        dist: l.dist, tCellMax: l.tCellMax, tWindMax: l.tWindMax, tCoolMax: l.tCoolMax, unmet: l.eUnmet, regen: l.eRegen, traction: l.eTraction,
+        chargeAh: charge / 3600.0, socDrop: soc0 - soc1, limitSteps: l.limitSteps, eAux: l.eAux, tCabinEnd: last.tCabin
+    }
+    dc_free(&sim)
+    return r
+}
+
+function test_trace() -> void {
+    let tr: ptr<f64> = dc_trace_build()
+    let mut dist: f64 = 0.0
+    let mut vmax: f64 = 0.0
+    let mut amax: f64 = -10.0
+    let mut amin: f64 = 10.0
+    for k in 0 to 1800 {
+        dist = dist + 0.5 * (tr[k] + tr[k + 1])
+        if tr[k] > vmax {
+            vmax = tr[k]
+        }
+        let a: f64 = tr[k + 1] - tr[k]
+        if a > amax {
+            amax = a
+        }
+        if a < amin {
+            amin = a
+        }
+    }
+    tk_value("trace distance [km]", dist / 1000.0)
+    tk_value("trace mean speed [km/h]", dist / 1800.0 * 3.6)
+    tk_value("trace max speed [km/h]", vmax * 3.6)
+    tk_value("trace max acceleration [m/s2]", amax)
+    tk_value("trace max deceleration [m/s2]", amin)
+    tk_near("peak speed equals the WLTP class 3 peak", vmax * 3.6, 131.3, 0.01)
+    tk_check("distance between 22 and 27 km", dist > 22000.0 and dist < 27000.0)
+    tk_check("trace starts and ends at rest", tr[0] == 0.0 and tr[1800] == 0.0)
+}
+
+function main() -> i32 {
+    test_trace()
+    let mut cfg: DcConfig = dc_config_default()
+    let r: Run = run_cycle(cfg, true)
+    tk_check("consumption between 110 and 190 Wh/km at 23 C without HVAC", r.consumption > 110.0 and r.consumption < 190.0)
+    tk_check("range between 200 and 400 km", r.range > 200.0 and r.range < 400.0)
+    tk_check("energy ledger closes within 0.1 percent of the terminal energy", fabs(r.ledgerRes) < 1.0e-3)
+    tk_value("ledger residual relative", r.ledgerRes)
+    tk_check("heat ledger closes within 1e-6 of the generated heat", fabs(r.heatRes) < 1.0e-6)
+    tk_value("heat ledger residual relative", r.heatRes)
+    tk_check("tractive demand is met (unmet energy below 0.01 kWh)", r.unmet < 0.01 * 3.6e6)
+    tk_check("no current limit active in the baseline cycle", r.limitSteps == 0)
+    tk_check("regeneration recovers between 8 and 30 percent of traction energy", r.regen > 0.08 * r.traction and r.regen < 0.30 * r.traction)
+    tk_check("peak cell module temperature below 313 K at 23 C", r.tCellMax < 313.15)
+    tk_check("peak winding temperature below the 150 C derating start", r.tWindMax < 423.15)
+    # charge throughput: mean SOC change times capacity per parallel string equals charge (np = 2, cap scale about 1)
+    let q_expected: f64 = r.socDrop * 2.0 * 50.0
+    tk_value("charge throughput [Ah]", r.chargeAh)
+    tk_value("SOC drop times np Q [Ah]", q_expected)
+    tk_near("charge throughput against the SOC drop (capacity spread of 1 percent per cell averages out)", r.chargeAh, q_expected, 0.01 * q_expected)
+    # determinism
+    let r2: Run = run_cycle(cfg, false)
+    tk_check("second run is bit identical", r2.eTerm == r.eTerm and r2.socEnd == r.socEnd)
+    # hot day with A/C
+    cfg.ambient = 308.15
+    cfg.solar = 800.0
+    cfg.cabinMode = 1
+    cfg.cabinSet = 297.15
+    println("HOT DAY 35 C, solar 800 W/m2, A/C to 24 C")
+    let rh: Run = run_cycle(cfg, true)
+    tk_check("hot day uses more energy than the baseline", rh.consumption > r.consumption)
+    tk_check("hot day auxiliary energy above the baseline", rh.eAux > r.eAux)
+    tk_check("hot day ledger closes within 0.1 percent", fabs(rh.ledgerRes) < 1.0e-3)
+    tk_check("hot day heat ledger closes", fabs(rh.heatRes) < 1.0e-6)
+    tk_check("hot day cabin reaches near the set point by the end", rh.tCabinEnd < 299.15)
+    # cold day
+    cfg.ambient = 266.15
+    cfg.solar = 0.0
+    cfg.cabinMode = 1
+    cfg.cabinSet = 295.15
+    cfg.soc0 = 0.9
+    println("COLD DAY -7 C, PTC heating to 22 C, pack starts at -7 C")
+    let rc: Run = run_cycle(cfg, true)
+    tk_check("cold day uses more energy than the baseline", rc.consumption > r.consumption)
+    tk_check("cold day ledger closes within 0.1 percent", fabs(rc.ledgerRes) < 1.0e-3)
+    tk_check("cold day heat ledger closes", fabs(rc.heatRes) < 1.0e-6)
+    return tk_finish()
+}

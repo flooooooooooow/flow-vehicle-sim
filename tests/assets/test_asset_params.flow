@@ -1,0 +1,147 @@
+# Checks the converted Chrono Audi parameters against the numbers published in the source files.
+# Every constant below is typed from assets/vehicles/chrono_audi/json, not read from the generated
+# module, so a wrong conversion fails here. tests/assets/check_published.py confirms that the typed
+# constants still match the JSON files.
+import vehicle.params.chronoaudi { caHifi, caKin, caAtRest, caCgHeight }
+import vehicle.hifi { HvParams, HvState, HvInput, HvResult, hvStep, hvTotalMass }
+import vehicle.metrics.ride { ridRestInput }
+import vehicle.roadsurface { RoadSurface, rsfFlat }
+import vehicle.kinematics { KinSpec, KinMetrics, kinMetrics }
+import vehicle.torquemap { TqIn, TqOut, tqEvaluate }
+import vehicle.vmath { absd }
+
+function near(a: f64, b: f64, tol: f64, name: string) -> bool {
+    if absd(a - b) > tol {
+        println("FAIL " + name)
+        println(a)
+        println(b)
+        return false
+    }
+    return true
+}
+
+function engineAt(p: HvParams, rpm: f64, throttle: f64) -> f64 {
+    let o: TqOut = tqEvaluate(p.drive.engine, TqIn { crankSpeed: rpm / 9.549296585513721, throttle: throttle, crankAngle: 0.0, dt: 0.0 })
+    return o.torque
+}
+
+function main() -> i32 {
+    let p: HvParams = caHifi()
+    let mut bad: i32 = 0
+    # 1. Mass. Published: chassis 1550, wheel 11.0, tire 11.5, spindle 1.103, upright 1.397,
+    # upper arm 1.032, lower arm 1.611, steering link 1.889.
+    let total: f64 = 1550.0 + 4.0 * (11.0 + 11.5 + 1.103 + 1.397 + 1.032 + 1.611) + 1.889
+    if !near(hvTotalMass(p), total, 1.0e-9, "total mass") { bad = bad + 1 }
+    let unsprung: f64 = 11.0 + 11.5 + 1.103 + 1.397 + 0.5 * (1.032 + 1.611)
+    if !near(p.unsprungMass, unsprung, 1.0e-9, "unsprung mass per corner") { bad = bad + 1 }
+    println("total mass kg, published sum:")
+    println(hvTotalMass(p))
+    println(total)
+    # 2. Inertia. Chrono axes x forward, y left, z up: 222.8, 944.1, 1053.5. Flow axes x forward,
+    # y up, z right, so the yaw value 1053.5 is the middle one.
+    if !near(p.inertia.a, 222.8, 1.0e-9, "Ixx roll") { bad = bad + 1 }
+    if !near(p.inertia.e, 1053.5, 1.0e-9, "Iyy yaw") { bad = bad + 1 }
+    if !near(p.inertia.i, 944.1, 1.0e-9, "Izz pitch") { bad = bad + 1 }
+    # 3. Wheelbase and track from the hardpoints. Axles at x = +1.4412 and -1.4803 from the
+    # suspension locations, wheel centre at y = 0.7979 from the spindle COM.
+    let wb: f64 = 1.4412 + 1.4803
+    let track: f64 = 2.0 * 0.7979
+    if !near(caKin(0).wc0.x - caKin(2).wc0.x, wb, 1.0e-12, "wheelbase") { bad = bad + 1 }
+    if !near(caKin(1).wc0.z - caKin(0).wc0.z, track, 1.0e-12, "track front") { bad = bad + 1 }
+    if !near(caKin(3).wc0.z - caKin(2).wc0.z, track, 1.0e-12, "track rear") { bad = bad + 1 }
+    if !near(p.wheelbase, wb, 1.0e-12, "HvParams wheelbase") { bad = bad + 1 }
+    # Centre of mass at x = 0 and z = 0.55 in the chassis frame, hub at z = 0.25 - 0.1199.
+    if !near(caKin(0).wc0.x, 1.4412, 1.0e-12, "front axle from CG") { bad = bad + 1 }
+    if !near(caKin(0).wc0.y, 0.25 - 0.1199 - 0.55, 1.0e-12, "hub height below CG") { bad = bad + 1 }
+    println("wheelbase, track m:")
+    println(p.wheelbase)
+    println(caKin(1).wc0.z - caKin(0).wc0.z)
+    # 4. Static axle loads. Reference from moments of the point masses about the rear axle.
+    let ms: f64 = p.sprungMass
+    let mu: f64 = p.unsprungMass
+    let frontShare: f64 = (ms * (0.0 + 1.4803) + 2.0 * mu * 2.9215) / (ms + 4.0 * mu) / 2.9215
+    let road: RoadSurface = rsfFlat()
+    let mut s: HvState = caAtRest(p, 0.0, 0.0, 0.0, 20.0, 0)
+    let u: HvInput = ridRestInput()
+    let mut r: HvResult = hvStep(s, p, u, road, 0.001)
+    for i in 0 to 4000 {
+        r = hvStep(s, p, u, road, 0.001)
+        s = r.state
+    }
+    let fzF: f64 = r.diag.w0.fz + r.diag.w1.fz
+    let fzR: f64 = r.diag.w2.fz + r.diag.w3.fz
+    let weight: f64 = hvTotalMass(p) * p.gravity
+    println("static front axle load N, rear axle load N, sum, weight:")
+    println(fzF)
+    println(fzR)
+    println(fzF + fzR)
+    println(weight)
+    println("front share model, reference:")
+    println(fzF / (fzF + fzR))
+    println(frontShare)
+    if absd((fzF + fzR) / weight - 1.0) > 0.002 { println("FAIL static total load") bad = bad + 1 }
+    if absd(fzF / (fzF + fzR) - frontShare) > 0.005 { println("FAIL weight distribution") bad = bad + 1 }
+    if !r.diag.valid { println("FAIL diag invalid") bad = bad + 1 }
+    println("settled heave m, pitch from corner travel m (front, rear):")
+    println(s.position.y)
+    println(s.c0.travel)
+    println(s.c2.travel)
+    # 5. Spring and damper at the unit. Published spring 500000 N/m, free length 0.51, damper 10000.
+    if !near(p.unitFront.springRate, 500000.0, 1.0e-9, "spring rate") { bad = bad + 1 }
+    if !near(p.unitFront.freeLength, 0.51, 1.0e-12, "spring free length") { bad = bad + 1 }
+    if !near(p.unitRear.dampBumpLow, 10000.0, 1.0e-9, "damper") { bad = bad + 1 }
+    let mrF: f64 = kinMetrics(caKin(0), 0.0, 0.0).motionRatio
+    println("motion ratio front, wheel rate N/m, ride frequency Hz on the sprung corner mass:")
+    println(mrF)
+    println(500000.0 * mrF * mrF)
+    println(sqrt(500000.0 * mrF * mrF / (frontShare * ms / 2.0)) / 6.283185307179586)
+    # 6. Brake: published maximum torque 900 N m. T = 2 mu p A r at the maximum pressure.
+    let tFront: f64 = 2.0 * p.brakes.padMu * p.brakes.maxLinePressure * p.brakes.frontArea * p.brakes.frontRadius
+    let tRear: f64 = 2.0 * p.brakes.padMu * p.brakes.maxLinePressure * p.brakes.rearArea * p.brakes.rearRadius
+    if !near(tFront, 900.0, 1.0e-6, "front brake torque") { bad = bad + 1 }
+    if !near(tRear, 900.0, 1.0e-6, "rear brake torque") { bad = bad + 1 }
+    # 7. Engine map. Published points (rpm, full, closed): the map is exact at every breakpoint and
+    # linear in throttle. The closed throttle curve has breakpoints at 2500.01, 3000.01, and so on.
+    if !near(engineAt(p, 1000.0, 1.0), 172.8, 1.0e-9, "full 1000") { bad = bad + 1 }
+    if !near(engineAt(p, 2000.0, 1.0), 250.0, 1.0e-9, "full 2000") { bad = bad + 1 }
+    if !near(engineAt(p, 4000.0, 1.0), 245.6, 1.0e-9, "full 4000") { bad = bad + 1 }
+    if !near(engineAt(p, 6500.0, 1.0), 145.4, 1.0e-9, "full 6500") { bad = bad + 1 }
+    if !near(engineAt(p, 3000.01, 0.0), -68.0, 1.0e-6, "closed 3000.01") { bad = bad + 1 }
+    if !near(engineAt(p, 6000.01, 0.0), -95.0, 1.0e-6, "closed 6000.01") { bad = bad + 1 }
+    if !near(engineAt(p, 4500.0, 0.5), 0.5 * (232.3 + (-75.0 - 5.0 * 499.99 / 500.0)), 1.0e-6, "half throttle 4500") { bad = bad + 1 }
+    if !near(engineAt(p, 5250.0, 1.0), 0.5 * (210.1 + 191.0), 1.0e-6, "interpolated 5250") { bad = bad + 1 }
+    # 8. Gearing. Chrono gear ratios are output over input: 0.294 and 1.516 for first and sixth,
+    # conical gear 0.2. Reduction is the inverse.
+    if !near(p.drive.finalDrive, 5.0, 1.0e-12, "final drive") { bad = bad + 1 }
+    if !near(p.drive.gearRatios[0], 1.0 / 0.294, 1.0e-12, "first gear") { bad = bad + 1 }
+    if !near(p.drive.gearRatios[5], 1.0 / 1.516, 1.0e-12, "sixth gear") { bad = bad + 1 }
+    if p.drive.gearCount != 6 { println("FAIL gear count") bad = bad + 1 }
+    if !near(p.drive.frontShare, 1.0, 1.0e-12, "front drive (Suspension Indexes [0])") { bad = bad + 1 }
+    # 9. Linkage kinematics at the design pose. Plausible ranges for a passenger car; the values go
+    # to docs/real-car.md.
+    let mf: KinMetrics = kinMetrics(caKin(0), 0.0, 0.0)
+    let mr: KinMetrics = kinMetrics(caKin(2), 0.0, 0.0)
+    println("front: camber toe caster kpi scrub trail rcHeight rcMigration motionRatio bumpSteer camberGain steerRatio antiDive")
+    println(mf.camber) println(mf.toe) println(mf.caster) println(mf.kpi) println(mf.scrub) println(mf.trail) println(mf.rcHeight)
+    println(mf.rcMigration) println(mf.motionRatio) println(mf.bumpSteer) println(mf.camberGain) println(mf.steerRatio) println(mf.antiDive)
+    println("rear: rcHeight rcMigration motionRatio bumpSteer camberGain antiSquat")
+    println(mr.rcHeight) println(mr.rcMigration) println(mr.motionRatio) println(mr.bumpSteer) println(mr.camberGain) println(mr.antiSquat)
+    if !near(mf.camber, 0.0, 1.0e-9, "design camber") { bad = bad + 1 }
+    if !near(mf.toe, 0.0, 1.0e-9, "design toe") { bad = bad + 1 }
+    if mf.kpi < 5.0 or mf.kpi > 15.0 { println("FAIL kpi range") bad = bad + 1 }
+    if mf.caster < 0.0 or mf.caster > 8.0 { println("FAIL caster range") bad = bad + 1 }
+    if mf.rcHeight < 0.0 or mf.rcHeight > 0.3 { println("FAIL roll centre range") bad = bad + 1 }
+    if mf.camberGain > -5.0 or mf.camberGain < -60.0 { println("FAIL camber gain range") bad = bad + 1 }
+    if mf.motionRatio < 0.3 or mf.motionRatio > 1.0 { println("FAIL motion ratio range") bad = bad + 1 }
+    if absd(mf.rcHeight - mr.rcHeight) > 0.01 { println("FAIL same linkage front and rear") bad = bad + 1 }
+    if absd(mf.bumpSteer) > 5.0 {
+        println("NOTE bump steer is large: the tie rod of the published linkage is not matched to the arms")
+    }
+    if bad > 0 {
+        println("FAILED checks:")
+        println(bad)
+        return 1
+    }
+    println("PASS asset params")
+    return 0
+}

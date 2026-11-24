@@ -1,0 +1,184 @@
+import vehicle.brakesys { BksParams, BksState, BksIn, BksOut, bksSaloon, bksInit, bksStep, bksEscDecision, BksEsc }
+import vehicle.vmath { absd }
+
+# Simple tire: mu(|k|) = sin(C atan(B |k|)), peak 1.0 at |k| = tan(pi / (2 C)) / B = 0.144.
+function tireMu(k: f64) -> f64 {
+    let a: f64 = absd(k)
+    return sin(1.5 * atan(12.0 * a))
+}
+
+struct Stop {
+    distance: f64,
+    time: f64,
+    meanSlip: f64,
+    slipMax: f64,
+    activeShare: f64
+}
+
+# Quarter car, one braked front wheel: m = 400 kg, I = 1.2 kg m^2, R = 0.315, Fz = m g.
+# Brakes from 27.78 m/s to 3 m/s.
+function brakeRun(abs: i32, dt: f64) -> Stop {
+    let p: BksParams = bksSaloon()
+    let m: f64 = 400.0
+    let fz: f64 = m * 9.80665
+    let r: f64 = 0.315
+    let inertia: f64 = 1.2
+    let mut v: f64 = 27.78
+    let mut w: f64 = v / r
+    let mut x: f64 = 0.0
+    let mut t: f64 = 0.0
+    let mut s: BksState = bksInit(p, 100.0)
+    let mut sumSlip: f64 = 0.0
+    let mut n: i32 = 0
+    let mut slipMax: f64 = 0.0
+    let mut active: i32 = 0
+    let mut steps: i32 = 0
+    while v > 3.0 and steps < 200000 {
+        let kap: f64 = (w * r - v) / v
+        let i: BksIn = BksIn {
+            pedal: 1.0, throttle: 0.0, frontShare: 0.0, speed: v, w0: w, w1: w, w2: w, w3: w,
+            k0: kap, k1: kap, k2: kap, k3: kap, yawRate: 0.0, steer: 0.0, ambient: 20.0, absOn: abs, tcsOn: 0, escOn: 0
+        }
+        let o: BksOut = bksStep(p, s, i, dt)
+        s = o.state
+        let tb: f64 = o.t0
+        let fx: f64 = tireMu(kap) * fz
+        # Wheel: tire torque spins it up while the car is faster, the brake removes spin.
+        let free: f64 = w + dt * (r * fx - tb) / inertia
+        if free < 0.0 {
+            w = 0.0
+        } else {
+            w = free
+        }
+        v = v - dt * fx / m
+        x = x + v * dt
+        t = t + dt
+        steps = steps + 1
+        if v > 5.0 and t > 0.3 {
+            sumSlip = sumSlip + (-kap)
+            n = n + 1
+            if -kap > slipMax {
+                slipMax = -kap
+            }
+            if o.absActive == 1 {
+                active = active + 1
+            }
+        }
+    }
+    return Stop { distance: x, time: t, meanSlip: sumSlip / (n as f64), slipMax: slipMax, activeShare: (active as f64) / (n as f64) }
+}
+
+# Driven wheel under traction control: a single driven wheel, drive torque ramps up beyond what
+# the tire can hold. Returns the peak slip ratio with and without TCS (engine cut) after 0.5 s.
+struct Spin {
+    peak: f64
+    final: f64
+}
+
+function spinRun(tcs: i32) -> Spin {
+    let p: BksParams = bksSaloon()
+    let m: f64 = 400.0
+    let fz: f64 = m * 9.80665
+    let r: f64 = 0.315
+    let inertia: f64 = 1.2
+    let dt: f64 = 0.0005
+    let mut v: f64 = 8.0
+    let mut w: f64 = v / r
+    let mut s: BksState = bksInit(p, 20.0)
+    let mut peak: f64 = 0.0
+    let mut cut: f64 = 0.0
+    let mut last: f64 = 0.0
+    for k in 0 to 6000 {
+        let kap: f64 = (w * r - v) / v
+        let i: BksIn = BksIn {
+            pedal: 0.0, throttle: 1.0, frontShare: 0.0, speed: v, w0: 0.0, w1: 0.0, w2: w, w3: w,
+            k0: 0.0, k1: 0.0, k2: kap, k3: kap, yawRate: 0.0, steer: 0.0, ambient: 20.0, absOn: 0, tcsOn: tcs, escOn: 0
+        }
+        let o: BksOut = bksStep(p, s, i, dt)
+        s = o.state
+        # Drive torque 2500 N m at the wheel (far above the tire limit mu Fz R = 1236 N m), reduced by the cut.
+        let td: f64 = 2500.0 * (1.0 - o.engineCut)
+        let fx: f64 = tireMu(kap) * fz
+        w = w + dt * (td - o.t2 - r * fx) / inertia
+        v = v + dt * fx / m
+        if kap > peak {
+            peak = kap
+        }
+        last = kap
+    }
+    return Spin { peak: peak, final: last }
+}
+
+function main() -> i32 {
+    let locked: Stop = brakeRun(0, 0.0005)
+    let abs1: Stop = brakeRun(1, 0.0005)
+    let abs2: Stop = brakeRun(1, 0.00025)
+    # Ideal: v0^2 - v1^2 over 2 mu_peak g with mu_peak = 1.0.
+    let ideal: f64 = (27.78 * 27.78 - 9.0) / (2.0 * 9.80665 * 1.0)
+    println("stopping distance to 3 m/s: locked wheel, ABS, ABS at half dt, ideal peak mu (m):")
+    println(locked.distance)
+    println(abs1.distance)
+    println(abs2.distance)
+    println(ideal)
+    println("ABS mean slip ratio, max slip, share of time active (target 0.12):")
+    println(abs1.meanSlip)
+    println(abs1.slipMax)
+    println(abs1.activeShare)
+    println("distance excess of ABS over ideal %, locked over ideal %:")
+    println(100.0 * (abs1.distance / ideal - 1.0))
+    println(100.0 * (locked.distance / ideal - 1.0))
+    if abs1.meanSlip < 0.06 or abs1.meanSlip > 0.16 or abs1.activeShare < 0.5 {
+        println("FAIL ABS slip regulation")
+        return 1
+    }
+    if abs1.distance > 1.06 * ideal or abs1.distance > 0.9 * locked.distance {
+        println("FAIL ABS distance")
+        return 2
+    }
+    if absd(abs1.distance - abs2.distance) / abs2.distance > 0.01 {
+        println("FAIL ABS step size")
+        return 3
+    }
+    # TCS.
+    let off: Spin = spinRun(0)
+    let on: Spin = spinRun(1)
+    println("TCS: peak slip ratio off, on; slip at 3 s off, on:")
+    println(off.peak)
+    println(on.peak)
+    println(off.final)
+    println(on.final)
+    if on.peak > 0.5 * off.peak or on.final > 0.25 {
+        println("FAIL TCS")
+        return 4
+    }
+    # ESC sign cases. Wheelbase 2.6, K 0.0023, v = 25 m/s, steer 0.03 rad:
+    # r_ref = 25 * 0.03 / (2.6 + 0.0023 * 625) = 0.1884 rad/s.
+    let left: f64 = 0.03
+    let rRef: f64 = 25.0 * left / (2.6 + 0.0023 * 625.0)
+    let p: BksParams = bksSaloon()
+    let a: BksEsc = bksEscDecision(p, 25.0, rRef + 0.15, left)
+    let b: BksEsc = bksEscDecision(p, 25.0, rRef - 0.15, left)
+    let c: BksEsc = bksEscDecision(p, 25.0, -rRef - 0.15, -left)
+    let d: BksEsc = bksEscDecision(p, 25.0, -rRef + 0.15, -left)
+    let e: BksEsc = bksEscDecision(p, 25.0, rRef + 0.02, left)
+    let f: BksEsc = bksEscDecision(p, 3.0, rRef + 0.5, left)
+    println("ESC wheels: left oversteer (1), left understeer (2), right oversteer (0), right understeer (3), deadband (-1), low speed (-1):")
+    println(a.wheel)
+    println(b.wheel)
+    println(c.wheel)
+    println(d.wheel)
+    println(e.wheel)
+    println(f.wheel)
+    println("ESC torque at 0.15 rad/s error (N m), expected 4000 * (0.15 - 0.05) = 400:")
+    println(a.torque)
+    if a.wheel != 1 or b.wheel != 2 or c.wheel != 0 or d.wheel != 3 or e.wheel != -1 or f.wheel != -1 {
+        println("FAIL ESC wheel choice")
+        return 5
+    }
+    if absd(a.torque - 400.0) > 1.0e-9 {
+        println("FAIL ESC torque")
+        return 6
+    }
+    println("PASS bks control")
+    return 0
+}

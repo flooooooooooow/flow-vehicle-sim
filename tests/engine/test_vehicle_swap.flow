@@ -1,0 +1,70 @@
+# The adapter swapped into the existing vehicle simulation. libraries/vehicle-sim/src/vehicle is not edited: the test
+# builds the combustion car from vehicle.presets, then replaces its torque map and engine
+# parameters with ones from the engine model (eng_map_table, eng_map_lin_friction) and runs 0 to
+# 100 km/h in the 3D vehicle model (vehicle.vehicle.vehicleStep) with both.
+import engine.eng_util { eng_alloc, eng_abs }
+import engine.eng_testkit { etk_check, etk_near, etk_finish }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_dyno { ENG_SPARK_KNOCK }
+import engine.eng_map { EngMap, EngLinFric, eng_map_build, eng_map_table, eng_map_lin_friction }
+import herbie.engine { MappedEngineParameters }
+import herbie.maps { Table2D, table2DValid }
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, vehicleStep, vehicleAtRest, forwardSpeed }
+import vehicle.presets { combustionCar, combustionDriveState }
+import vehicle.terrain { Terrain, terrainPlane }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+const TARGET: f64 = 27.77777777777778
+
+function zero_to_100(p: VehicleParams) -> f64 {
+    let t: Terrain = terrainPlane(20000.0, 0.0, 0.0, 0.0)
+    let mut s: VehicleState = vehicleAtRest(p, 0.0, 0.0, 0.0, t, combustionDriveState(p.drive), 20.0)
+    let hold: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.3, regen: 0.0, ambient: 20.0 }
+    for k in 0 to 500 {
+        s = vehicleStep(s, p, hold, t, 0.002).state
+    }
+    let go: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 1.0, brake: 0.0, regen: 0.0, ambient: 20.0 }
+    let mut k: i32 = 0
+    while forwardSpeed(s) < TARGET and k < 30000 {
+        s = vehicleStep(s, p, go, t, 0.002).state
+        k = k + 1
+    }
+    if k >= 30000 {
+        return 999.0
+    }
+    return (k as f64) * 0.002
+}
+
+function main() -> i32 {
+    let pr: EngParams = eng_params_skyactiv()
+    let rpm: ptr<f64> = eng_alloc(8)
+    rpm[0] = 1000.0
+    rpm[1] = 2000.0
+    rpm[2] = 3500.0
+    rpm[3] = 5000.0
+    rpm[4] = 6500.0
+    let thr: ptr<f64> = eng_alloc(8)
+    thr[0] = 0.0
+    thr[1] = 0.1
+    thr[2] = 0.3
+    thr[3] = 0.6
+    thr[4] = 1.0
+    let ivcs: ptr<f64> = eng_alloc(2)
+    ivcs[0] = -133.0
+    let m: EngMap = eng_map_build(pr, rpm, 5, thr, 5, ivcs, 1, ENG_SPARK_KNOCK)
+    let base: VehicleParams = combustionCar()
+    let t_base: f64 = zero_to_100(base)
+    let lf: EngLinFric = eng_map_lin_friction(pr)
+    let mut p: VehicleParams = combustionCar()
+    p.drive.torqueMap = eng_map_table(m)
+    p.drive.engine = MappedEngineParameters { crankInertia: base.drive.engine.crankInertia, viscousFriction: lf.c1, constantFrictionTorque: lf.c0, fuelLowerHeatingValue: 44.65e6, brakeThermalEfficiency: 0.33 }
+    etk_check("model map is a valid Table2D", table2DValid(p.drive.torqueMap))
+    let t_eng: f64 = zero_to_100(p)
+    printf("0 to 100 km/h in the 3D vehicle model: Herbie's map %.2f s, map from the engine model (2.0 L) %.2f s\n", t_base, t_eng)
+    etk_check("vehicle with the engine-model map reaches 100 km/h", t_eng < 60.0)
+    etk_check("the 2.0 L engine is slower than Herbie's larger map", t_eng > t_base)
+    return etk_finish()
+}

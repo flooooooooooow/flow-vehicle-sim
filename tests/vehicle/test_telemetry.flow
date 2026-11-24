@@ -1,0 +1,63 @@
+import vehicle.metrics.telemetry { TelRec, telOpen, telStep, telClose, telHeader, telColumns }
+import vehicle.metrics.laptimer { LapTimer, ltNew, ltUpdate }
+import vehicle.metrics.rig { rgInput }
+import vehicle.hifi { HvParams, HvState, HvInput, HvResult, hvStep }
+import vehicle.hifipreset { hpSaloon, hpAtSpeed }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.roadsurface { RoadSurface, rsfFlat }
+
+extern {
+    function strlen(s: string) -> i64
+}
+
+function commas(s: string) -> i32 {
+    let n: i32 = strlen(s) as i32
+    let b: ptr<u8> = s as ptr<u8>
+    let mut c: i32 = 0
+    for i in 0 to n {
+        if b[i] == (44 as u8) {
+            c = c + 1
+        }
+    }
+    return c
+}
+
+function main() -> i32 {
+    # Header and column count agree.
+    if commas(telHeader()) + 1 != telColumns() {
+        println("FAIL header columns")
+        return 1
+    }
+    let p: HvParams = hpSaloon(dtrCombustionSaloon(), false)
+    let road: RoadSurface = rsfFlat()
+    let mut s: HvState = hpAtSpeed(p, 0.0, 0.0, 0.0, 20.0, 4, 20.0)
+    let mut u: HvInput = rgInput()
+    u.throttle = 0.4
+    let mut rec: TelRec = telOpen("/tmp/vehicle_telemetry_test.csv", 50.0)
+    let mut lt: LapTimer = ltNew(500.0, 3)
+    let dt: f64 = 0.002
+    for i in 0 to 2500 {
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        lt = ltUpdate(lt, s.time, s.position.x)
+        telStep(&rec, s, r.diag, u, p, road, lt, dt)
+        s = r.state
+    }
+    let rows: i32 = telClose(&rec)
+    println("rows written (5 s at 50 Hz):")
+    println(rows)
+    if rows != 250 {
+        println("FAIL row count")
+        return 2
+    }
+    # Lap timer: 3 sectors of 500 m laps. Position after 5 s is about 110 m: still sector 0 of lap 0.
+    let t2: LapTimer = ltUpdate(ltUpdate(ltUpdate(ltNew(300.0, 3), 1.0, 90.0), 2.0, 130.0), 10.0, 310.0)
+    println(t2.lap)
+    println(t2.sector)
+    println(t2.lastLap)
+    if t2.lap != 1 or t2.sector != 0 or t2.lastLap < 9.99 or t2.lastLap > 10.01 {
+        println("FAIL lap timer")
+        return 3
+    }
+    println("PASS telemetry")
+    return 0
+}

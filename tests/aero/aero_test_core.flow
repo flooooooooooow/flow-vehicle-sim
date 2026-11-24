@@ -1,0 +1,29 @@
+import aero.aero_solvers { aero_lu_solve, aero_f64s, aero_check_rel, aero_check, aero_finish, aero_isa_density, aero_air_viscosity }
+
+function main() -> i32 {
+    # 3 x 3 system with known solution (1, 2, 3).
+    let a: ptr<f64> = aero_f64s(9)
+    let b: ptr<f64> = aero_f64s(3)
+    a[0] = 4.0
+    a[1] = 1.0
+    a[2] = 2.0
+    a[3] = 1.0
+    a[4] = 5.0
+    a[5] = 1.0
+    a[6] = 2.0
+    a[7] = 1.0
+    a[8] = 6.0
+    b[0] = 4.0 + 2.0 + 6.0
+    b[1] = 1.0 + 10.0 + 3.0
+    b[2] = 2.0 + 2.0 + 18.0
+    aero_check("lu status", aero_lu_solve(3, a, b) == 0)
+    aero_check_rel("lu x0", b[0], 1.0, 1.0e-10)
+    aero_check_rel("lu x1", b[1], 2.0, 1.0e-10)
+    aero_check_rel("lu x2", b[2], 3.0, 1.0e-10)
+    # ISA tables (ICAO Doc 7488): sea level 1.2250 kg/m3, 1000 m 1.1117 kg/m3.
+    aero_check_rel("isa density 0 m", aero_isa_density(0.0), 1.2250, 0.1)
+    aero_check_rel("isa density 1000 m", aero_isa_density(1000.0), 1.1117, 0.1)
+    # Air viscosity at 288.15 K is 1.789e-5 Pa s (ISA).
+    aero_check_rel("viscosity 288.15 K", aero_air_viscosity(288.15), 1.789e-5, 0.3)
+    return aero_finish()
+}

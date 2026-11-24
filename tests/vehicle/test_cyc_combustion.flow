@@ -1,0 +1,45 @@
+import vehicle.metrics.cycle { CycTable, CycResult, CycReference, cycSimplified, cycRun, cycReference, cycMaxAccel, cycDistance }
+import vehicle.hifipreset { hpSaloon }
+import vehicle.hifi { HvParams }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.vmath { absd }
+
+# Simplified four-phase cycle (NOT the WLTC, see vehicle.metrics.cycle) for the combustion car, 1800 s at 2 ms.
+function main() -> i32 {
+    let tab: CycTable = cycSimplified()
+    if cycMaxAccel(tab) > 1.5 {
+        println("FAIL cycle acceleration limit")
+        return 1
+    }
+    let p: HvParams = hpSaloon(dtrCombustionSaloon(), false)
+    let r: CycResult = cycRun(p, tab, 1800.0, 0.002)
+    let q: CycReference = cycReference(p, tab, 1800.0)
+    println("cycle distance m: table, reference integral, simulation:")
+    println(cycDistance(tab)) println(q.distance) println(r.distance)
+    println("speed tracking rms and max error m/s:")
+    println(r.trackingRms) println(r.maxError)
+    println("fuel L/100 km (indicative), Wh/km, SOC change:")
+    println(r.fuelLper100) println(r.whPerKm) println(r.socChange)
+    println("engine shaft energy MJ: simulation, road-load reference; battery MJ: simulation, reference:")
+    println(r.engineMechJ / 1.0e6) println(q.engineMechJ / 1.0e6) println(r.batteryJ / 1.0e6) println(q.batteryJ / 1.0e6)
+    if absd(r.distance / cycDistance(tab) - 1.0) > 0.01 {
+        println("FAIL distance")
+        return 2
+    }
+    if r.trackingRms > 0.3 {
+        println("FAIL tracking")
+        return 3
+    }
+    println("engine energy gap %:")
+    println((r.engineMechJ / q.engineMechJ - 1.0) * 100.0)
+    if absd(r.engineMechJ / q.engineMechJ - 1.0) > 0.12 {
+        println("FAIL engine energy against the road-load integral")
+        return 4
+    }
+    if r.fuelLper100 < 5.0 or r.fuelLper100 > 15.0 {
+        println("FAIL fuel use outside the plausible range")
+        return 5
+    }
+    println("PASS cyc_combustion")
+    return 0
+}

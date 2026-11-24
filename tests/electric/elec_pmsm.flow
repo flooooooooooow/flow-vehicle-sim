@@ -1,0 +1,212 @@
+# Permanent magnet machine in the dq frame.
+#   1  torque equals 1.5 p (psi_f iq + (Ld - Lq) id iq), checked against the flux linkage form and by hand
+#   2  MTPA operating point against the analytic optimum
+#        id = psi_f / (2 (Lq - Ld)) - sqrt(psi_f^2 / (4 (Lq - Ld)^2) + iq^2)   (Morimoto et al. 1990, Krause)
+#      and against a brute force scan over the current angle at fixed current magnitude
+#   3  voltage limit circle: steady state voltage magnitude never exceeds vdc / sqrt(3) in the solved operating point
+#   4  base speed from the closed form with R neglected: we_base = V / sqrt((Lq iq)^2 + (psi_f + Ld id)^2)
+#   5  field weakening: torque falls as 1 / speed in the constant power region
+#   6  saturation lowers the torque at the same current, nonsaturated limit recovered with isd = isq = 1e9
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import electric.pmsm { PmParams, PmEval, PmOp, PmLoss, pm_params_default, pm_torque, pm_eval, pm_solve, pm_max_torque, pm_losses, pm_psi_f, pm_r }
+
+extern {
+    function fabs(x: f64) -> f64
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+function test_torque() -> void {
+    let mut p: PmParams = pm_params_default()
+    let id: f64 = -120.0
+    let iq: f64 = 200.0
+    let hand: f64 = 1.5 * 4.0 * (0.08 * iq + (0.24e-3 - 0.55e-3) * id * iq)
+    tk_value("torque from the formula [N m]", hand)
+    tk_near("pm_torque equals 1.5 p (psi_f iq + (Ld - Lq) id iq)", pm_torque(&p, id, iq, 293.15), hand, 1.0e-9)
+    let e: PmEval = pm_eval(&p, id, iq, 1000.0, 293.15, 293.15)
+    tk_near("eval torque equals the flux linkage form", e.te, hand, 1.0e-9)
+    tk_check("reluctance torque adds when id is negative", hand > 1.5 * 4.0 * 0.08 * iq)
+    tk_near("zero current gives zero torque", pm_torque(&p, 0.0, 0.0, 293.15), 0.0, 1.0e-12)
+}
+
+function mtpa_id(p: ptr<PmParams>, iq: f64) -> f64 {
+    let psi: f64 = 0.08
+    let d: f64 = 2.0 * (p.lq - p.ld)
+    return psi / d - sqrt(psi * psi / (d * d) + iq * iq)
+}
+
+function test_mtpa() -> void {
+    let mut p: PmParams = pm_params_default()
+    let mut worst: f64 = 0.0
+    let torques: array<f64, 4> = [30.0, 90.0, 160.0, 230.0]
+    for k in 0 to 4 {
+        # low speed, large voltage so that the MTPA point is feasible
+        let op: PmOp = pm_solve(&p, torques[k], 20.0, 700.0, 293.15, 293.15)
+        let id_a: f64 = mtpa_id(&p, op.iq)
+        let d: f64 = fabs(op.id - id_a)
+        tk_value("MTPA torque request", torques[k])
+        tk_value("  solver id", op.id)
+        tk_value("  analytic id at the solver iq", id_a)
+        tk_value("  torque achieved", op.te)
+        if d > worst {
+            worst = d
+        }
+        tk_near("torque request met", op.te, torques[k], 1.0e-6 * torques[k] + 1.0e-6)
+        tk_check("no limit flag at low speed", op.limited == 0)
+    }
+    tk_value("worst id difference solver vs analytic [A]", worst)
+    tk_check("solver id within 0.5 A of the analytic MTPA locus", worst < 0.5)
+    # brute force: fixed current magnitude 250 A, scan the angle for the maximum torque
+    let mut tbest: f64 = 0.0
+    let mut bbest: f64 = 0.0
+    for k in 0 to 20001 {
+        let b: f64 = 1.5707963267948966 + 1.5707963267948966 * (k as f64) / 20000.0
+        let t: f64 = pm_torque(&p, 250.0 * cos(b), 250.0 * sin(b), 293.15)
+        if t > tbest {
+            tbest = t
+            bbest = b
+        }
+    }
+    let id_scan: f64 = 250.0 * cos(bbest)
+    let iq_scan: f64 = 250.0 * sin(bbest)
+    tk_value("brute force MTPA id at 250 A [A]", id_scan)
+    tk_value("analytic id at that iq [A]", mtpa_id(&p, iq_scan))
+    tk_near("brute force maximum torque point equals the analytic locus", id_scan, mtpa_id(&p, iq_scan), 0.05)
+    # Solver at the brute force torque uses the same current magnitude
+    let op2: PmOp = pm_solve(&p, tbest, 20.0, 700.0, 293.15, 293.15)
+    tk_near("solver current magnitude at the torque of the 250 A optimum", op2.iabs, 250.0, 0.05)
+}
+
+function test_voltage_and_base() -> void {
+    let mut p: PmParams = pm_params_default()
+    let vdc: f64 = 350.0
+    let vmax: f64 = vdc / 1.7320508075688772
+    let tm: f64 = 293.15
+    let tw: f64 = 293.15
+    let out: ptr<f64> = calloc(2, 8) as ptr<f64>
+    let tpk: f64 = pm_max_torque(&p, 20.0, vdc, tw, tm, out)
+    tk_value("peak torque at low speed [N m]", tpk)
+    tk_value("peak torque id [A]", out[0])
+    tk_value("peak torque iq [A]", out[1])
+    # analytic base speed at the peak torque point: V = sqrt((R id - we Lq iq)^2 + (R iq + we (psi + Ld id))^2) = vmax
+    # solved by bisection on the closed form with the machine equations written out here
+    let id: f64 = out[0]
+    let iq: f64 = out[1]
+    let r: f64 = pm_r(&p, tw)
+    let mut lo: f64 = 1.0
+    let mut hi: f64 = 5000.0
+    for k in 0 to 60 {
+        let mid: f64 = 0.5 * (lo + hi)
+        let vd: f64 = r * id - mid * p.lq * iq
+        let vq: f64 = r * iq + mid * (0.08 + p.ld * id)
+        if sqrt(vd * vd + vq * vq) > vmax {
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    let wb_an: f64 = lo / p.p
+    # Numerical check of the base speed. Below it the maximum torque is the MTPA peak and above it the
+    # voltage limit cuts the torque. Torque falls only slowly just above the base speed (the optimum
+    # moves along the current circle), so the test uses a speed 3 percent below and 15 percent above.
+    let t_below: f64 = pm_max_torque(&p, 0.97 * wb_an, vdc, tw, tm, out)
+    let t_above: f64 = pm_max_torque(&p, 1.15 * wb_an, vdc, tw, tm, out)
+    tk_value("analytic base speed [rpm]", wb_an * 9.549296585513721)
+    tk_value("torque at 0.97 x base over peak", t_below / tpk)
+    tk_value("torque at 1.15 x base over peak", t_above / tpk)
+    tk_near("torque at 0.97 x base equals the peak", t_below, tpk, 1.0e-3 * tpk)
+    tk_check("torque at 1.15 x base is cut by the voltage limit (below 99 percent of peak)", t_above < 0.99 * tpk)
+    let w_lo: f64 = wb_an
+    # voltage circle: every solved operating point at every speed stays inside it
+    let mut worst_v: f64 = 0.0
+    let mut ok: bool = true
+    for k in 0 to 12 {
+        let rpm: f64 = 500.0 + 1000.0 * (k as f64)
+        let wm: f64 = rpm / 9.549296585513721
+        let tmax: f64 = pm_max_torque(&p, wm, vdc, tw, tm, out)
+        let op: PmOp = pm_solve(&p, 0.8 * tmax, wm, vdc, tw, tm)
+        if op.vabs > vmax * (1.0 + 1.0e-9) {
+            ok = false
+        }
+        let ratio: f64 = op.vabs / vmax
+        if ratio > worst_v {
+            worst_v = ratio
+        }
+        if op.iabs > p.imax * (1.0 + 1.0e-9) {
+            ok = false
+        }
+    }
+    tk_value("largest voltage over limit among solved points", worst_v)
+    tk_check("voltage and current limits hold for 80 percent of the torque limit at 12 speeds", ok)
+    # constant power region: torque times speed is roughly flat from 2 x base to 3 x base
+    let w1: f64 = 2.0 * w_lo
+    let w2: f64 = 3.0 * w_lo
+    let p1: f64 = pm_max_torque(&p, w1, vdc, tw, tm, out) * w1
+    let p2: f64 = pm_max_torque(&p, w2, vdc, tw, tm, out) * w2
+    tk_value("power at 2 x base [kW]", p1 / 1000.0)
+    tk_value("power at 3 x base [kW]", p2 / 1000.0)
+    tk_check("power in the field weakening region is within 15 percent between 2 and 3 x base", fabs(p1 - p2) < 0.15 * p1)
+    tk_check("torque falls with speed past the base speed", pm_max_torque(&p, w2, vdc, tw, tm, out) < pm_max_torque(&p, w1, vdc, tw, tm, out))
+}
+
+function test_saturation() -> void {
+    let mut lin: PmParams = pm_params_default()
+    let mut sat: PmParams = pm_params_default()
+    sat.isd = 600.0
+    sat.isq = 500.0
+    let t_lin: f64 = pm_torque(&lin, -150.0, 300.0, 293.15)
+    let t_sat: f64 = pm_torque(&sat, -150.0, 300.0, 293.15)
+    tk_value("linear torque at (-150, 300) A [N m]", t_lin)
+    tk_value("saturated torque [N m]", t_sat)
+    tk_check("q axis saturation lowers the torque", t_sat < t_lin)
+    let mut near: PmParams = pm_params_default()
+    near.isd = 1.0e9
+    near.isq = 1.0e9
+    tk_near("isd = isq = 1e9 recovers the linear machine", pm_torque(&near, -150.0, 300.0, 293.15), 1.5 * 4.0 * (0.08 * 300.0 + (0.24e-3 - 0.55e-3) * (-150.0) * 300.0), 1.0e-6)
+    let op: PmOp = pm_solve(&sat, 150.0, 100.0, 700.0, 293.15, 293.15)
+    tk_near("saturated solver reaches the torque", op.te, 150.0, 1.0e-4)
+    let op_lin: PmOp = pm_solve(&lin, 150.0, 100.0, 700.0, 293.15, 293.15)
+    tk_check("saturated machine needs more current for the same torque", op.iabs > op_lin.iabs)
+}
+
+# Regression: a small torque request at high speed, where the back EMF exceeds the voltage limit, has a feasible window of
+# current angles narrower than a uniform scan step. An earlier version fell back to the maximum torque point there
+# and reported 116 kW of DC power for a request of -1.25 N m (found in the cold drive cycle).
+function test_small_torque_high_speed() -> void {
+    let mut p: PmParams = pm_params_default()
+    let mut ok: bool = true
+    let mut worst_p: f64 = 0.0
+    let mut worst_t: f64 = 0.0
+    let speeds: array<f64, 4> = [6000.0, 8000.0, 10000.0, 12000.0]
+    let torques: array<f64, 6> = [-5.0, -1.25, -0.2, 0.2, 1.25, 5.0]
+    for a in 0 to 4 {
+        for b in 0 to 6 {
+            let wm: f64 = speeds[a] / 9.549296585513721
+            let op: PmOp = pm_solve(&p, torques[b], wm, 350.0, 363.15, 363.15)
+            let l: PmLoss = pm_losses(&p, op, wm, 363.15, 363.15)
+            let dt: f64 = fabs(op.te - torques[b])
+            if dt > worst_t {
+                worst_t = dt
+            }
+            if fabs(l.pac) > worst_p {
+                worst_p = fabs(l.pac)
+            }
+            if op.limited == 1 {
+                ok = false
+            }
+        }
+    }
+    tk_value("small torque at high speed: worst torque error [N m]", worst_t)
+    tk_value("small torque at high speed: largest machine electrical power [kW]", worst_p / 1000.0)
+    tk_check("no limit flag for small torques at 6000 to 12000 rpm", ok)
+    tk_check("torque error under 0.01 N m", worst_t < 0.01)
+    tk_check("machine electrical power under 20 kW (iron, copper and the 5 N m torque at speed)", worst_p < 20000.0)
+}
+
+function main() -> i32 {
+    test_small_torque_high_speed()
+    test_torque()
+    test_mtpa()
+    test_voltage_and_base()
+    test_saturation()
+    return tk_finish()
+}

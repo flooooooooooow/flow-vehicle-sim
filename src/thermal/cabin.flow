@@ -1,0 +1,164 @@
+# @module thermal.cabin
+# Cabin air thermal model and HVAC auxiliary power. Prefix cb_ and Cb.
+#
+# Nodes: cabin air, interior mass (seats, trim, dash). Boundary: outside air.
+#   air to interior film conductance, shell conductance UA from air to outside air (lumped glass
+#   and body panels), ventilation as an advective link from outside air to the cabin (fresh air
+#   fraction of the blower flow, recirculation fraction returns cabin air).
+#   Sources: solar load tau * A_glass * G absorbed (share on interior and share on air), occupants.
+# Parameters are assumptions typical of a compact car: air volume 3.0 m^3 (rho 1.2, cp 1005),
+# interior mass 60 kg at 1500 J/(kg K), shell UA 60 W/K at rest (the value rises with vehicle speed
+# through the outer film), 100 W sensible per occupant (ASHRAE Fundamentals gives about 75 W
+# sensible for seated light activity, 100 W is used as a round number).
+#
+# HVAC. Cooling: the evaporator removes q_cool (W) from the cabin air, limited to qCoolMax. The
+# compressor electrical power is q_cool / COP with
+#   COP = eta_c T_e / (T_c - T_e)   (Carnot COP of a refrigeration cycle between evaporating
+#                                    temperature T_e and condensing temperature T_c, times a cycle
+#                                    efficiency eta_c = 0.35; assumption, real mobile A/C systems run
+#                                    near COP 1.5 to 3). T_e = 278.15 K, T_c = ambient + 15 K.
+# Heating: a resistive (PTC) heater, power = heat, or heat delivered by the engine heater core
+# (thermal.engcool) which draws no electrical power beyond the blower. A heat pump mode with a fixed
+# heating COP is available.
+# Blower power follows the fan laws, P = P_max (mdot / mdot_max)^3.
+# Controller: proportional demand q = kp (T_cabin - T_set), clamped to the capacity.
+
+import thermal.tnet { TnNet, tn_new, tn_free, tn_node, tn_boundary, tn_link, tn_advection, tn_set_g, tn_set_source, tn_set_temp, tn_temp, tn_step, tn_boundary_out }
+import thermal.tcorr { tc_clamp, tc_max, tc_min, tc_air_cp }
+
+export struct CbParams {
+    cAir: f64,
+    cInterior: f64,
+    gAirInterior: f64,
+    uaShell: f64,
+    uaShellSpeed: f64,
+    glassArea: f64,
+    solarTransmit: f64,
+    solarToInterior: f64,
+    occupants: f64,
+    occupantPower: f64,
+    qCoolMax: f64,
+    qHeatMax: f64,
+    kp: f64,
+    etaCycle: f64,
+    tEvap: f64,
+    condApproach: f64,
+    blowerMax: f64,
+    blowerPowerMax: f64,
+    freshFraction: f64,
+    heatPumpCop: f64
+}
+
+export struct CbInputs {
+    ambient: f64,
+    solar: f64,
+    speed: f64,
+    setPoint: f64,
+    mode: i32,
+    heaterCoreHeat: f64
+}
+
+export struct CbOutputs {
+    qCool: f64,
+    qHeat: f64,
+    compressorPower: f64,
+    blowerPower: f64,
+    heaterPower: f64,
+    auxPower: f64
+}
+
+export struct CbState {
+    net: TnNet,
+    air: i32,
+    interior: i32,
+    outside: i32,
+    lShell: i32,
+    lVent: i32,
+    lInt: i32
+}
+
+# mode: 0 off, 1 automatic cooling and electric (PTC) heating, 2 automatic cooling and heat pump
+# heating, 3 automatic cooling and engine heater core (heat from heaterCoreHeat, no PTC).
+export function cb_params_default() -> CbParams {
+    return CbParams {
+        cAir: 3.0 * 1.2 * 1005.0, cInterior: 60.0 * 1500.0, gAirInterior: 80.0,
+        uaShell: 60.0, uaShellSpeed: 1.0, glassArea: 3.5, solarTransmit: 0.5, solarToInterior: 0.7,
+        occupants: 1.0, occupantPower: 100.0,
+        qCoolMax: 4500.0, qHeatMax: 5000.0, kp: 2500.0,
+        etaCycle: 0.35, tEvap: 278.15, condApproach: 15.0,
+        blowerMax: 0.12, blowerPowerMax: 250.0, freshFraction: 0.3, heatPumpCop: 2.0
+    }
+}
+
+export function cb_new(p: ptr<CbParams>, t0: f64) -> CbState {
+    let mut net: TnNet = tn_new(3, 4)
+    let air: i32 = tn_node(&net, t0, p.cAir)
+    let interior: i32 = tn_node(&net, t0, p.cInterior)
+    let outside: i32 = tn_boundary(&net, t0)
+    let l_int: i32 = tn_link(&net, air, interior, p.gAirInterior)
+    let l_shell: i32 = tn_link(&net, air, outside, p.uaShell)
+    let l_vent: i32 = tn_advection(&net, outside, air, 0.0)
+    return CbState { net: net, air: air, interior: interior, outside: outside, lShell: l_shell, lVent: l_vent, lInt: l_int }
+}
+
+export function cb_free(s: ptr<CbState>) -> void {
+    tn_free(&s.net)
+}
+
+export function cb_air_temp(s: ptr<CbState>) -> f64 {
+    return tn_temp(&s.net, s.air)
+}
+
+export function cb_interior_temp(s: ptr<CbState>) -> f64 {
+    return tn_temp(&s.net, s.interior)
+}
+
+export function cb_cop(p: ptr<CbParams>, ambient: f64) -> f64 {
+    let tc: f64 = ambient + p.condApproach
+    return tc_clamp(p.etaCycle * p.tEvap / (tc - p.tEvap), 1.0, 5.0)
+}
+
+# Advance the cabin by dt [s] and return the HVAC demand and the electrical auxiliary power [W].
+export function cb_step(s: ptr<CbState>, p: ptr<CbParams>, inp: CbInputs, dt: f64) -> CbOutputs {
+    let net: ptr<TnNet> = &s.net
+    let t: f64 = tn_temp(net, s.air)
+    let mut q_cool: f64 = 0.0
+    let mut q_heat: f64 = 0.0
+    let mut p_comp: f64 = 0.0
+    let mut p_ptc: f64 = 0.0
+    let mut blower: f64 = 0.0
+    if inp.mode > 0 {
+        let err: f64 = t - inp.setPoint
+        if err > 0.0 {
+            q_cool = tc_min(p.kp * err, p.qCoolMax)
+            p_comp = q_cool / cb_cop(p, inp.ambient)
+            blower = p.blowerMax * tc_clamp(q_cool / p.qCoolMax + 0.25, 0.25, 1.0)
+        } else {
+            let demand: f64 = tc_min(-p.kp * err, p.qHeatMax)
+            if inp.mode == 1 {
+                q_heat = demand
+                p_ptc = demand
+            }
+            if inp.mode == 2 {
+                q_heat = demand
+                p_ptc = demand / p.heatPumpCop
+            }
+            if inp.mode == 3 {
+                q_heat = tc_min(inp.heaterCoreHeat, demand)
+            }
+            blower = p.blowerMax * tc_clamp(demand / p.qHeatMax + 0.25, 0.25, 1.0)
+        }
+    }
+    let p_blow: f64 = p.blowerPowerMax * (blower / p.blowerMax) * (blower / p.blowerMax) * (blower / p.blowerMax)
+    tn_set_temp(net, s.outside, inp.ambient)
+    tn_set_g(net, s.lShell, p.uaShell + p.uaShellSpeed * tc_max(inp.speed, 0.0))
+    tn_set_g(net, s.lVent, p.freshFraction * blower * tc_air_cp())
+    let solar: f64 = p.solarTransmit * p.glassArea * inp.solar
+    tn_set_source(net, s.interior, p.solarToInterior * solar)
+    tn_set_source(net, s.air, (1.0 - p.solarToInterior) * solar + p.occupants * p.occupantPower - q_cool + q_heat)
+    tn_step(net, dt)
+    return CbOutputs {
+        qCool: q_cool, qHeat: q_heat, compressorPower: p_comp, blowerPower: p_blow, heaterPower: p_ptc,
+        auxPower: p_comp + p_blow + p_ptc
+    }
+}

@@ -1,0 +1,45 @@
+# Viscous correlations against published values.
+import aero.aero_solvers { aero_pi, aero_check_rel, aero_check_range, aero_check, aero_finish, aero_line, aero_num, aero_f64s }
+import aero.aero_solvers { aero_cf_laminar, aero_cf_turbulent, aero_cf_mixed, aero_ff_body, aero_ff_wing, aero_stratford }
+
+function main() -> i32 {
+    aero_line("== Flat plate skin friction")
+    # Blasius at Re = 1e5: Cf = 1.328 / sqrt(1e5) = 0.004199.
+    aero_check_rel("laminar Cf at Re 1e5 (1.328/sqrt Re)", aero_cf_laminar(1.0e5), 0.004199, 0.05)
+    # Prandtl-Schlichting at Re = 1e7: 0.00300 (Schlichting and Gersten, tabulated to three digits).
+    aero_check_rel("turbulent Cf at Re 1e7", aero_cf_turbulent(1.0e7), 0.00300, 0.5)
+    # Mixed value for Re_crit = 5e5 at Re 1e7: 0.00300 - 1700/1e7 = 0.00283.
+    aero_check_rel("mixed Cf at Re 1e7, Re_crit 5e5", aero_cf_mixed(1.0e7, 5.0e5), 0.00283, 0.5)
+    # Turbulent friction exceeds laminar at moderate Re and falls with Re.
+    aero_check("Cf falls with Re", aero_cf_turbulent(1.0e7) < aero_cf_turbulent(1.0e6))
+    aero_line("== Form factors")
+    # Hoerner: fineness 4 body, FF = 1 + 1.5/8 + 7/64 = 1.2969.
+    aero_check_rel("body form factor l/d 4", aero_ff_body(4.0), 1.296875, 0.01)
+    aero_check_rel("wing form factor t/c 0.12", aero_ff_wing(0.12), 1.0 + 0.24 + 60.0 * 0.12 * 0.12 * 0.12 * 0.12, 0.01)
+    aero_line("== Stratford separation: synthetic Cp distributions")
+    # Gentle recovery: Cp rises from -0.6 to -0.1 over 2 m, so Cp* stays below 0.4.
+    let n: i32 = 40
+    let xs: ptr<f64> = aero_f64s(n)
+    let cps: ptr<f64> = aero_f64s(n)
+    for i in 0 to n {
+        xs[i] = 0.05 * ((i + 1) as f64)
+        cps[i] = -0.6 + 0.5 * (xs[i] / 2.0)
+    }
+    aero_check("mild recovery stays attached", aero_stratford(xs, cps, n, 1.2, 30.0, 1.8e-5) == n)
+    # Steep recovery from -0.6 to +0.6 over 0.3 m. Separation expected.
+    for i in 0 to n {
+        let x: f64 = xs[i]
+        let mut c: f64 = -0.6
+        if x > 1.0 {
+            c = -0.6 + 1.2 * (x - 1.0) / 0.3
+            if c > 0.6 {
+                c = 0.6
+            }
+        }
+        cps[i] = c
+    }
+    let sep: i32 = aero_stratford(xs, cps, n, 1.2, 30.0, 1.8e-5)
+    aero_num("steep recovery: separation index", sep as f64)
+    aero_check("steep recovery separates after the recovery starts", sep < n and xs[sep] > 1.0)
+    return aero_finish()
+}

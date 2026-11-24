@@ -1,0 +1,62 @@
+# @module vehicle.metrics.lapdriver
+# Path-following driver for vehicle.hifi on the generated track of vehicle.track: pure pursuit on the
+# steering (the bicycle-equivalent road wheel angle is turned into a steering wheel angle through the
+# rack ratio and the steering gain of the front linkage) and herbie.control PID on speed, with the speed
+# target from the path speed profile (slowest value over the next 1.2 s). The track elevation is not
+# used: the hifi road is flat.
+# Names carry an lpd prefix.
+
+import herbie.control { PIDState }
+import vehicle.vmath { Vec3d, vec, vnorm, qrotate, vdot, clampd, maxd, mind }
+import vehicle.driver { Path, Pursuit, PedalResult, speedController, speedPidInit, speedPidParams, pathNearest, purePursuit }
+import vehicle.hifi { HvParams, HvState, HvInput }
+import vehicle.metrics.rig { rgInput, rgWheelFromRoad, rgSpeed }
+
+export struct LpdDriver {
+    pid: PIDState,
+    nearest: i32,
+    targetSpeed: f64,
+    crossTrack: f64,
+    progress: f64,
+    steerWheel: f64
+}
+
+export function lpdInit(path: Path, x: f64, z: f64) -> LpdDriver {
+    return LpdDriver { pid: speedPidInit(), nearest: pathNearest(path, x, z, 0, path.count), targetSpeed: 0.0, crossTrack: 0.0, progress: 0.0, steerWheel: 0.0 }
+}
+
+export struct LpdResult {
+    driver: LpdDriver,
+    input: HvInput
+}
+
+# One control step. lapsDone counts the laps already completed so progress keeps growing.
+export function lpdStep(d: LpdDriver, s: HvState, p: HvParams, path: Path, speedScale: f64, lapsDone: i32, dt: f64) -> LpdResult {
+    let fwd: Vec3d = qrotate(s.orientation, vec(1.0, 0.0, 0.0))
+    let heading: Vec3d = vnorm(vec(fwd.x, 0.0, fwd.z))
+    let speed: f64 = rgSpeed(s)
+    let near: i32 = pathNearest(path, s.position.x, s.position.z, d.nearest, 12)
+    let pp: Pursuit = purePursuit(path, s.position.x, s.position.z, heading, speed, p.wheelbase, near, 5.0, 0.45)
+    let ahead: i32 = (maxd(speed, 3.0) * 1.2 / path.spacing) as i32 + 1
+    let mut target: f64 = path.speed[near]
+    for k in 1 to ahead + 1 {
+        let i: i32 = (near + k) % path.count
+        if path.speed[i] < target {
+            target = path.speed[i]
+        }
+    }
+    target = target * speedScale
+    let pr: PedalResult = speedController(d.pid, speedPidParams(), target, speed, dt)
+    let mut u: HvInput = rgInput()
+    u.steerWheel = rgWheelFromRoad(p, pp.steer)
+    u.steerWheelRate = 0.0
+    u.throttle = pr.pedals.throttle
+    u.brake = mind(pr.pedals.brake, 0.6)
+    u.absOn = 1
+    u.tcsOn = 1
+    let prog: f64 = ((lapsDone as f64) * (path.count as f64) + (near as f64)) * path.spacing
+    return LpdResult {
+        driver: LpdDriver { pid: pr.state, nearest: near, targetSpeed: target, crossTrack: pp.crossTrack, progress: prog, steerWheel: u.steerWheel },
+        input: u
+    }
+}

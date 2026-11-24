@@ -1,0 +1,256 @@
+# @module electric.cell
+# Equivalent circuit cell with two RC branches, SOC and temperature dependence, optional
+# hysteresis and Bernardi heat generation. Prefix cell_ and Cell.
+#
+# Circuit (Plett, Battery Management Systems vol 1, chapters 2 and 3):
+#   V = U(z, T) - I R0 - v1 - v2 + h        I > 0 is discharge
+#   dz/dt = -I / (3600 Q)                   z is the state of charge, Q in Ah
+#   dv_k/dt = -v_k / tau_k + I R_k / tau_k  tau_k = R_k C_k, k = 1, 2  (exact update for constant I)
+#   U(z, T) = U25(z) + (T - 298.15) dU/dT(z)
+# Resistances: R(z, T) = R25(z) exp((Ea / Rg)(1 / T - 1 / 298.15)), Arrhenius (Plett vol 1 section 2.?;
+# Ea and the SOC tables are assumptions).
+# Hysteresis (optional): one state model of Plett vol 1 section 3.? with h' = -|I gamma / (3600 Q)| (h - M sign(I)).
+# It is off when hystM = 0, which is the default.
+#
+# Heat generation. Bernardi, Pawlikowski and Newman, J. Electrochem. Soc. 132 (1985) 5: q = I (U - V) -
+# I T dU/dT. The first term is the irreversible heat and the second the entropic (reversible) heat.
+# In an equivalent circuit with RC branches the instantaneous I (U - V) also holds the power that
+# charges the capacitors, which is stored and not dissipated. cell_step reports the dissipated form
+#   q_irr = I^2 R0 + v1^2 / R1 + v2^2 / R2   (averaged exactly over the step)
+# which equals I (U - V) when the branches are at steady state.
+#
+# Parameters are assumptions for a 50 Ah NMC/graphite pouch cell. The OCV curve is a rounded
+# typical NMC curve, not a datasheet. The entropic coefficient is a rounded typical NMC magnitude
+# (about 0.1 mV/K) and its shape is an assumption.
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export struct CellParams {
+    q: f64,
+    n: i32,
+    sg: ptr<f64>,
+    ocv: ptr<f64>,
+    dudt: ptr<f64>,
+    r0: ptr<f64>,
+    r1: ptr<f64>,
+    tau1: ptr<f64>,
+    r2: ptr<f64>,
+    tau2: ptr<f64>,
+    eaR0: f64,
+    eaR1: f64,
+    mass: f64,
+    cp: f64,
+    hystM: f64,
+    hystGamma: f64,
+    vMin: f64,
+    vMax: f64,
+    iMaxDis: f64,
+    iMaxChg: f64
+}
+
+export struct CellState {
+    soc: f64,
+    v1: f64,
+    v2: f64,
+    h: f64,
+    t: f64
+}
+
+export struct CellOut {
+    v: f64,
+    u: f64,
+    qIrr: f64,
+    qRev: f64,
+    p1: f64,
+    p2: f64
+}
+
+function cell_fill(dst: ptr<f64>, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, i: f64, j: f64, k: f64, l: f64) -> void {
+    dst[0] = a
+    dst[1] = b
+    dst[2] = c
+    dst[3] = d
+    dst[4] = e
+    dst[5] = f
+    dst[6] = g
+    dst[7] = h
+    dst[8] = i
+    dst[9] = j
+    dst[10] = k
+    dst[11] = l
+}
+
+export function cell_params_nmc50() -> CellParams {
+    let n: i32 = 12
+    let sg: ptr<f64> = calloc(12, 8) as ptr<f64>
+    let ocv: ptr<f64> = calloc(12, 8) as ptr<f64>
+    let dudt: ptr<f64> = calloc(12, 8) as ptr<f64>
+    let r0: ptr<f64> = calloc(12, 8) as ptr<f64>
+    let r1: ptr<f64> = calloc(12, 8) as ptr<f64>
+    let tau1: ptr<f64> = calloc(12, 8) as ptr<f64>
+    let r2: ptr<f64> = calloc(12, 8) as ptr<f64>
+    let tau2: ptr<f64> = calloc(12, 8) as ptr<f64>
+    cell_fill(sg, 0.0, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00)
+    cell_fill(ocv, 3.00, 3.35, 3.48, 3.60, 3.66, 3.72, 3.80, 3.90, 4.00, 4.08, 4.14, 4.20)
+    cell_fill(dudt, 2.0e-4, 1.5e-4, 1.0e-4, 5.0e-5, 0.0, -5.0e-5, -1.0e-4, -5.0e-5, 0.0, 5.0e-5, 1.0e-4, 1.5e-4)
+    cell_fill(r0, 2.2e-3, 1.6e-3, 1.3e-3, 1.1e-3, 1.0e-3, 0.95e-3, 0.9e-3, 0.9e-3, 0.92e-3, 0.95e-3, 1.0e-3, 1.05e-3)
+    cell_fill(r1, 0.9e-3, 0.7e-3, 0.6e-3, 0.5e-3, 0.45e-3, 0.4e-3, 0.4e-3, 0.4e-3, 0.4e-3, 0.42e-3, 0.45e-3, 0.5e-3)
+    cell_fill(tau1, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0)
+    cell_fill(r2, 1.2e-3, 0.9e-3, 0.8e-3, 0.7e-3, 0.65e-3, 0.6e-3, 0.6e-3, 0.6e-3, 0.6e-3, 0.62e-3, 0.65e-3, 0.7e-3)
+    cell_fill(tau2, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0)
+    return CellParams {
+        q: 50.0, n: n, sg: sg, ocv: ocv, dudt: dudt, r0: r0, r1: r1, tau1: tau1, r2: r2, tau2: tau2,
+        eaR0: 17000.0, eaR1: 25000.0, mass: 0.85, cp: 1000.0,
+        hystM: 0.0, hystGamma: 100.0, vMin: 2.8, vMax: 4.2, iMaxDis: 150.0, iMaxChg: 100.0
+    }
+}
+
+# Piecewise linear table lookup, clamped at the ends.
+export function cell_interp(sg: ptr<f64>, tab: ptr<f64>, n: i32, x: f64) -> f64 {
+    if x <= sg[0] {
+        return tab[0]
+    }
+    if x >= sg[n - 1] {
+        return tab[n - 1]
+    }
+    let mut i: i32 = 0
+    while x > sg[i + 1] {
+        i = i + 1
+    }
+    let f: f64 = (x - sg[i]) / (sg[i + 1] - sg[i])
+    return tab[i] + f * (tab[i + 1] - tab[i])
+}
+
+# Slope of the table at x (piecewise constant).
+export function cell_slope(sg: ptr<f64>, tab: ptr<f64>, n: i32, x: f64) -> f64 {
+    let mut i: i32 = 0
+    if x >= sg[n - 1] {
+        i = n - 2
+    } elif x > sg[0] {
+        while x > sg[i + 1] {
+            i = i + 1
+        }
+    }
+    return (tab[i + 1] - tab[i]) / (sg[i + 1] - sg[i])
+}
+
+export function cell_ocv(p: ptr<CellParams>, soc: f64, t: f64) -> f64 {
+    return cell_interp(p.sg, p.ocv, p.n, soc) + (t - 298.15) * cell_interp(p.sg, p.dudt, p.n, soc)
+}
+
+export function cell_docv_dsoc(p: ptr<CellParams>, soc: f64, t: f64) -> f64 {
+    return cell_slope(p.sg, p.ocv, p.n, soc) + (t - 298.15) * cell_slope(p.sg, p.dudt, p.n, soc)
+}
+
+export function cell_dudt(p: ptr<CellParams>, soc: f64) -> f64 {
+    return cell_interp(p.sg, p.dudt, p.n, soc)
+}
+
+function cell_arrh(ea: f64, t: f64) -> f64 {
+    return exp(ea / 8.314462618 * (1.0 / t - 1.0 / 298.15))
+}
+
+export function cell_r0(p: ptr<CellParams>, soc: f64, t: f64) -> f64 {
+    return cell_interp(p.sg, p.r0, p.n, soc) * cell_arrh(p.eaR0, t)
+}
+
+export function cell_r1(p: ptr<CellParams>, soc: f64, t: f64) -> f64 {
+    return cell_interp(p.sg, p.r1, p.n, soc) * cell_arrh(p.eaR1, t)
+}
+
+export function cell_r2(p: ptr<CellParams>, soc: f64, t: f64) -> f64 {
+    return cell_interp(p.sg, p.r2, p.n, soc) * cell_arrh(p.eaR1, t)
+}
+
+export function cell_tau1(p: ptr<CellParams>, soc: f64) -> f64 {
+    return cell_interp(p.sg, p.tau1, p.n, soc)
+}
+
+export function cell_tau2(p: ptr<CellParams>, soc: f64) -> f64 {
+    return cell_interp(p.sg, p.tau2, p.n, soc)
+}
+
+export function cell_state(soc: f64, t: f64) -> CellState {
+    return CellState { soc: soc, v1: 0.0, v2: 0.0, h: 0.0, t: t }
+}
+
+# Terminal voltage for the present state and current (no state change).
+export function cell_voltage(p: ptr<CellParams>, s: CellState, i: f64, r_scale: f64) -> f64 {
+    return cell_ocv(p, s.soc, s.t) - i * cell_r0(p, s.soc, s.t) * r_scale - s.v1 - s.v2 + s.h
+}
+
+# Exact integral over dt of v^2 / R for v(t) = a + b exp(-t / tau), a = I R, b = v0 - a.
+function cell_branch_heat(r: f64, tau: f64, i: f64, v0: f64, dt: f64) -> f64 {
+    let a: f64 = i * r
+    let b: f64 = v0 - a
+    let e1: f64 = 1.0 - exp(-dt / tau)
+    let e2: f64 = 1.0 - exp(-2.0 * dt / tau)
+    return (a * a * dt + 2.0 * a * b * tau * e1 + b * b * tau * 0.5 * e2) / r
+}
+
+# Advance one cell by dt under constant current i [A], discharge positive. cap_scale multiplies the
+# capacity, r_scale all resistances (cell to cell variation and ageing). Returns the voltage averaged
+# over the step and the heat powers averaged over the step.
+export function cell_step(p: ptr<CellParams>, s: ptr<CellState>, i: f64, dt: f64, cap_scale: f64, r_scale: f64) -> CellOut {
+    let z0: f64 = s.soc
+    let q: f64 = 3600.0 * p.q * cap_scale
+    let z1: f64 = z0 - i * dt / q
+    let zm: f64 = 0.5 * (z0 + z1)
+    let t: f64 = s.t
+    let r0: f64 = cell_r0(p, zm, t) * r_scale
+    let r1: f64 = cell_r1(p, zm, t) * r_scale
+    let r2: f64 = cell_r2(p, zm, t) * r_scale
+    let t1: f64 = cell_tau1(p, zm)
+    let t2: f64 = cell_tau2(p, zm)
+    let e1: f64 = exp(-dt / t1)
+    let e2: f64 = exp(-dt / t2)
+    let v1_0: f64 = s.v1
+    let v2_0: f64 = s.v2
+    let a1: f64 = i * r1
+    let a2: f64 = i * r2
+    # step averages of the branch voltages
+    let v1_avg: f64 = a1 + (v1_0 - a1) * t1 * (1.0 - e1) / dt
+    let v2_avg: f64 = a2 + (v2_0 - a2) * t2 * (1.0 - e2) / dt
+    let h0: f64 = s.h
+    let mut h1: f64 = h0
+    if p.hystM > 0.0 {
+        let sg: f64 = 1.0
+        let mut dir: f64 = 0.0
+        if i > 0.0 {
+            dir = 1.0
+        }
+        if i < 0.0 {
+            dir = -1.0
+        }
+        let k: f64 = exp(-abs_f(i * p.hystGamma * dt / q))
+        h1 = k * h0 - (1.0 - k) * p.hystM * dir
+    }
+    let u: f64 = cell_ocv(p, zm, t)
+    let h_avg: f64 = 0.5 * (h0 + h1)
+    let v: f64 = u - i * r0 - v1_avg - v2_avg + h_avg
+    let p1: f64 = cell_branch_heat(r1, t1, i, v1_0, dt) / dt
+    let p2: f64 = cell_branch_heat(r2, t2, i, v2_0, dt) / dt
+    let q_irr: f64 = i * i * r0 + p1 + p2
+    let q_rev: f64 = -i * t * cell_dudt(p, zm)
+    s.soc = z1
+    s.v1 = v1_0 * e1 + a1 * (1.0 - e1)
+    s.v2 = v2_0 * e2 + a2 * (1.0 - e2)
+    s.h = h1
+    return CellOut { v: v, u: u, qIrr: q_irr, qRev: q_rev, p1: p1, p2: p2 }
+}
+
+function abs_f(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+# Energy stored in the two RC capacitors [J]: 1/2 C v^2 with C = tau / R.
+export function cell_rc_energy(p: ptr<CellParams>, s: CellState, r_scale: f64) -> f64 {
+    let r1: f64 = cell_r1(p, s.soc, s.t) * r_scale
+    let r2: f64 = cell_r2(p, s.soc, s.t) * r_scale
+    return 0.5 * cell_tau1(p, s.soc) / r1 * s.v1 * s.v1 + 0.5 * cell_tau2(p, s.soc) / r2 * s.v2 * s.v2
+}

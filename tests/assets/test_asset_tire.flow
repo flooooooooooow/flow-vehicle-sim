@@ -1,0 +1,58 @@
+# Conversion test for the tire: the MF 6.2 set built from the PAC2002 .tir file of the Chrono Audi
+# against the PAC2002 equations evaluated directly on the .tir coefficients (tools/gen_tire_reference.py).
+import "asset_tire_ref.flow"
+import vehicle.params.chronoaudi { caTire }
+import vehicle.tiremodel { TmParams }
+import vehicle.mf62 { MfForces, mfSteady }
+import vehicle.vmath { absd }
+
+function main() -> i32 {
+    let t: TmParams = caTire()
+    let n: i32 = atrCount()
+    let rows: ptr<f64> = atrRows()
+    let mut worstX0: f64 = 0.0
+    let mut worstY0: f64 = 0.0
+    let mut worstY5: f64 = 0.0
+    let mut peakX: f64 = 0.0
+    let mut peakY: f64 = 0.0
+    for i in 0 to n {
+        let kind: f64 = rows[5 * i]
+        let fz: f64 = rows[5 * i + 1]
+        let gamma: f64 = rows[5 * i + 2]
+        let slip: f64 = rows[5 * i + 3]
+        let ref: f64 = rows[5 * i + 4]
+        let f: MfForces = if kind < 0.5 {
+            mfSteady(t.mf, slip, 0.0, gamma, fz, t.nomPressure, 20.0, t.scale)
+        } else {
+            mfSteady(t.mf, 0.0, slip, gamma, fz, t.nomPressure, 20.0, t.scale)
+        }
+        let got: f64 = if kind < 0.5 { f.fx0 } else { f.fy0 }
+        let err: f64 = absd(got - ref)
+        if kind < 0.5 {
+            if absd(ref) > peakX { peakX = absd(ref) }
+            if err > worstX0 { worstX0 = err }
+        } else {
+            if absd(ref) > peakY { peakY = absd(ref) }
+            if gamma < 0.001 {
+                if err > worstY0 { worstY0 = err }
+            } else {
+                if err > worstY5 { worstY5 = err }
+            }
+        }
+    }
+    println("rows:")
+    println(n)
+    println("Fx0 worst abs error N, peak N:")
+    println(worstX0)
+    println(peakX)
+    println("Fy0 zero camber worst abs error N, peak N:")
+    println(worstY0)
+    println(peakY)
+    println("Fy0 with camber 0.05 and 0.1 rad worst abs error N:")
+    println(worstY5)
+    if worstX0 > 0.01 * peakX { println("FAIL Fx0") return 1 }
+    if worstY0 > 0.01 * peakY { println("FAIL Fy0 zero camber") return 2 }
+    if worstY5 > 0.05 * peakY { println("FAIL Fy0 camber") return 3 }
+    println("PASS asset tire")
+    return 0
+}

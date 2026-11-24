@@ -1,0 +1,183 @@
+# Electric drive unit: efficiency map, losses, limits, derating, thermal network.
+#   1  the loss ledger of one operating point closes: P_dc = P_shaft + Pcu + Pfe + Pmech + Pinv
+#   2  efficiency map of the drive on a speed and torque grid: peak value and location, shape in torque and speed,
+#      motoring against regeneration
+#   3  torque limit curve: constant torque, then constant power, thermal derating
+#   4  regeneration limit follows the battery power limit
+#   5  motor thermal network: energy balance and steady state against a hand solution
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import electric.drive { ElParams, ElDrive, ElTherm, el_params_default, el_drive, el_torque_limit, el_regen_limit, el_derate, el_therm_new, el_therm_step, el_therm_free, el_winding_temp, el_magnet_temp, el_inverter_temp, el_heat_to_coolant, el_heat_to_ambient, el_therm_stored }
+
+extern {
+    function fabs(x: f64) -> f64
+}
+
+function test_ledger() -> void {
+    let mut p: ElParams = el_params_default()
+    let mut worst: f64 = 0.0
+    let mut k: i32 = 0
+    while k < 6 {
+        let rpm: f64 = 1000.0 + 2000.0 * (k as f64)
+        let wm: f64 = rpm / 9.549296585513721
+        let tlim: f64 = el_torque_limit(&p, wm, 350.0, 363.15, 363.15, 333.15)
+        for j in 0 to 2 {
+            let tq: f64 = tlim * (0.3 + 0.5 * (j as f64))
+            for sgn in 0 to 2 {
+                let mut t: f64 = tq
+                if sgn == 1 {
+                    t = -tq
+                }
+                let d: ElDrive = el_drive(&p, t, wm, 350.0, 363.15, 363.15)
+                let resid: f64 = d.pDc - (d.pShaft + d.lossCu + d.lossFe + d.lossMech + d.lossInv)
+                let rel: f64 = fabs(resid) / (fabs(d.pDc) + 1.0)
+                if rel > worst {
+                    worst = rel
+                }
+            }
+        }
+        k = k + 1
+    }
+    tk_value("worst relative ledger residual, 24 points, motoring and regeneration", worst)
+    tk_check("P_dc equals shaft power plus the four losses to 1e-9", worst < 1.0e-9)
+}
+
+# Efficiency map statistics. Writes peak value to out[0], its rpm to out[1] and torque ratio to out[2].
+function test_map() -> void {
+    let mut p: ElParams = el_params_default()
+    let mut peak: f64 = 0.0
+    let mut peak_rpm: f64 = 0.0
+    let mut peak_tq: f64 = 0.0
+    let mut peak_ratio: f64 = 0.0
+    let mut nrow: i32 = 0
+    let mut r: i32 = 1
+    while r <= 24 {
+        let rpm: f64 = 500.0 * (r as f64)
+        let wm: f64 = rpm / 9.549296585513721
+        let tlim: f64 = el_torque_limit(&p, wm, 350.0, 363.15, 363.15, 333.15)
+        for j in 1 to 21 {
+            let tq: f64 = tlim * (j as f64) / 20.0
+            let d: ElDrive = el_drive(&p, tq, wm, 350.0, 363.15, 363.15)
+            if d.eta > peak {
+                peak = d.eta
+                peak_rpm = rpm
+                peak_tq = tq
+                peak_ratio = (j as f64) / 20.0
+            }
+        }
+        r = r + 1
+    }
+    tk_value("peak drive efficiency (motoring)", peak)
+    tk_value("peak at rpm", peak_rpm)
+    tk_value("peak at shaft torque [N m]", peak_tq)
+    tk_value("peak at fraction of the torque limit", peak_ratio)
+    tk_check("peak efficiency between 0.93 and 0.98", peak > 0.93 and peak < 0.98)
+    tk_check("peak is not at the lowest speeds (above 2000 rpm)", peak_rpm > 2000.0)
+    tk_check("peak is at partial torque, between 15 and 85 percent of the limit", peak_ratio > 0.15 and peak_ratio < 0.85)
+    # shape along torque at 4000 rpm: low at 5 percent torque, higher at mid torque
+    let wm: f64 = 4000.0 / 9.549296585513721
+    let tl: f64 = el_torque_limit(&p, wm, 350.0, 363.15, 363.15, 333.15)
+    let e_low: f64 = el_drive(&p, 0.05 * tl, wm, 350.0, 363.15, 363.15).eta
+    let e_mid: f64 = el_drive(&p, 0.5 * tl, wm, 350.0, 363.15, 363.15).eta
+    let e_full: f64 = el_drive(&p, tl, wm, 350.0, 363.15, 363.15).eta
+    tk_value("4000 rpm: efficiency at 5, 50 and 100 percent of the torque limit (first)", e_low)
+    tk_value("  at 50 percent", e_mid)
+    tk_value("  at 100 percent", e_full)
+    tk_check("efficiency rises from 5 percent to 50 percent torque", e_mid > e_low + 0.05)
+    tk_check("above base speed the efficiency is flat between 50 percent and full torque (within 1.5 points)", fabs(e_full - e_mid) < 0.015)
+    # below base speed copper loss dominates: efficiency at full torque is lower than at half torque
+    let w1: f64 = 1500.0 / 9.549296585513721
+    let t1: f64 = el_torque_limit(&p, w1, 350.0, 363.15, 363.15, 333.15)
+    let e1_mid: f64 = el_drive(&p, 0.5 * t1, w1, 350.0, 363.15, 363.15).eta
+    let e1_full: f64 = el_drive(&p, t1, w1, 350.0, 363.15, 363.15).eta
+    tk_value("1500 rpm: efficiency at 50 percent torque", e1_mid)
+    tk_value("1500 rpm: efficiency at full torque", e1_full)
+    tk_check("below base speed full torque is less efficient than half torque (copper loss grows as torque squared)", e1_full < e1_mid)
+    # low speed, full torque: copper dominated
+    let w2: f64 = 500.0 / 9.549296585513721
+    let t2: f64 = el_torque_limit(&p, w2, 350.0, 363.15, 363.15, 333.15)
+    let e_lowspeed: f64 = el_drive(&p, t2, w2, 350.0, 363.15, 363.15).eta
+    tk_value("500 rpm, full torque efficiency", e_lowspeed)
+    tk_check("low speed full torque efficiency is below the peak by more than 3 points", e_lowspeed < peak - 0.03)
+    # regeneration against motoring at the same point
+    let d_m: ElDrive = el_drive(&p, 0.5 * tl, wm, 350.0, 363.15, 363.15)
+    let d_r: ElDrive = el_drive(&p, -0.5 * tl, wm, 350.0, 363.15, 363.15)
+    tk_value("regeneration efficiency at 4000 rpm, 50 percent torque", d_r.eta)
+    tk_near("motoring and regeneration efficiency agree within 2 points", d_r.eta, d_m.eta, 0.02)
+    # high speed field weakening: efficiency falls from the peak region
+    let w3: f64 = 11000.0 / 9.549296585513721
+    let t3: f64 = el_torque_limit(&p, w3, 350.0, 363.15, 363.15, 333.15)
+    let e_hs: f64 = el_drive(&p, 0.5 * t3, w3, 350.0, 363.15, 363.15).eta
+    tk_value("11000 rpm, half torque limit efficiency", e_hs)
+    tk_check("efficiency at 11000 rpm is below the peak", e_hs < peak)
+    tk_check("efficiency at zero speed is zero (no output power)", el_drive(&p, 100.0, 0.5, 350.0, 363.15, 363.15).eta < 0.2)
+}
+
+function test_limits() -> void {
+    let mut p: ElParams = el_params_default()
+    let t1: f64 = el_torque_limit(&p, 100.0, 350.0, 363.15, 363.15, 333.15)
+    let t2: f64 = el_torque_limit(&p, 400.0, 350.0, 363.15, 363.15, 333.15)
+    let t3: f64 = el_torque_limit(&p, 1000.0, 350.0, 363.15, 363.15, 333.15)
+    tk_value("torque limit at 100 rad/s [N m]", t1)
+    tk_value("torque limit at 400 rad/s", t2)
+    tk_value("torque limit at 1000 rad/s", t3)
+    tk_check("torque limit is flat below the base speed and falls above it", t2 < t1 and t3 < t2)
+    tk_value("power at 400 rad/s [kW]", t2 * 400.0 / 1000.0)
+    tk_value("power at 1000 rad/s [kW]", t3 * 1000.0 / 1000.0)
+    tk_check("constant power region: powers at 400 and 1000 rad/s within 20 percent", fabs(t2 * 400.0 - t3 * 1000.0) < 0.2 * t2 * 400.0)
+    tk_near("derating is 1 at 100 C winding", el_derate(&p, 373.15, 373.15, 333.15), 1.0, 1.0e-12)
+    tk_near("derating is 0.5 at 165 C winding", el_derate(&p, 438.15, 373.15, 333.15), 0.5, 1.0e-12)
+    tk_near("derating is 0 at 180 C winding", el_derate(&p, 453.15, 373.15, 333.15), 0.0, 1.0e-12)
+    let hot: f64 = el_torque_limit(&p, 100.0, 350.0, 438.15, 373.15, 333.15)
+    tk_near("hot winding halves the torque limit", hot / el_torque_limit(&p, 100.0, 350.0, 438.15 - 100.0, 373.15, 333.15), 0.5, 0.02)
+    # regen follows the battery limit
+    let free: f64 = el_regen_limit(&p, 300.0, 350.0, 363.15, 363.15, 333.15, 1.0e9)
+    let cap: f64 = el_regen_limit(&p, 300.0, 350.0, 363.15, 363.15, 333.15, 20000.0)
+    let d: ElDrive = el_drive(&p, -cap, 300.0, 350.0, 363.15, 363.15)
+    tk_value("regen torque limit with no battery limit [N m]", free)
+    tk_value("regen torque limit with 20 kW battery limit [N m]", cap)
+    tk_value("DC power at that torque [W]", d.pDc)
+    tk_check("battery limit reduces the regen torque", cap < free)
+    tk_near("regen DC power sits at the battery limit", -d.pDc, 20000.0, 50.0)
+    tk_near("no regen at standstill", el_regen_limit(&p, 0.5, 350.0, 363.15, 363.15, 333.15, 1.0e9), 0.0, 1.0e-12)
+}
+
+function test_thermal() -> void {
+    let mut p: ElParams = el_params_default()
+    let mut s: ElTherm = el_therm_new(&p, 300.0)
+    let d: ElDrive = ElDrive { id: 0.0, iq: 0.0, te: 0.0, vabs: 0.0, iabs: 0.0, pShaft: 0.0, pDc: 0.0, lossCu: 1500.0, lossFe: 800.0, lossMech: 200.0, lossInv: 1200.0, eta: 0.0, limited: 0 }
+    let e0: f64 = el_therm_stored(&s)
+    let mut e_in: f64 = 0.0
+    let mut e_out: f64 = 0.0
+    let dt: f64 = 1.0
+    for k in 0 to 6000 {
+        el_therm_step(&s, &p, d, 300.0, 800.0, 300.0, dt)
+        e_in = e_in + dt * (d.lossCu + d.lossFe + d.lossMech + d.lossInv)
+        e_out = e_out + dt * (el_heat_to_coolant(&s) + el_heat_to_ambient(&s))
+    }
+    let resid: f64 = (el_therm_stored(&s) - e0) - (e_in - e_out)
+    tk_value("drive thermal energy residual [J]", resid)
+    tk_check("drive thermal balance to 1e-6 of the input", fabs(resid) < 1.0e-6 * e_in)
+    # steady state by hand: housing receives everything not sent to the coolant or ambient directly
+    # Heat balance: Q = 3700 W leaves through the jacket (150 W/K, scale 1) and the ambient link (5 W/K) and the inverter plate (40 W/K).
+    # Housing temperature rise H solves: (cu + fe_stator) + mech arrives at the housing; inverter leaves directly.
+    let q_inv: f64 = 1200.0
+    let tinv_h: f64 = 300.0 + q_inv / 40.0
+    tk_near("inverter node steady temperature against Q / G", el_inverter_temp(&s), tinv_h, 0.01)
+    let q_house: f64 = 1500.0 + 800.0 + 200.0
+    let th: f64 = 300.0 + q_house / (150.0 + 5.0)
+    # winding: sources 1500 W through 150 W/K to the stator iron, the stator iron gets 640 W + 160 W through the rotor and the winding heat.
+    let t_stator: f64 = th + (1500.0 + 800.0) / 250.0
+    let t_wind: f64 = t_stator + 1500.0 / 150.0
+    tk_near("winding steady temperature by hand", el_winding_temp(&s), t_wind, 0.05)
+    tk_value("winding steady temperature [K]", el_winding_temp(&s))
+    tk_value("magnet steady temperature [K]", el_magnet_temp(&s))
+    el_therm_free(&s)
+}
+
+function main() -> i32 {
+    test_ledger()
+    test_map()
+    test_limits()
+    test_thermal()
+    return tk_finish()
+}

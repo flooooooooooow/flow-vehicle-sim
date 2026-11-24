@@ -1,0 +1,37 @@
+# Mass and energy balance over an engine cycle, at four operating points: full load, part load,
+# lean and rich. Energy: H_in - H_out = W + Q_cylinder + Q_incomplete + Q_exhaust_wall + dU,
+# with every term accumulated independently of the others over the cycle. Mass: throttle
+# inflow minus tailpipe outflow equals the change of mass stored in cylinders and manifolds.
+# Both are checked on a cycle taken after the cycle metrics have settled.
+import engine.eng_util { eng_abs }
+import engine.eng_testkit { etk_check, etk_near, etk_finish }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_thermo { eng_lhv }
+import engine.eng_engine { EngSys, EngCycle, eng_sys_new, eng_run_steady, eng_set_phi }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function point(s: ptr<EngSys>, label: string, rpm: f64, thr: f64, adv: f64, phi: f64, tol: f64) -> void {
+    eng_set_phi(s, phi)
+    s.throttle = thr
+    s.adv = adv
+    eng_run_steady(s, rpm, 1.0e-5, 80)
+    let c: EngCycle = s.last
+    let ef: f64 = c.m_fuel * eng_lhv(s.th)
+    printf("%s: closure %.2e of fuel energy, mass closure %.2e, imep_n %.2f bar\n", label, c.e_close, c.m_close, c.imep_n / 1.0e5)
+    printf("   fuel energy %.1f J: work %.3f, cylinder heat %.3f, incomplete %.3f, exhaust enthalpy and other %.3f\n", ef, c.w_ind / ef, c.q_ht / ef, c.q_inc / ef, 1.0 - (c.w_ind + c.q_ht + c.q_inc) / ef)
+    etk_check(label, eng_abs(c.e_close) < tol)
+    etk_check("mass closure", eng_abs(c.m_close) < 1.0e-6)
+}
+
+function main() -> i32 {
+    let pr: EngParams = eng_params_skyactiv()
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    point(s, "full load 3000 rpm", 3000.0, 1.0, 25.0, 1.0, 1.0e-4)
+    point(s, "part load 2000 rpm", 2000.0, 0.25, 28.0, 1.0, 1.0e-4)
+    point(s, "lean lambda 1.2", 3000.0, 1.0, 28.0, 1.0 / 1.2, 1.0e-4)
+    point(s, "rich lambda 0.9", 3000.0, 1.0, 22.0, 1.0 / 0.9, 1.0e-4)
+    return etk_finish()
+}

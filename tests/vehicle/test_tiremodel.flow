@@ -1,0 +1,224 @@
+import vehicle.tiremodel { TmParams, TmState, TmInput, TmStepOut, tmPassenger205, tmInit, tmStep, tmVertical, tmEffectiveRadius, tmGasPressure, tmFrictionScale, tmBottomDeflection }
+import vehicle.mf62 { MfParams }
+import vehicle.vmath { absd }
+
+function check(name: i32, err: f64, band: f64) -> i32 {
+    if err > band {
+        println("FAIL check number, error, band:")
+        println(name)
+        println(err)
+        println(band)
+        return 1
+    }
+    return 0
+}
+
+function input(p: TmParams, omega: f64, vx: f64, vy: f64, fz: f64) -> TmInput {
+    return TmInput { omega: omega, vx: vx, vy: vy, gamma: 0.0, fz: fz, ambient: 20.0, roadTemperature: 20.0, windSpeed: vx }
+}
+
+function main() -> i32 {
+    let p: TmParams = tmPassenger205()
+    let s: TmState = tmInit(p, 20.0, 220000.0)
+    let mut bad: i32 = 0
+    # 1. Vertical spring. Find the deflection for the nominal load by bisection, then compare the
+    #    tangent stiffness with VERTICAL_STIFFNESS of the .tir file.
+    let mut lo: f64 = 0.0
+    let mut hi: f64 = 0.05
+    for k in 0 to 80 {
+        let mid: f64 = 0.5 * (lo + hi)
+        if tmVertical(p, s, mid, 0.0) < p.fnomin {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let rho0: f64 = 0.5 * (lo + hi)
+    let dd: f64 = 1.0e-6
+    let kt: f64 = (tmVertical(p, s, rho0 + dd, 0.0) - tmVertical(p, s, rho0 - dd, 0.0)) / (2.0 * dd)
+    println("deflection at nominal load (mm), tangent stiffness (N/m), file stiffness:")
+    println(rho0 * 1000.0)
+    println(kt)
+    println(p.verticalStiffness)
+    println("tangent stiffness error x1e9:")
+    println(absd(kt - p.verticalStiffness) / p.verticalStiffness * 1.0e9)
+    bad = bad + check(1, absd(kt - p.verticalStiffness) / p.verticalStiffness, 1.0e-6)
+    if tmVertical(p, s, -0.001, 0.0) != 0.0 or tmVertical(p, s, 0.0, 5.0) != 0.0 {
+        println("FAIL vertical force not zero without deflection")
+        bad = bad + 1
+    }
+    let fd: f64 = tmVertical(p, s, rho0, 0.1) - tmVertical(p, s, rho0, 0.0)
+    println("damper force at 0.1 m/s (N), expected 50:")
+    println(fd)
+    bad = bad + check(2, absd(fd - 50.0), 1.0e-9)
+    # Pressure raises the stiffness by (1 + PFZ1 dpi).
+    let sp: TmState = tmInit(p, 20.0, 264000.0)
+    let ratio: f64 = tmVertical(p, sp, rho0, 0.0) / tmVertical(p, s, rho0, 0.0)
+    println("vertical force ratio at +20 percent pressure, (1 + PFZ1 0.2):")
+    println(ratio)
+    println(1.0 + p.pfz1 * 0.2)
+    bad = bad + check(3, absd(ratio - (1.0 + p.pfz1 * 0.2)), 1.0e-9)
+    # 2. Effective rolling radius against the geometric rule Re = R0 - rho / 3 (Wong, ch. 1;
+    #    Re lies between the free and the loaded radius, near two thirds of the way to R0 - rho).
+    let re: f64 = tmEffectiveRadius(p, p.fnomin, 0.0)
+    let reGeo: f64 = p.r0 - rho0 / 3.0
+    println("Re from Magic Formula, geometric R0 - rho/3 (m):")
+    println(re)
+    println(reGeo)
+    println("Re relative difference x1e6:")
+    println(absd(re - reGeo) / reGeo * 1.0e6)
+    bad = bad + check(4, absd(re - reGeo) / reGeo, 0.02)
+    if tmEffectiveRadius(p, 6000.0, 0.0) >= re or tmEffectiveRadius(p, 4000.0, 200.0) <= tmEffectiveRadius(p, 4000.0, 0.0) {
+        println("FAIL Re must fall with load and grow with spin speed")
+        bad = bad + 1
+    }
+    # 3. Rolling resistance moment against the closed form of 4.E70 at zero slip, camber and Fx.
+    let mf: MfParams = p.mf
+    let vs: f64 = 22.2222
+    let rr: f64 = tmEffectiveRadius(p, 4000.0, vs / 0.304)
+    let o: TmStepOut = tmStep(p, s, input(p, vs / rr, vs, 0.0, 4000.0), 0.001)
+    let vr: f64 = vs / mf.longVl
+    let cf: f64 = 4000.0 * mf.r0 * (mf.qsy1 + mf.qsy3 * vr + mf.qsy4 * vr * vr * vr * vr)
+    println("rolling moment, closed form (N m):")
+    println(o.rollingMoment)
+    println(cf)
+    bad = bad + check(5, absd(o.rollingMoment - cf) / cf, 1.0e-6)
+    println("rolling coefficient M / (Re Fz) at 80 km/h:")
+    println(o.rollingMoment / (o.radius * 4000.0))
+    let c80: f64 = o.rollingMoment / (o.radius * 4000.0)
+    let s2: TmState = tmInit(p, 20.0, 264000.0)
+    let o2: TmStepOut = tmStep(p, s2, input(p, vs / rr, vs, 0.0, 4000.0), 0.001)
+    println("pressure +20 percent: rolling moment ratio, 1.2^QSY8:")
+    println(o2.rollingMoment / o.rollingMoment)
+    println(pow(1.2, mf.qsy8))
+    bad = bad + check(6, absd(o2.rollingMoment / o.rollingMoment - pow(1.2, mf.qsy8)), 1.0e-6)
+    let o3: TmStepOut = tmStep(p, s, input(p, 27.78 / rr, 27.78, 0.0, 4000.0), 0.001)
+    println("rolling coefficient at 100 km/h:")
+    println(o3.rollingMoment / (o3.radius * 4000.0))
+    # Plausibility range for passenger car tires (ISO 28580 labels, EU tire label C1 classes): 0.006 to 0.012.
+    if c80 < 0.006 or c80 > 0.012 {
+        println("FAIL rolling coefficient outside 0.006 to 0.012")
+        bad = bad + 1
+    }
+    # 4. Gas law.
+    let hot: f64 = tmGasPressure(p, s, 80.0)
+    let ref: f64 = (220000.0 + 101325.0) * (353.15 / 293.15) - 101325.0
+    println("gauge pressure at 80 C gas, ideal gas reference (Pa):")
+    println(hot)
+    println(ref)
+    bad = bad + check(7, absd(hot - ref) / ref, 1.0e-12)
+    # 5. Friction scale shape.
+    let lRef: f64 = tmFrictionScale(p, p.tempReference)
+    let lUp: f64 = tmFrictionScale(p, p.tempOptimum + 25.0)
+    let lDn: f64 = tmFrictionScale(p, p.tempOptimum - 25.0)
+    let lOpt: f64 = tmFrictionScale(p, p.tempOptimum)
+    println("friction scale at reference, optimum, optimum +-25 C:")
+    println(lRef)
+    println(lOpt)
+    println(lUp)
+    println(lDn)
+    bad = bad + check(8, absd(lRef - 1.0), 1.0e-12)
+    bad = bad + check(9, absd(lUp - lDn), 1.0e-12)
+    if lOpt <= lUp or lOpt <= lRef {
+        println("FAIL friction scale must peak at the optimum")
+        bad = bad + 1
+    }
+    # Hot tire carries more lateral force at the same transient slip (plateau region).
+    let mut cold: TmState = tmInit(p, 20.0, 220000.0)
+    let mut warm: TmState = tmInit(p, 20.0, 220000.0)
+    warm = TmState { u: 0.0, v: 0.0, surface: p.tempOptimum, carcass: 60.0, gas: 60.0, pressure: 220000.0, coldAbsolute: warm.coldAbsolute, coldTemperature: warm.coldTemperature }
+    let so: TmStepOut = tmStep(p, cold, input(p, 0.0, 0.0, 0.0, 4000.0), 0.001)
+    let vSet: f64 = so.sigmaA * tan(0.2)
+    cold = TmState { u: 0.0, v: vSet, surface: 20.0, carcass: 20.0, gas: 20.0, pressure: 220000.0, coldAbsolute: cold.coldAbsolute, coldTemperature: cold.coldTemperature }
+    warm = TmState { u: 0.0, v: vSet, surface: p.tempOptimum, carcass: 60.0, gas: 60.0, pressure: 220000.0, coldAbsolute: warm.coldAbsolute, coldTemperature: warm.coldTemperature }
+    let oc: TmStepOut = tmStep(p, cold, input(p, 0.0, 0.0, 0.0, 4000.0), 0.001)
+    let ow: TmStepOut = tmStep(p, warm, input(p, 0.0, 0.0, 0.0, 4000.0), 0.001)
+    let want: f64 = tmFrictionScale(p, p.tempOptimum) / tmFrictionScale(p, 20.0)
+    println("Fy hot / cold at the same slip, friction scale ratio:")
+    println(ow.fy / oc.fy)
+    println(want)
+    bad = bad + check(10, absd(ow.fy / oc.fy - want) / want, 0.05)
+    # 6. Transient lateral response to a step in lateral speed, linear range, against the
+    #    first-order lag. At 20 m/s with vy = 0.2 m/s the slip is 0.01 rad. Fy(t)/Fy(inf) = 1 - exp(-x/sigma).
+    let vx: f64 = 20.0
+    let rt: f64 = tmEffectiveRadius(p, 4000.0, vx / 0.304)
+    let mut st: TmState = tmInit(p, 20.0, 220000.0)
+    let oRef: TmStepOut = tmStep(p, st, input(p, vx / rt, vx, 0.2, 4000.0), 0.0005)
+    let sigA: f64 = oRef.sigmaA
+    st = tmInit(p, 20.0, 220000.0)
+    let mut fyEnd: f64 = 0.0
+    let mut tMark: f64 = 0.0
+    let mut fMark: f64 = 0.0
+    let mut worstLag: f64 = 0.0
+    let dt: f64 = 0.0005
+    let mut vAnalytic: f64 = 0.0
+    for k in 0 to 4000 {
+        let oo: TmStepOut = tmStep(p, st, input(p, vx / rt, vx, 0.2, 4000.0), dt)
+        # Hold the thermal state and the pressure at their cold values so the relaxation length is constant.
+        st = TmState { u: oo.state.u, v: oo.state.v, surface: 20.0, carcass: 20.0, gas: 20.0, pressure: 220000.0, coldAbsolute: oo.state.coldAbsolute, coldTemperature: oo.state.coldTemperature }
+        let t: f64 = dt * ((k + 1) as f64)
+        # Exact state: v(t) = -(vy / a)(1 - exp(-a t)), a = vx / sigma.
+        let a: f64 = vx / sigA
+        vAnalytic = -(0.2 / a) * (1.0 - exp(-a * t))
+        let e: f64 = absd(st.v - vAnalytic) / absd(vAnalytic)
+        if e > worstLag {
+            worstLag = e
+        }
+        fyEnd = oo.fy
+        if k == 99 {
+            tMark = t
+            fMark = oo.fy
+        }
+    }
+    let frac: f64 = fMark / fyEnd
+    let expFrac: f64 = 1.0 - exp(-vx * tMark / sigA)
+    println("sigma_alpha (m), lateral state worst relative error x1e12:")
+    println(sigA)
+    println(worstLag * 1.0e12)
+    println("force fraction at t = 0.05 s, first-order lag 1 - exp(-x/sigma):")
+    println(frac)
+    println(expFrac)
+    bad = bad + check(11, worstLag, 1.0e-9)
+    bad = bad + check(12, absd(frac - expFrac), 0.01)
+    # 7. Standstill. A held longitudinal deflection gives a spring force Cfx u and the force
+    #    stays finite when the contact point slides at 1 m/s.
+    let mut sb: TmState = tmInit(p, 20.0, 220000.0)
+    sb = TmState { u: 0.0005, v: 0.0, surface: 20.0, carcass: 20.0, gas: 20.0, pressure: 220000.0, coldAbsolute: sb.coldAbsolute, coldTemperature: sb.coldTemperature }
+    let ob: TmStepOut = tmStep(p, sb, input(p, 0.0, 0.0, 0.0, 4000.0), 0.001)
+    let ob0: TmStepOut = tmStep(p, tmInit(p, 20.0, 220000.0), input(p, 0.0, 0.0, 0.0, 4000.0), 0.001)
+    if ob.fx != ob.fx or ob.fy != ob.fy or ob.kappa != ob.kappa or ob.alpha != ob.alpha
+        or ob0.fx != ob0.fx or ob0.fy != ob0.fy or ob0.kappa != ob0.kappa or ob0.alpha != ob0.alpha {
+        println("FAIL standstill tire output must stay finite at zero contact speed")
+        bad = bad + 1
+    }
+    println("standstill: force from u = 0.5 mm minus the zero-slip offset (N), carcass spring Cfx u:")
+    println(ob.fx - ob0.fx)
+    println(p.cfx * 0.0005)
+    println("zero-slip offset from PHX1 and PVX1 (N):")
+    println(ob0.fx)
+    bad = bad + check(13, absd(ob.fx - ob0.fx - p.cfx * 0.0005) / (p.cfx * 0.0005), 0.02)
+    let mut sl: TmState = tmInit(p, 20.0, 220000.0)
+    let mut worstF: f64 = 0.0
+    for k in 0 to 3000 {
+        let ol: TmStepOut = tmStep(p, sl, input(p, 0.0, 0.0, 1.0, 4000.0), 0.001)
+        sl = ol.state
+        let f: f64 = sqrt(ol.fx * ol.fx + ol.fy * ol.fy)
+        if f > worstF {
+            worstF = f
+        }
+    }
+    println("standstill sliding at 1 m/s: largest force (N), mu Fz bound (N):")
+    println(worstF)
+    println(p.mf.pdy1 * 4000.0 * 1.3)
+    if worstF > p.mf.pdy1 * 4000.0 * 1.3 or worstF != worstF {
+        println("FAIL standstill force not bounded")
+        bad = bad + 1
+    }
+    if bad > 0 {
+        println("FAIL tiremodel checks failed:")
+        println(bad)
+        return 1
+    }
+    println("PASS tiremodel")
+    return 0
+}

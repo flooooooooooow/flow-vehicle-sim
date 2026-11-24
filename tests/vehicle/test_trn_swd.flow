@@ -1,0 +1,60 @@
+import vehicle.metrics.transient { trnSineDwell, trnFindAmplitude, TrnSwd }
+import vehicle.hifipreset { hpSaloon }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.roadsurface { rsfFlat }
+
+function main() -> i32 {
+    let p = hpSaloon(dtrCombustionSaloon(), false)
+    let road = rsfFlat()
+    let v: f64 = 80.0 / 3.6
+    let a: f64 = trnFindAmplitude(p, road, v, 5, 2.943, 0.001)
+    println("A at 0.3 g steady (rad):")
+    println(a)
+    println("factor, ESC off ratio 1.0 s, 1.75 s, displacement, ESC on ratio 1.0 s, 1.75 s, displacement:")
+    let mut dispPrev: f64 = 0.0
+    let mut okMono: bool = true
+    let mut lowRatio: f64 = 1.0
+    let mut offHigh: f64 = 0.0
+    let mut onHigh: f64 = 1.0
+    for k in 0 to 4 {
+        let f: f64 = 1.5 + 1.0 * (k as f64)
+        let off: TrnSwd = trnSineDwell(p, road, v, 5, f * a, 0, 0.001)
+        let on: TrnSwd = trnSineDwell(p, road, v, 5, f * a, 1, 0.001)
+        println(f)
+        println(off.ratio1)
+        println(off.ratio175)
+        println(off.disp107)
+        println(on.ratio1)
+        println(on.ratio175)
+        println(on.disp107)
+        if off.disp107 < dispPrev {
+            okMono = false
+        }
+        dispPrev = off.disp107
+        if k == 0 {
+            lowRatio = off.ratio1
+        }
+        if k == 2 {
+            offHigh = off.ratio1
+            onHigh = on.ratio1
+        }
+    }
+    if not okMono {
+        println("FAIL displacement not increasing with amplitude")
+        return 1
+    }
+    if lowRatio > 0.05 {
+        println("FAIL stable case should decay")
+        return 2
+    }
+    if offHigh < 0.35 {
+        println("FAIL expected ESC-off spin at 3.5 A")
+        return 3
+    }
+    if onHigh > 0.5 * offHigh {
+        println("FAIL ESC should reduce the yaw ratio")
+        return 4
+    }
+    println("PASS trn_swd")
+    return 0
+}

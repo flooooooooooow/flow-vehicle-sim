@@ -1,0 +1,585 @@
+# @module vehicle.metrics.performance
+# Straight-line performance metrics of vehicle.hifi and the independent references they are tested
+# against: standing-start times (0 to 100 km/h, 0 to 200 km/h, 400 m), top speed from the power
+# balance, braking distance with and without ABS, brake fade over repeated stops, and regeneration.
+# Names carry a prf prefix. Equations and sources are in docs/vehicle/performance.md.
+
+import herbie.powertrain { LongitudinalParameters, LongitudinalState, longitudinalStep }
+import herbie.maps { table2DBilinearClamped }
+import herbie.mechanics { gearOutputTorque }
+import herbie.engine { angularVelocityToRpm, rpmToAngularVelocity }
+import herbie.thermal { ThermalState }
+import vehicle.vmath { Vec3d, vec, absd, maxd, mind, clampd, mfromq, mvec, mtranspose }
+import vehicle.numeric { nmAlloc }
+import vehicle.mf62 { MfForces, MfScale, mfSteady, mfScaleMu }
+import vehicle.tiremodel { TmParams, TmState, TmInput, TmStepOut, tmInit, tmStep, tmEffectiveRadius, tmFrictionScale }
+import vehicle.aeromap { AeroMap, amInterp2 }
+import vehicle.drivetrain { DtrParams, DtrOut }
+import vehicle.brakesys { BksParams, BksState }
+import vehicle.roadsurface { RoadSurface, rsfFlat }
+import vehicle.hifi { HvParams, HvState, HvInput, HvResult, HvCorner, hvStep, hvTotalMass }
+import vehicle.hifipreset { hpAtRest, hpAtSpeed }
+import vehicle.metrics.rig { rgInput, rgSpeed }
+import vehicle.metrics.ride { ridWithMass, ridWithUnits, ridWithTire, ridWithColdPressure, ridWithAero, ridTireWithScale, ridDamperScale, ridSpringScale, ridAeroScaleDrag }
+import vehicle.numeric { NmDual, nmdVar, nmdConst, nmdMul, nmdSub, nmdAdd, nmdScale }
+import vehicle.hifienergy { HvEnergy, HvPower, heEnergy, hePower }
+import vehicle.hifi { HvDiag }
+
+# ---- Tire and aero quantities used by the references ----------------------------------------
+
+# Peak longitudinal friction coefficient Fx / Fz of one tire at normal load fz and surface temperature
+# tempC, by scanning the slip ratio of the MF 6.2 steady-state forces.
+export function prfPeakMuX(p: HvParams, fz: f64, tempC: f64) -> f64 {
+    let lam: f64 = tmFrictionScale(p.tire, tempC)
+    let sc = mfScaleMu(p.tire.scale, lam, lam)
+    let mut best: f64 = 0.0
+    for i in 1 to 80 {
+        let k: f64 = 0.005 * (i as f64)
+        let f: MfForces = mfSteady(p.tire.mf, k, 0.0, 0.0, fz, p.coldPressure, 20.0, sc)
+        if f.fx / fz > best {
+            best = f.fx / fz
+        }
+    }
+    return best
+}
+
+# Rolling resistance coefficient of the tire model at speed v and load fz: the rolling moment from
+# tmStep divided by effective radius and load.
+export function prfRollingCoeff(p: HvParams, v: f64, fz: f64) -> f64 {
+    let s: TmState = tmInit(p.tire, 20.0, p.coldPressure)
+    let re: f64 = tmEffectiveRadius(p.tire, fz, v / 0.31)
+    let o: TmStepOut = tmStep(p.tire, s, TmInput { omega: v / re, vx: v, vy: 0.0, gamma: 0.0, fz: fz, ambient: 20.0, roadTemperature: 20.0, windSpeed: v }, 0.001)
+    return o.rollingMoment / (re * fz)
+}
+
+# Drag area at the design ride height (0.15 m front and rear).
+export function prfDragArea(p: HvParams) -> f64 {
+    return amInterp2(p.aero, p.aero.cdA, 0.15, 0.15)
+}
+
+export function prfEffectiveRadius(p: HvParams, v: f64) -> f64 {
+    return tmEffectiveRadius(p.tire, 3700.0, v / 0.31)
+}
+
+# ---- Longitudinal reference -------------------------------------------------------------------
+
+export struct PrfLaunch {
+    t100: f64,
+    t200: f64,
+    tQuarter: f64,
+    vQuarter: f64,
+    reached200: bool,
+    peakSlip: f64
+}
+
+# Independent longitudinal model of a standing start. Engine torque from the map at full throttle
+# through the gear ratios, rotating inertia as extra mass while the clutch is locked, a clutch that holds
+# the engine at 3000 rpm while it slips, a shift dead time, aero drag and rolling resistance from the same
+# coefficients as the full model, and the traction limit F <= mu m g (a/L) / (1 - mu h / L) for rear drive.
+# The electric car is current, power and back-EMF limited (no-load speed V / Ke, the model has no field
+# weakening), as in tests/vehicle/test_accel.flow plus the voltage limit.
+export function prfReferenceLaunch(p: HvParams) -> PrfLaunch {
+    let d: DtrParams = p.drive
+    let mass: f64 = hvTotalMass(p)
+    let wb: f64 = p.wheelbase
+    let a: f64 = p.k0.wc0.x
+    let h: f64 = 0.496
+    let eta: f64 = d.gearEfficiency * d.rearDiff.efficiency
+    let r: f64 = prfEffectiveRadius(p, 20.0)
+    let mu: f64 = prfPeakMuX(p, 4400.0, 30.0)
+    let fMax: f64 = mu * mass * 9.80665 * (a / wb) / (1.0 - mu * h / wb)
+    let mut ls: LongitudinalState = LongitudinalState { distance: 0.0, speed: 0.0 }
+    let dt: f64 = 0.001
+    let mut gear: i32 = 1
+    let mut dead: f64 = 0.0
+    let mut time: f64 = 0.0
+    let mut t100: f64 = -1.0
+    let mut t200: f64 = -1.0
+    let mut tq: f64 = -1.0
+    let mut vq: f64 = 0.0
+    let cda: f64 = prfDragArea(p)
+    let fr: f64 = prfRollingCoeff(p, 20.0, 3700.0)
+    while time < 60.0 and (t100 < 0.0 or t200 < 0.0 or tq < 0.0) {
+        let mut ratio: f64 = d.finalDrive
+        if d.kind == 0 {
+            ratio = d.gearRatios[gear - 1] * d.finalDrive
+        }
+        let rot: f64 = 4.0 * p.wheelInertia + (if d.kind == 0 { d.engine.params.crankInertia * ratio * ratio } else { d.motor.rotorInertia * ratio * ratio })
+        let lp: LongitudinalParameters = LongitudinalParameters {
+            vehicleMass: mass + rot / (r * r), wheelRadius: r, dragArea: cda, dragCoefficient: 1.0,
+            airDensity: p.aero.airDensity, rollingResistanceCoefficient: fr
+        }
+        let mut force: f64 = 0.0
+        if d.kind == 0 {
+            let rpmLocked: f64 = angularVelocityToRpm(ls.speed / r * ratio)
+            let rpm: f64 = maxd(rpmLocked, 3000.0)
+            let gross: f64 = table2DBilinearClamped(d.engine.torqueMap, rpm, 1.0)
+            let friction: f64 = d.engine.params.constantFrictionTorque + d.engine.params.viscousFriction * rpmToAngularVelocity(rpm)
+            let mut wt: f64 = gearOutputTorque(gross - friction, ratio, eta)
+            if dead > 0.0 {
+                wt = 0.0
+                dead = dead - dt
+            }
+            force = wt / r
+            if dead <= 0.0 and rpmLocked > d.upshiftRpm and gear < d.gearCount {
+                gear = gear + 1
+                dead = d.shiftTime
+            }
+        } else {
+            let tMax: f64 = d.motor.torqueConstant * d.maxCurrent
+            let pMech: f64 = d.maxElectricPower - d.motor.resistance * d.maxCurrent * d.maxCurrent
+            force = mind(gearOutputTorque(tMax, ratio, d.gearEfficiency) / r, pMech * d.gearEfficiency / maxd(ls.speed, 0.5))
+            # No field weakening: the motor stops accelerating at the no-load speed V / Ke of the pack.
+            if ls.speed > d.battery.nominalVoltage / d.motor.backEmfConstant / ratio * r {
+                force = 0.0
+            }
+        }
+        force = mind(force, fMax)
+        let prev: LongitudinalState = ls
+        ls = longitudinalStep(ls, lp, force * r, 0.0, dt)
+        time = time + dt
+        if t100 < 0.0 and ls.speed >= 27.77777777777778 {
+            t100 = time
+        }
+        if t200 < 0.0 and ls.speed >= 55.55555555555556 {
+            t200 = time
+        }
+        if tq < 0.0 and ls.distance >= 402.336 {
+            tq = time
+            vq = ls.speed
+        }
+    }
+    return PrfLaunch { t100: t100, t200: t200, tQuarter: tq, vQuarter: vq, reached200: t200 > 0.0, peakSlip: 0.0 }
+}
+
+# Full-model standing start: 1 s at rest with the brake held, then full throttle with automatic clutch
+# and gear. Times are interpolated at the crossings. -1 when not reached in 60 s.
+export function prfLaunch(p: HvParams, dt: f64) -> PrfLaunch {
+    let road: RoadSurface = rsfFlat()
+    let mut s: HvState = hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1)
+    let mut hold: HvInput = rgInput()
+    hold.brake = 0.3
+    hold.gearRequest = 1
+    hold.absOn = 0
+    for i in 0 to ((1.0 / dt) as i32) {
+        s = hvStep(s, p, hold, road, dt).state
+    }
+    let mut go: HvInput = rgInput()
+    go.throttle = 1.0
+    go.absOn = 0
+    let x0: f64 = s.position.x
+    let t0: f64 = s.time
+    let mut t100: f64 = -1.0
+    let mut t200: f64 = -1.0
+    let mut tq: f64 = -1.0
+    let mut vq: f64 = 0.0
+    let mut slip: f64 = 0.0
+    let mut vPrev: f64 = 0.0
+    let mut xPrev: f64 = 0.0
+    while s.time - t0 < 60.0 and (t100 < 0.0 or t200 < 0.0 or tq < 0.0) {
+        let r: HvResult = hvStep(s, p, go, road, dt)
+        s = r.state
+        let v: f64 = rgSpeed(s)
+        let t: f64 = s.time - t0
+        let x: f64 = s.position.x - x0
+        if t100 < 0.0 and v >= 27.77777777777778 {
+            t100 = t - dt * (v - 27.77777777777778) / maxd(v - vPrev, 1.0e-9)
+        }
+        if t200 < 0.0 and v >= 55.55555555555556 {
+            t200 = t - dt * (v - 55.55555555555556) / maxd(v - vPrev, 1.0e-9)
+        }
+        if tq < 0.0 and x >= 402.336 {
+            let f: f64 = (x - 402.336) / maxd(x - xPrev, 1.0e-9)
+            tq = t - dt * f
+            vq = v - (v - vPrev) * f
+        }
+        if r.diag.w2.kappa > slip {
+            slip = r.diag.w2.kappa
+        }
+        vPrev = v
+        xPrev = x
+    }
+    return PrfLaunch { t100: t100, t200: t200, tQuarter: tq, vQuarter: vq, reached200: t200 > 0.0, peakSlip: slip }
+}
+
+# ---- Top speed from the power balance ---------------------------------------------------------
+
+# Largest speed (m/s) at which the wheel power from the engine map at full throttle, in some gear below
+# the redline, covers aero drag plus rolling resistance. Scans the speed in 0.02 m/s steps.
+#   P_wheel = eta T_net(rpm) w_e,  P_res = 1/2 rho CdA v^3 + f_r(v) m g v
+export function prfTopSpeedReference(p: HvParams) -> f64 {
+    let d: DtrParams = p.drive
+    let mass: f64 = hvTotalMass(p)
+    let eta: f64 = d.gearEfficiency * d.rearDiff.efficiency
+    let cda: f64 = prfDragArea(p)
+    let mut best: f64 = 0.0
+    let mut v: f64 = 20.0
+    while v < 110.0 {
+        let r: f64 = prfEffectiveRadius(p, v)
+        let fr: f64 = prfRollingCoeff(p, v, mass * 9.80665 / 4.0)
+        let pres: f64 = 0.5 * p.aero.airDensity * cda * v * v * v + fr * mass * 9.80665 * v
+        for g in 0 to d.gearCount {
+            let ratio: f64 = d.gearRatios[g] * d.finalDrive
+            let rpm: f64 = angularVelocityToRpm(v / r * ratio)
+            if rpm <= d.redlineRpm and rpm >= d.idleRpm {
+                let gross: f64 = table2DBilinearClamped(d.engine.torqueMap, rpm, 1.0)
+                let w: f64 = rpmToAngularVelocity(rpm)
+                let net: f64 = gross - d.engine.params.constantFrictionTorque - d.engine.params.viscousFriction * w
+                if eta * net * w >= pres and v > best {
+                    best = v
+                }
+            }
+        }
+        v = v + 0.02
+    }
+    return best
+}
+
+# Terminal speed of the full model: full throttle from the given start speed in the given gear until the
+# acceleration over 2 s falls below 0.005 m/s^2, at most maxSeconds. Returns the final speed.
+export function prfTerminalSpeed(p: HvParams, v0: f64, gear: i32, maxSeconds: f64, dt: f64) -> f64 {
+    let road: RoadSurface = rsfFlat()
+    let mut s: HvState = hpAtSpeed(p, 0.0, 0.0, 0.0, v0, gear, 20.0)
+    let mut u: HvInput = rgInput()
+    u.throttle = 1.0
+    u.absOn = 0
+    let n: i32 = (maxSeconds / dt) as i32
+    let win: i32 = (2.0 / dt) as i32
+    let mut vOld: f64 = v0
+    for i in 0 to n {
+        s = hvStep(s, p, u, road, dt).state
+        if i % win == win - 1 {
+            let v: f64 = rgSpeed(s)
+            if absd(v - vOld) / 2.0 < 0.005 and i > 4 * win {
+                return v
+            }
+            vOld = v
+        }
+    }
+    return rgSpeed(s)
+}
+
+# ---- Braking ------------------------------------------------------------------------------------
+
+export struct PrfBrake {
+    distance: f64,
+    time: f64,
+    meanDecel: f64,
+    peakDisc: f64,
+    discFront: f64,
+    discRear: f64,
+    maxLock: f64,
+    brakes: BksState
+}
+
+function prfWithBrakes(s: HvState, b: BksState) -> HvState {
+    return HvState {
+        time: s.time, position: s.position, orientation: s.orientation, velocity: s.velocity,
+        angularVelocity: s.angularVelocity, acceleration: s.acceleration, steer: s.steer,
+        c0: s.c0, c1: s.c1, c2: s.c2, c3: s.c3, drive: s.drive, brakes: b
+    }
+}
+
+# Stop from v0 (m/s) on a flat road, neutral gear, pedal held at the given value from t = 0 (the line
+# pressure lag of the brake model gives the ramp). abs = 1 enables ABS. brakes0 carries the disc state
+# from an earlier stop. Distance and time are to a speed of 0.5 m/s. maxLock is the largest wheel
+# slip ratio magnitude seen after the first 0.3 s while the speed is above 4 m/s.
+export function prfBrake(p: HvParams, v0: f64, pedal: f64, abs: i32, brakes0: BksState, dt: f64) -> PrfBrake {
+    let road: RoadSurface = rsfFlat()
+    let mut s: HvState = prfWithBrakes(hpAtSpeed(p, 0.0, 0.0, 0.0, v0, 4, 20.0), brakes0)
+    let mut u: HvInput = rgInput()
+    u.gearRequest = 0
+    u.brake = pedal
+    u.absOn = abs
+    let mut peak: f64 = 0.0
+    let mut lock: f64 = 0.0
+    let mut n: i32 = 0
+    while rgSpeed(s) > 0.5 and n < 20000 {
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        s = r.state
+        n = n + 1
+        let t0: f64 = s.brakes.c0.temperature
+        let t2: f64 = s.brakes.c2.temperature
+        if t0 > peak {
+            peak = t0
+        }
+        if t2 > peak {
+            peak = t2
+        }
+        if s.time > 0.3 and rgSpeed(s) > 4.0 {
+            let k0: f64 = absd(r.diag.w0.kappa)
+            let k2: f64 = absd(r.diag.w2.kappa)
+            if k0 > lock {
+                lock = k0
+            }
+            if k2 > lock {
+                lock = k2
+            }
+        }
+    }
+    let t: f64 = s.time
+    return PrfBrake {
+        distance: s.position.x, time: t, meanDecel: (v0 - rgSpeed(s)) / t, peakDisc: peak,
+        discFront: s.brakes.c0.temperature, discRear: s.brakes.c2.temperature, maxLock: lock, brakes: s.brakes
+    }
+}
+
+# Closed-form stopping distance and deceleration from v0 with tire-limited braking:
+#   front: beta F <= mu_f (W c / L + F h / L),  rear: (1 - beta) F <= mu_r (W a / L - F h / L)
+# with F = m a, beta the front share of the brake force at full pedal (from the caliper areas, radii and
+# the rear pressure factor), a and c the distances from the CG to the front and rear axle, h the CG
+# height (0.496 m). mu comes from the peak of the MF 6.2 curve at the axle load, three fixed-point
+# iterations. The distance includes drag and rolling resistance:
+#   d = m / (2 k) ln(1 + k v0^2 / F0),  k = rho CdA / 2,  F0 = m a_max + f_r m g.
+export struct PrfBrakeReference {
+    decel: f64,
+    distance: f64,
+    frontShare: f64,
+    frontLimited: bool
+}
+
+export function prfBrakeReference(p: HvParams, v0: f64) -> PrfBrakeReference {
+    let mass: f64 = hvTotalMass(p)
+    let g: f64 = 9.80665
+    let wb: f64 = p.wheelbase
+    let a: f64 = p.k0.wc0.x
+    let c: f64 = -p.k2.wc0.x
+    let h: f64 = 0.496
+    let b: BksParams = p.brakes
+    let tf: f64 = b.frontArea * b.frontRadius
+    let tr: f64 = b.rearArea * b.rearRadius * b.rearPressureFactor
+    let beta: f64 = tf / (tf + tr)
+    let mut acc: f64 = 0.9 * g
+    let mut frontLim: bool = true
+    for it in 0 to 4 {
+        let fzf: f64 = mass * g * c / wb + mass * acc * h / wb
+        let fzr: f64 = mass * g * a / wb - mass * acc * h / wb
+        let muF: f64 = prfPeakMuX(p, 0.5 * fzf, 30.0)
+        let muR: f64 = prfPeakMuX(p, 0.5 * fzr, 30.0)
+        # Solve beta m a = muF (W c / L + m a h / L) and (1 - beta) m a = muR (W a / L - m a h / L).
+        let aF: f64 = muF * g * (c / wb) / (beta - muF * h / wb)
+        let aR: f64 = muR * g * (a / wb) / ((1.0 - beta) + muR * h / wb)
+        frontLim = aF < aR
+        acc = if aF < aR { aF } else { aR }
+    }
+    let k: f64 = 0.5 * p.aero.airDensity * prfDragArea(p)
+    let f0: f64 = mass * acc + prfRollingCoeff(p, 20.0, mass * g / 4.0) * mass * g
+    let d: f64 = mass / (2.0 * k) * log(1.0 + k * v0 * v0 / f0)
+    return PrfBrakeReference { decel: acc, distance: d, frontShare: beta, frontLimited: frontLim }
+}
+
+# Pedal in [0.3, 0.8] without ABS that gives the shortest stop from v0, scanned in 0.05 steps.
+export function prfBestPedal(p: HvParams, v0: f64, dt: f64) -> f64 {
+    let b0: BksState = hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1).brakes
+    let mut best: f64 = 0.3
+    let mut dBest: f64 = 1.0e9
+    for i in 0 to 11 {
+        let pedal: f64 = 0.3 + 0.05 * (i as f64)
+        let r: PrfBrake = prfBrake(p, v0, pedal, 0, b0, dt)
+        if r.distance < dBest {
+            dBest = r.distance
+            best = pedal
+        }
+    }
+    return best
+}
+
+
+# ---- Regeneration -------------------------------------------------------------------------------
+
+export struct PrfRegen {
+    decel: f64,
+    batteryEnergy: f64,
+    kineticLost: f64,
+    fraction: f64,
+    socChange: f64
+}
+
+# Electric car coasting down from v0 with the regeneration request at the given level and no friction
+# brake, for the given time. batteryEnergy is the energy delivered to the battery terminals (J).
+# kineticLost includes the rotating inertia of the wheels and the motor rotor at the effective radius.
+export function prfRegen(p: HvParams, v0: f64, regen: f64, seconds: f64, dt: f64) -> PrfRegen {
+    let road: RoadSurface = rsfFlat()
+    let mut s: HvState = hpAtSpeed(p, 0.0, 0.0, 0.0, v0, 1, 20.0)
+    let mut u: HvInput = rgInput()
+    u.regen = regen
+    u.absOn = 0
+    let soc0: f64 = s.drive.battery.stateOfCharge
+    let mut e: f64 = 0.0
+    let n: i32 = (seconds / dt) as i32
+    for i in 0 to n {
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        e = e - r.diag.drive.batteryPower * dt
+        s = r.state
+    }
+    let v1: f64 = rgSpeed(s)
+    let r0: f64 = prfEffectiveRadius(p, v0)
+    let ratio: f64 = p.drive.finalDrive
+    let rot: f64 = (4.0 * p.wheelInertia + p.drive.motor.rotorInertia * ratio * ratio) / (r0 * r0)
+    let ke: f64 = 0.5 * (hvTotalMass(p) + rot) * (v0 * v0 - v1 * v1)
+    return PrfRegen { decel: (v0 - v1) / seconds, batteryEnergy: e, kineticLost: ke, fraction: e / ke, socChange: s.drive.battery.stateOfCharge - soc0 }
+}
+
+# ---- Energy ledger over a run ---------------------------------------------------------------------
+
+export struct PrfLedger {
+    e0: f64,
+    work: f64,
+    throughput: f64,
+    input: f64
+}
+
+export function prfLedgerNew(s: HvState, p: HvParams, road: RoadSurface) -> PrfLedger {
+    return PrfLedger { e0: heEnergy(s, p, road).total, work: 0.0, throughput: 0.0, input: 0.0 }
+}
+
+# Add one step: d is the diagnostic of the step taken from state s.
+export function prfLedgerAdd(l: PrfLedger, d: HvDiag, s: HvState, p: HvParams, road: RoadSurface, dt: f64) -> PrfLedger {
+    let pw: HvPower = hePower(d, s, p, road)
+    return PrfLedger {
+        e0: l.e0, work: l.work + (pw.input - pw.dissipated) * dt,
+        throughput: l.throughput + (absd(pw.input) + absd(pw.dissipated)) * dt, input: l.input + pw.input * dt
+    }
+}
+
+# Residual dE - integral(P_in - P_diss) in joules, the energy change and the input energy.
+export struct PrfClosure {
+    residual: f64,
+    relativeToThroughput: f64,
+    relativeToInput: f64,
+    deltaE: f64,
+    input: f64
+}
+
+export function prfLedgerClose(l: PrfLedger, s: HvState, p: HvParams, road: RoadSurface) -> PrfClosure {
+    let dE: f64 = heEnergy(s, p, road).total - l.e0
+    let res: f64 = dE - l.work
+    return PrfClosure {
+        residual: res, relativeToThroughput: res / maxd(l.throughput, 1.0), relativeToInput: res / maxd(absd(l.input), 1.0),
+        deltaE: dE, input: l.input
+    }
+}
+
+
+# ---- Sensitivity ------------------------------------------------------------------------------------
+
+# Scale set with the rolling resistance moment factor (LMY) multiplied by k. LRES in mf62 scales the
+# residual aligning torque only.
+function prfScaleRolling(s: MfScale, k: f64) -> MfScale {
+    return MfScale { lfzo: s.lfzo, lcx: s.lcx, lmux: s.lmux, lex: s.lex, lkx: s.lkx, lhx: s.lhx, lvx: s.lvx, lcy: s.lcy, lmuy: s.lmuy, ley: s.ley, lky: s.lky, lkyc: s.lkyc, lkzc: s.lkzc, lhy: s.lhy, lvy: s.lvy, ltr: s.ltr, lres: s.lres, lxal: s.lxal, lyka: s.lyka, lvyka: s.lvyka, ls: s.ls, lmx: s.lmx, lvmx: s.lvmx, lmy: s.lmy * k, lmuv: s.lmuv }
+}
+
+# Copy of the parameters with one quantity multiplied by k. which: 0 sprung mass (inertia scaled with
+# it), 1 front spring rate, 2 all damper coefficients, 3 tire friction (LMUX and LMUY), 4 cold tire
+# pressure, 5 drag area, 6 rolling resistance (LMY). The CG height is not available: the chassis frame
+# origin is the CG and every hardpoint is measured from it.
+export function prfPerturb(p: HvParams, which: i32, k: f64) -> HvParams {
+    if which == 0 {
+        return ridWithMass(p, k)
+    }
+    if which == 1 {
+        return ridWithUnits(p, ridSpringScale(p.unitFront, k), p.unitRear)
+    }
+    if which == 2 {
+        return ridWithUnits(p, ridDamperScale(p.unitFront, k), ridDamperScale(p.unitRear, k))
+    }
+    if which == 3 {
+        let sc: MfScale = mfScaleMu(p.tire.scale, k, k)
+        return ridWithTire(p, ridTireWithScale(p.tire, sc))
+    }
+    if which == 4 {
+        return ridWithColdPressure(p, p.coldPressure * k)
+    }
+    if which == 5 {
+        return ridWithAero(p, ridAeroScaleDrag(p.aero, k))
+    }
+    return ridWithTire(p, ridTireWithScale(p.tire, prfScaleRolling(p.tire.scale, k)))
+}
+
+# Time from rest to 100 km/h, full throttle (the first part of prfLaunch).
+export function prfTime100(p: HvParams, dt: f64) -> f64 {
+    let road: RoadSurface = rsfFlat()
+    let mut s: HvState = hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1)
+    let mut hold: HvInput = rgInput()
+    hold.brake = 0.3
+    hold.gearRequest = 1
+    hold.absOn = 0
+    for i in 0 to ((1.0 / dt) as i32) {
+        s = hvStep(s, p, hold, road, dt).state
+    }
+    let mut go: HvInput = rgInput()
+    go.throttle = 1.0
+    go.absOn = 0
+    let t0: f64 = s.time
+    let mut vPrev: f64 = 0.0
+    while s.time - t0 < 30.0 {
+        s = hvStep(s, p, go, road, dt).state
+        let v: f64 = rgSpeed(s)
+        if v >= 27.77777777777778 {
+            return s.time - t0 - dt * (v - 27.77777777777778) / maxd(v - vPrev, 1.0e-9)
+        }
+        vPrev = v
+    }
+    return -1.0
+}
+
+# Wheel power (W) in a gear (0-based) at speed v from the engine map at full throttle.
+export function prfWheelPower(p: HvParams, v: f64, gear: i32) -> f64 {
+    let d: DtrParams = p.drive
+    let r: f64 = prfEffectiveRadius(p, v)
+    let ratio: f64 = d.gearRatios[gear] * d.finalDrive
+    let rpm: f64 = angularVelocityToRpm(v / r * ratio)
+    let gross: f64 = table2DBilinearClamped(d.engine.torqueMap, rpm, 1.0)
+    let w: f64 = rpmToAngularVelocity(rpm)
+    let net: f64 = gross - d.engine.params.constantFrictionTorque - d.engine.params.viscousFriction * w
+    return d.gearEfficiency * d.rearDiff.efficiency * net * w
+}
+
+export struct PrfDual {
+    speed: f64,
+    dSpeedDCda: f64,
+    gear: i32
+}
+
+# Top speed and its derivative with respect to the drag area, by NmDual arithmetic through a Newton solve of
+#   P_wheel(v) - 1/2 rho CdA v^3 - f_r(v) m g v = 0
+# in the gear that gives the highest speed. CdA is the dual variable, so the derivative of v follows by the
+# chain rule through the iteration. cdaFactor scales the base drag area before the solve (used for central differences). The wheel power and the rolling coefficient are real functions of v whose
+# slopes come from central differences.
+export function prfTopSpeedDual(p: HvParams, cdaFactor: f64) -> PrfDual {
+    let d: DtrParams = p.drive
+    let mass: f64 = hvTotalMass(p)
+    let cda0: f64 = prfDragArea(p) * cdaFactor
+    let v0: f64 = prfTopSpeedReference(p)
+    # Gear in use at v0: the highest gear whose rpm is within the redline and that still balances.
+    let mut gear: i32 = d.gearCount - 1
+    let mut found: bool = false
+    for gi in 0 to d.gearCount {
+        let g: i32 = d.gearCount - 1 - gi
+        let r: f64 = prfEffectiveRadius(p, v0)
+        let rpm: f64 = angularVelocityToRpm(v0 / r * d.gearRatios[g] * d.finalDrive)
+        if not found and rpm <= d.redlineRpm {
+            gear = g
+            found = true
+        }
+    }
+    let c: NmDual = nmdVar(cda0)
+    let mut v: NmDual = nmdConst(v0)
+    let h: f64 = 0.01
+    for it in 0 to 12 {
+        let vv: f64 = v.v
+        let pw: f64 = prfWheelPower(p, vv, gear)
+        let dpw: f64 = (prfWheelPower(p, vv + h, gear) - prfWheelPower(p, vv - h, gear)) / (2.0 * h)
+        let fr: f64 = prfRollingCoeff(p, vv, mass * 9.80665 / 4.0)
+        let frp: f64 = prfRollingCoeff(p, vv + h, mass * 9.80665 / 4.0)
+        let frm: f64 = prfRollingCoeff(p, vv - h, mass * 9.80665 / 4.0)
+        let roll: f64 = fr * mass * 9.80665 * vv
+        let dRoll: f64 = (frp * (vv + h) - frm * (vv - h)) / (2.0 * h) * mass * 9.80665
+        let v3: NmDual = nmdMul(v, nmdMul(v, v))
+        let aero: NmDual = nmdScale(nmdMul(c, v3), 0.5 * p.aero.airDensity)
+        let f: NmDual = nmdSub(NmDual { v: pw, d: dpw * v.d }, nmdAdd(aero, NmDual { v: roll, d: dRoll * v.d }))
+        let slope: f64 = dpw - 1.5 * p.aero.airDensity * cda0 * vv * vv - dRoll
+        v = nmdSub(v, nmdScale(f, 1.0 / slope))
+    }
+    return PrfDual { speed: v.v, dSpeedDCda: v.d, gear: gear }
+}

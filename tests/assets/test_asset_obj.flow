@@ -1,0 +1,58 @@
+# OBJ loader tests: a hand-written file with known answers, then the Chrono Audi meshes against the
+# vertex and triangle counts that tools/bake_audi_mesh.py printed.
+import "stdlib/render3d.flow"
+import physics.meshio { ObjMesh, objLoad, objFillPart }
+
+function close(a: f32, b: f32) -> bool {
+    return fabsf(a - b) < 0.0001
+}
+
+function main() -> i32 {
+    if !r3d_init(64, 48) { println("FAIL render3d init") return 99 }
+    let t: ObjMesh = objLoad("tests/assets/data/tiny.obj", 16384)
+    if !t.ok { println("FAIL tiny.obj not loaded") return 1 }
+    println("tiny parts, verts, tris:")
+    println(t.parts) println(t.nverts) println(t.ntris)
+    # quad (4 verts, 2 tris), triangle (3, 1), pentagon with negative indices (5, 3).
+    if t.parts != 3 or t.nverts != 12 or t.ntris != 6 { println("FAIL tiny counts") return 2 }
+    # The quad takes its colour from the red material, the triangle from its vertex colours, the
+    # pentagon from the blue material.
+    if !close(t.col[0], 1.0) or !close(t.col[1], 0.0) { println("FAIL material colour red") return 3 }
+    let tv: i32 = t.vstart[1] * 3
+    if !close(t.col[tv], 0.25) or !close(t.col[tv + 1], 0.5) or !close(t.col[tv + 2], 0.75) { println("FAIL vertex colour") return 4 }
+    let pv: i32 = t.vstart[2] * 3
+    if !close(t.col[pv + 2], 1.0) or !close(t.col[pv], 0.0) { println("FAIL material colour blue") return 5 }
+    # The quad normal is the file normal. The pentagon has none and gets the face normal (0, 0, 1).
+    if !close(t.nrm[2], 1.0) { println("FAIL file normal") return 6 }
+    if !close(t.nrm[pv + 2], 1.0) { println("FAIL face normal") return 7 }
+    # Negative indices: the triangle uses the last three vertices of its group.
+    if !close(t.pos[tv], 2.0) or !close(t.pos[tv + 3], 3.0) { println("FAIL negative index") return 8 }
+    if !close(t.maxX, 3.0) or !close(t.maxY, 6.0) or !close(t.minX, -0.5) { println("FAIL bounds") return 9 }
+    # Part cap: the same file with a cap of 4 vertices splits the pentagon group.
+    let c: ObjMesh = objLoad("tests/assets/data/tiny.obj", 5)
+    println("cap 5 parts:")
+    println(c.parts)
+    if c.ntris != 6 { println("FAIL cap triangles") return 10 }
+    # Chrono meshes. Expected counts from the bake tool. Detail 0 has 442 more vertices than the 38557 the tool
+    # reports, because corners on the cut between two parts appear in both.
+    let w: ObjMesh = objLoad("assets/vehicles/chrono_audi/derived/audi_wheel_lod1.obj", 16384)
+    let b1: ObjMesh = objLoad("assets/vehicles/chrono_audi/derived/audi_body_lod1.obj", 16384)
+    println("wheel lod1 verts, tris:") println(w.nverts) println(w.ntris)
+    println("body lod1 verts, tris, parts:") println(b1.nverts) println(b1.ntris) println(b1.parts)
+    if !w.ok or w.nverts != 937 or w.ntris != 2105 { println("FAIL wheel lod1 counts") return 11 }
+    if !b1.ok or b1.nverts != 3995 or b1.ntris != 8233 { println("FAIL body lod1 counts") return 12 }
+    let b0: ObjMesh = objLoad("assets/vehicles/chrono_audi/derived/audi_body_lod0.obj", 16384)
+    println("body lod0 verts, tris, parts:") println(b0.nverts) println(b0.ntris) println(b0.parts)
+    if !b0.ok or b0.nverts != 38999 or b0.ntris != 41868 or b0.parts != 3 { println("FAIL body lod0 counts") return 13 }
+    # Every part fits the render3d mesh.
+    for p in 0 to b0.parts {
+        let n: i32 = objFillPart(b0, p)
+        if n != b0.tcount[p] or r3d_mesh_verts() != b0.vcount[p] { println("FAIL part does not fit render3d") return 14 }
+    }
+    # The generic path: the original Chrono rim file has v/vt/vn corners, quads and a material.
+    let r: ObjMesh = objLoad("assets/vehicles/chrono_audi/mesh/audi_rim.obj", 16384)
+    println("source rim verts, tris:") println(r.nverts) println(r.ntris)
+    if !r.ok or r.ntris != 4808 { println("FAIL source rim") return 15 }
+    println("PASS asset obj")
+    return 0
+}

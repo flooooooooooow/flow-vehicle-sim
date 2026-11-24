@@ -1,0 +1,124 @@
+# @module vehicle.metrics.comfort
+# ISO 2631-1 frequency weighting Wk (vertical, seat) and the weighted r.m.s. acceleration.
+#
+# Analog weighting (ISO 2631-1:1997 Annex A form): band limiting Hh Hl, acceleration to velocity
+# transition Ht and upward step Hs,
+#   Hh = s^2 / (s^2 + sqrt2 w1 s + w1^2),   Hl = w2^2 / (s^2 + sqrt2 w2 s + w2^2)
+#   Ht = (1 + s/w3) / (s^2/w4^2 + s/(Q4 w4) + 1)
+#   Hs = (s^2 + w5/Q5 s + w5^2) / (s^2 + w6/Q6 s + w6^2)
+# with f1 = 0.4, f2 = 100, f3 = f4 = 12.5, Q4 = 0.63, f5 = 2.37, Q5 = 0.91, f6 = 3.35, Q6 = 0.91 Hz.
+# The overall gain cmfGain is a normalisation (1 with this form of Hs). The shape parameters were written from the standard's
+# Annex form as recalled and were not checked against the standard text in this work.
+# With that gain the factor at 5 Hz is 1.040, close to the tabulated one-third octave value as
+# recalled (1.039). Treat absolute comfort numbers as indicative and ratios between runs as reliable.
+# The digital filter is a bilinear transform of each section at the sample rate.
+# Exported names carry the cmf prefix.
+
+import vehicle.numeric { nmAlloc }
+
+export function cmfGain() -> f64 {
+    return 1.0
+}
+
+# Complex number as two f64 helpers: evaluate a polynomial in s = j w with real coefficients
+# c2 s^2 + c1 s + c0, returning real and imaginary parts through a two-element buffer.
+function cmfPoly(c2: f64, c1: f64, c0: f64, w: f64, out: ptr<f64>) -> void {
+    out[0] = c0 - c2 * w * w
+    out[1] = c1 * w
+}
+
+function cmfMagSq(re: f64, im: f64) -> f64 {
+    return re * re + im * im
+}
+
+# |Wk(j 2 pi f)|.
+export function cmfWkMagnitude(f: f64) -> f64 {
+    let tp: f64 = 6.283185307179586
+    let w: f64 = tp * f
+    let w1: f64 = tp * 0.4
+    let w2: f64 = tp * 100.0
+    let w3: f64 = tp * 12.5
+    let w4: f64 = tp * 12.5
+    let w5: f64 = tp * 2.37
+    let w6: f64 = tp * 3.35
+    let q4: f64 = 0.63
+    let q5: f64 = 0.91
+    let q6: f64 = 0.91
+    let r2: f64 = 1.4142135623730951
+    let t: ptr<f64> = nmAlloc(2)
+    # Numerators and denominators as magnitudes squared.
+    cmfPoly(1.0, 0.0, 0.0, w, t)
+    let hhN: f64 = cmfMagSq(t[0], t[1])
+    cmfPoly(1.0, r2 * w1, w1 * w1, w, t)
+    let hhD: f64 = cmfMagSq(t[0], t[1])
+    let hlN: f64 = w2 * w2 * w2 * w2
+    cmfPoly(1.0, r2 * w2, w2 * w2, w, t)
+    let hlD: f64 = cmfMagSq(t[0], t[1])
+    let htN: f64 = 1.0 + (w / w3) * (w / w3)
+    cmfPoly(1.0 / (w4 * w4), 1.0 / (q4 * w4), 1.0, w, t)
+    let htD: f64 = cmfMagSq(t[0], t[1])
+    cmfPoly(1.0, w5 / q5, w5 * w5, w, t)
+    let hsN: f64 = cmfMagSq(t[0], t[1])
+    cmfPoly(1.0, w6 / q6, w6 * w6, w, t)
+    let hsD: f64 = cmfMagSq(t[0], t[1])
+    let m2: f64 = (hhN / hhD) * (hlN / hlD) * (htN / htD) * (hsN / hsD)
+    return cmfGain() * sqrt(m2)
+}
+
+# Digital biquad, direct form II transposed. State z1, z2.
+export struct CmfBiquad {
+    b0: f64, b1: f64, b2: f64,
+    a1: f64, a2: f64,
+    z1: f64, z2: f64
+}
+
+# Bilinear transform of (n2 s^2 + n1 s + n0) / (d2 s^2 + d1 s + d0) at sample rate fs.
+export function cmfBiquad(n2: f64, n1: f64, n0: f64, d2: f64, d1: f64, d0: f64, fs: f64) -> CmfBiquad {
+    let k: f64 = 2.0 * fs
+    let a0: f64 = d2 * k * k + d1 * k + d0
+    let a1: f64 = 2.0 * (d0 - d2 * k * k)
+    let a2: f64 = d2 * k * k - d1 * k + d0
+    let b0: f64 = n2 * k * k + n1 * k + n0
+    let b1: f64 = 2.0 * (n0 - n2 * k * k)
+    let b2: f64 = n2 * k * k - n1 * k + n0
+    return CmfBiquad { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0, z1: 0.0, z2: 0.0 }
+}
+
+export function cmfRun(f: ptr<CmfBiquad>, x: f64) -> f64 {
+    let y: f64 = f.b0 * x + f.z1
+    f.z1 = f.b1 * x - f.a1 * y + f.z2
+    f.z2 = f.b2 * x - f.a2 * y
+    return y
+}
+
+# Weighted r.m.s. of a record sampled at fs (Hz). Runs the four Wk sections in series. The first
+# 5 seconds are skipped from the mean (filter settling) when the record is longer than 15 s.
+export function cmfWeightedRms(a: ptr<f64>, count: i32, fs: f64) -> f64 {
+    let tp: f64 = 6.283185307179586
+    let w1: f64 = tp * 0.4
+    let w2: f64 = tp * 100.0
+    let w3: f64 = tp * 12.5
+    let w4: f64 = tp * 12.5
+    let w5: f64 = tp * 2.37
+    let w6: f64 = tp * 3.35
+    let r2: f64 = 1.4142135623730951
+    let mut hh: CmfBiquad = cmfBiquad(1.0, 0.0, 0.0, 1.0, r2 * w1, w1 * w1, fs)
+    let mut hl: CmfBiquad = cmfBiquad(0.0, 0.0, w2 * w2, 1.0, r2 * w2, w2 * w2, fs)
+    let mut ht: CmfBiquad = cmfBiquad(0.0, 1.0 / w3, 1.0, 1.0 / (w4 * w4), 1.0 / (0.63 * w4), 1.0, fs)
+    let mut hs: CmfBiquad = cmfBiquad(1.0, w5 / 0.91, w5 * w5, 1.0, w6 / 0.91, w6 * w6, fs)
+    let skip: i32 = if (count as f64) > 15.0 * fs { (5.0 * fs) as i32 } else { 0 }
+    let mut sum: f64 = 0.0
+    let mut n: i32 = 0
+    for i in 0 to count {
+        let mut y: f64 = cmfRun(&hh, a[i])
+        y = cmfRun(&hl, y)
+        y = cmfRun(&ht, y)
+        y = cmfRun(&hs, y)
+        y = y * cmfGain()
+        if i >= skip {
+            sum = sum + y * y
+            n = n + 1
+        }
+    }
+    return sqrt(sum / (n as f64))
+}

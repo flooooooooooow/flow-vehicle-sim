@@ -1,0 +1,242 @@
+# @module engine.eng_map
+# Engine map generation, the table file the vehicle simulation loads, the adapter with the
+# same shape as Herbie's mapped engine, and the mean-value (map interpolation) engine.
+#
+# A map is a grid over engine speed (rpm) and throttle position (0 to 1) of steady-state results
+# from the full model: brake torque, indicated torque (the torque before friction and accessory
+# loss, which is what Herbie's gross torque map means), fuel flow, brake specific fuel
+# consumption, volumetric efficiency, spark advance, intake cam phase, intake manifold pressure
+# and exhaust temperature.
+#
+# Herbie's engine (libraries/vehicle-sim/third_party/herbie/src/engine.flow, mappedEngineStep) reads a Table2D with
+# x axis rpm, y axis throttle and values[xIndex * yCount + yIndex] in N m. eng_map_table returns
+# the indicated torque as such a table, so `mappedEngineStep(state, params, eng_map_table(m), ...)`
+# works with no change to libraries/vehicle-sim/src/vehicle. eng_torque_map(m, rpm, throttle) is the same lookup as a
+# function.
+
+import engine.eng_util { eng_alloc, eng_alloc_i, eng_abs, eng_max, eng_min, eng_clamp, eng_open, eng_close, eng_puts, eng_rads_to_rpm, eng_rpm_to_rads, ENG_PI }
+import engine.eng_params { EngParams }
+import engine.eng_engine { EngSys, EngCycle, eng_sys_new, eng_loss_torque, eng_fmep }
+import engine.eng_dyno { eng_dyno_point, eng_wot_point, ENG_SPARK_KNOCK }
+import herbie.maps { Table2D, table2DBilinearClamped }
+
+@unsafe extern {
+    function sscanf(s: ptr<u8>, fmt: string, ...) -> i32
+}
+
+extern {
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fprintf(f: ptr<void>, fmt: string, ...) -> i32
+    function fgets(buf: ptr<u8>, n: i32, f: ptr<void>) -> ptr<u8>
+    function fclose(f: ptr<void>) -> i32
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const ENG_MAP_NF: i32 = 12
+
+export struct EngMap {
+    nr: i32,
+    nt: i32,
+    rpm: ptr<f64>,
+    thr: ptr<f64>,
+    # fields stored [ir * nt + it]: torque, torque_ind, fuel (kg/s), bsfc (g/kWh), ve, spark,
+    # ivc, p_im (Pa), t_exh (K), lambda, knock, fmep (Pa)
+    torque: ptr<f64>,
+    tq_ind: ptr<f64>,
+    fuel: ptr<f64>,
+    bsfc: ptr<f64>,
+    ve: ptr<f64>,
+    spark: ptr<f64>,
+    ivc: ptr<f64>,
+    p_im: ptr<f64>,
+    t_exh: ptr<f64>,
+    lambda: ptr<f64>,
+    knock: ptr<f64>,
+    fmep: ptr<f64>
+}
+
+export function eng_map_alloc(nr: i32, nt: i32) -> EngMap {
+    let n: i32 = nr * nt
+    return EngMap { nr: nr, nt: nt, rpm: eng_alloc(nr), thr: eng_alloc(nt), torque: eng_alloc(n), tq_ind: eng_alloc(n), fuel: eng_alloc(n), bsfc: eng_alloc(n), ve: eng_alloc(n), spark: eng_alloc(n), ivc: eng_alloc(n), p_im: eng_alloc(n), t_exh: eng_alloc(n), lambda: eng_alloc(n), knock: eng_alloc(n), fmep: eng_alloc(n) }
+}
+
+# Fill the map by running the full model at each grid point. The intake cam phase at each speed is
+# the best full-throttle phase from the candidate list ivcs, and is kept at part throttle (the
+# part-throttle phase schedule of the real engine is not published).
+export function eng_map_build(pr: EngParams, rpm_ax: ptr<f64>, nr: i32, thr_ax: ptr<f64>, nt: i32, ivcs: ptr<f64>, nivc: i32, policy: i32) -> EngMap {
+    let m: EngMap = eng_map_alloc(nr, nt)
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    for i in 0 to nr {
+        m.rpm[i] = rpm_ax[i]
+    }
+    for j in 0 to nt {
+        m.thr[j] = thr_ax[j]
+    }
+    for i in 0 to nr {
+        let w: EngCycle = eng_wot_point(s, rpm_ax[i], ivcs, nivc, policy)
+        let ivc: f64 = s.pr.ivc
+        let mut j: i32 = nt - 1
+        while j >= 0 {
+            let mut c: EngCycle = w
+            if thr_ax[j] < 0.999 {
+                s.adv = 20.0
+                c = eng_dyno_point(s, rpm_ax[i], thr_ax[j], policy)
+            }
+            let k: i32 = i * nt + j
+            m.torque[k] = c.torque
+            m.tq_ind[k] = c.torque_ind
+            m.fuel[k] = c.m_fuel * rpm_ax[i] / 120.0
+            m.bsfc[k] = c.bsfc
+            m.ve[k] = c.ve
+            m.spark[k] = s.adv
+            m.ivc[k] = ivc
+            m.p_im[k] = c.p_im
+            m.t_exh[k] = c.t_exh
+            m.lambda[k] = c.lambda
+            m.knock[k] = c.knock
+            m.fmep[k] = c.fmep
+            j = j - 1
+        }
+    }
+    return m
+}
+
+# ---- Herbie-compatible views and lookups --------------------------------------------------
+
+function eng_table(m: EngMap, v: ptr<f64>) -> Table2D {
+    return Table2D { xAxis: m.rpm, yAxis: m.thr, values: v, xCount: m.nr, yCount: m.nt }
+}
+
+# Indicated (gross) torque map as Herbie's Table2D: x rpm, y throttle, N m.
+export function eng_map_table(m: EngMap) -> Table2D {
+    return eng_table(m, m.tq_ind)
+}
+
+# Brake torque map as a Table2D.
+export function eng_map_table_brake(m: EngMap) -> Table2D {
+    return eng_table(m, m.torque)
+}
+
+# The adapter: indicated torque at (rpm, throttle), the same lookup Herbie's mappedEngineStep does.
+export function eng_torque_map(m: EngMap, rpm: f64, throttle: f64) -> f64 {
+    return table2DBilinearClamped(eng_map_table(m), rpm, throttle)
+}
+
+export function eng_torque_brake(m: EngMap, rpm: f64, throttle: f64) -> f64 {
+    return table2DBilinearClamped(eng_map_table_brake(m), rpm, throttle)
+}
+
+# Fuel mass flow in kg/s.
+export function eng_fuel_map(m: EngMap, rpm: f64, throttle: f64) -> f64 {
+    return table2DBilinearClamped(eng_table(m, m.fuel), rpm, throttle)
+}
+
+export function eng_bsfc_map(m: EngMap, rpm: f64, throttle: f64) -> f64 {
+    return table2DBilinearClamped(eng_table(m, m.bsfc), rpm, throttle)
+}
+
+# Linear friction fit for Herbie's MappedEngineParameters (constantFrictionTorque plus
+# viscousFriction times angular velocity, N m): least squares of the model friction and accessory
+# torque between 1000 and 6000 rpm at warm oil temperature.
+export struct EngLinFric {
+    c0: f64,
+    c1: f64
+}
+
+export function eng_map_lin_friction(pr: EngParams) -> EngLinFric {
+    let n: i32 = 11
+    let mut sx: f64 = 0.0
+    let mut sy: f64 = 0.0
+    let mut sxx: f64 = 0.0
+    let mut sxy: f64 = 0.0
+    let vd_tot: f64 = ENG_PI / 4.0 * pr.bore * pr.bore * pr.stroke * (pr.ncyl as f64)
+    for i in 0 to n {
+        let rpm: f64 = 1000.0 + 500.0 * (i as f64)
+        let w: f64 = eng_rpm_to_rads(rpm)
+        let t: f64 = eng_fmep(pr, rpm, 363.15) * vd_tot / (4.0 * ENG_PI) + pr.acc_a + pr.acc_b * w
+        sx = sx + w
+        sy = sy + t
+        sxx = sxx + w * w
+        sxy = sxy + w * t
+    }
+    let nf: f64 = n as f64
+    let c1: f64 = (nf * sxy - sx * sy) / (nf * sxx - sx * sx)
+    let c0: f64 = (sy - c1 * sx) / nf
+    return EngLinFric { c0: c0, c1: c1 }
+}
+
+# ---- Table file ---------------------------------------------------------------------------
+
+# Write the map as CSV. First line "ENGMAP,nr,nt", then a header, then nr*nt rows in rpm-major
+# order.
+export function eng_map_write(m: EngMap, path: string) -> bool {
+    let f: ptr<void> = fopen(path, "wb")
+    if f == null {
+        return false
+    }
+    fprintf(f, "ENGMAP,%d,%d\n", m.nr, m.nt)
+    fprintf(f, "rpm,throttle,torque_Nm,torque_ind_Nm,fuel_kgps,bsfc_gpkWh,ve,spark_deg,ivc_deg,p_im_Pa,t_exh_K,lambda,knock,fmep_Pa\n")
+    for i in 0 to m.nr {
+        for j in 0 to m.nt {
+            let k: i32 = i * m.nt + j
+            fprintf(f, "%.3f,%.5f,%.5f,%.5f,%.9g,%.4f,%.5f,%.3f,%.2f,%.1f,%.2f,%.5f,%.4f,%.1f\n", m.rpm[i], m.thr[j], m.torque[k], m.tq_ind[k], m.fuel[k], m.bsfc[k], m.ve[k], m.spark[k], m.ivc[k], m.p_im[k], m.t_exh[k], m.lambda[k], m.knock[k], m.fmep[k])
+        }
+    }
+    fclose(f)
+    return true
+}
+
+# Read a map written by eng_map_write. Returns a map with nr = 0 when the file cannot be read.
+export function eng_map_read(path: string) -> EngMap {
+    let f: ptr<void> = fopen(path, "rb")
+    if f == null {
+        return eng_map_alloc(0, 0)
+    }
+    let buf: ptr<u8> = calloc(512, 1) as ptr<u8>
+    let nn: ptr<f64> = eng_alloc(16)
+    let ni: ptr<i32> = eng_alloc_i(4)
+    fgets(buf, 512, f)
+    if sscanf(buf, "ENGMAP,%d,%d", ni, ni + 1) != 2 {
+        fclose(f)
+        return eng_map_alloc(0, 0)
+    }
+    let m: EngMap = eng_map_alloc(ni[0], ni[1])
+    fgets(buf, 512, f)
+    for i in 0 to m.nr {
+        for j in 0 to m.nt {
+            fgets(buf, 512, f)
+            let got: i32 = sscanf(buf, "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", nn, nn + 1, nn + 2, nn + 3, nn + 4, nn + 5, nn + 6, nn + 7, nn + 8, nn + 9, nn + 10, nn + 11, nn + 12, nn + 13)
+            if got != 14 {
+                fclose(f)
+                return eng_map_alloc(0, 0)
+            }
+            let k: i32 = i * m.nt + j
+            m.rpm[i] = nn[0]
+            m.thr[j] = nn[1]
+            m.torque[k] = nn[2]
+            m.tq_ind[k] = nn[3]
+            m.fuel[k] = nn[4]
+            m.bsfc[k] = nn[5]
+            m.ve[k] = nn[6]
+            m.spark[k] = nn[7]
+            m.ivc[k] = nn[8]
+            m.p_im[k] = nn[9]
+            m.t_exh[k] = nn[10]
+            m.lambda[k] = nn[11]
+            m.knock[k] = nn[12]
+            m.fmep[k] = nn[13]
+        }
+    }
+    fclose(f)
+    return m
+}
+
+# ---- Mean-value engine --------------------------------------------------------------------
+
+# Speed update of the mean-value engine: J dw/dt = brake torque from the map minus the load.
+# Returns the new angular velocity (rad/s). Fuel is the map's fuel flow at the current state.
+export function eng_mv_step(m: EngMap, j: f64, omega: f64, throttle: f64, load: f64, dt: f64) -> f64 {
+    let rpm: f64 = eng_rads_to_rpm(omega)
+    let t: f64 = eng_torque_brake(m, rpm, throttle)
+    return eng_max(omega + dt * (t - load) / j, 1.0)
+}

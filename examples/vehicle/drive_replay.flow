@@ -1,0 +1,22 @@
+# The drive example fed from a recorded key table instead of the keyboard, for headless runs.
+# The table is in libraries/vehicle-sim/src/vehicle/drivescript.flow and goes through the same frame step as the live
+# window.
+#
+# Record: flow record examples/vehicle/drive_replay.flow --frames 480 --stride 2 --fps 15 --width 400 --gif docs/media/drive.gif
+
+import "stdlib/gfx.flow"
+import "stdlib/text.flow"
+import "stdlib/render3d.flow"
+import vehicle.driveview { driveSetup, driveOpen, driveRun }
+import vehicle.drivescript { SCRIPT_FRAMES }
+
+function main() -> i32 {
+    if !driveSetup() {
+        println("render3d init failed")
+        return 1
+    }
+    let g: Gfx = driveOpen("Vehicle drive replay")
+    driveRun(g, false, SCRIPT_FRAMES)
+    gfx_close(g)
+    return 0
+}

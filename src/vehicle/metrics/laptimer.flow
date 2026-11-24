@@ -1,0 +1,60 @@
+# @module vehicle.metrics.laptimer
+# Lap, sector and split timing from the distance travelled along a closed path. The caller
+# gives the progress s (metres along the path, increasing, not wrapped), the lap length and the
+# number of equal-length sectors. Split times are the elapsed lap time at each sector boundary.
+# Names carry an lt prefix.
+
+export struct LapTimer {
+    lapLength: f64,
+    sectors: i32,
+    lap: i32,
+    sector: i32,
+    lapStart: f64,
+    sectorStart: f64,
+    lastLap: f64,
+    bestLap: f64,
+    lastSector: f64,
+    split: f64
+}
+
+export function ltNew(lapLength: f64, sectors: i32) -> LapTimer {
+    return LapTimer {
+        lapLength: lapLength, sectors: sectors, lap: 0, sector: 0, lapStart: 0.0, sectorStart: 0.0,
+        lastLap: 0.0, bestLap: 0.0, lastSector: 0.0, split: 0.0
+    }
+}
+
+export function ltUpdate(t: LapTimer, time: f64, progress: f64) -> LapTimer {
+    let lapIndex: i32 = floor(progress / t.lapLength) as i32
+    let within: f64 = progress - (lapIndex as f64) * t.lapLength
+    let mut sec: i32 = floor(within / (t.lapLength / (t.sectors as f64))) as i32
+    if sec >= t.sectors {
+        sec = t.sectors - 1
+    }
+    let mut lap: i32 = t.lap
+    let mut sector: i32 = t.sector
+    let mut lapStart: f64 = t.lapStart
+    let mut sectorStart: f64 = t.sectorStart
+    let mut lastLap: f64 = t.lastLap
+    let mut bestLap: f64 = t.bestLap
+    let mut lastSector: f64 = t.lastSector
+    if lapIndex > lap {
+        lastLap = time - lapStart
+        lastSector = time - sectorStart
+        if bestLap <= 0.0 or lastLap < bestLap {
+            bestLap = lastLap
+        }
+        lap = lapIndex
+        lapStart = time
+        sectorStart = time
+        sector = 0
+    } elif sec > sector {
+        lastSector = time - sectorStart
+        sectorStart = time
+        sector = sec
+    }
+    return LapTimer {
+        lapLength: t.lapLength, sectors: t.sectors, lap: lap, sector: sector, lapStart: lapStart, sectorStart: sectorStart,
+        lastLap: lastLap, bestLap: bestLap, lastSector: lastSector, split: time - lapStart
+    }
+}

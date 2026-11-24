@@ -1,0 +1,109 @@
+import vehicle.drivetrain { DtrParams, DtrState, DtrOut, dtrCombustionSaloon, dtrElectricCar, dtrInit, dtrStoredEnergy, dtrWithDrive, dtrStep }
+import vehicle.diffs { difOpen, difLimitedSlip, difTorsen }
+import vehicle.drivetrainrig { DtrRig, DtrWheels, DtrRigOut, dtrRigStep, dtrRigCar }
+import vehicle.vmath { absd }
+
+struct Run {
+    wheel: f64,
+    rpm: f64,
+    fuel: f64,
+    residual: f64,
+    flow: f64,
+    work: f64,
+    events: i32,
+    speed100: f64
+}
+
+# Full-throttle launch on the car bench (1500 kg, all-wheel drive 40/60, Torsen front, limited slip
+# rear). Closure: integral of engine power equals the change in stored driveline energy plus the
+# driveline losses plus the power handed to the wheels. Shift impulses are reported separately
+# and left out of the balance (see the module header of vehicle.drivetrain).
+function launch(dt: f64, seconds: f64, awd: bool) -> Run {
+    let base: DtrParams = dtrCombustionSaloon()
+    let mut p: DtrParams = base
+    if awd {
+        p = dtrWithDrive(base, 0.4, difTorsen(), difLimitedSlip())
+    }
+    # Rear drive: the undriven front wheels are not on the bench, so the rear wheels carry the whole mass.
+    let mut mass: f64 = 1500.0
+    if not awd {
+        mass = 3000.0
+    }
+    let g: DtrRig = dtrRigCar(1.2, mass, 0.315)
+    let mut s: DtrState = dtrInit(p, 1, 0.0, 0.315, 0.9)
+    let mut w: DtrWheels = DtrWheels { w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
+    let e0: f64 = dtrStoredEnergy(p, s)
+    let mut work: f64 = 0.0
+    let mut res: f64 = 0.0
+    let mut flow: f64 = 0.0
+    let mut shiftE: f64 = 0.0
+    let mut t100: f64 = -1.0
+    let steps: i32 = (seconds / dt) as i32
+    for i in 0 to steps {
+        let o: DtrRigOut = dtrRigStep(p, g, s, w, 1.0, -1.0, -1, 0.0, 0.0, dt)
+        let q: DtrOut = o.out
+        work = work + q.enginePower * dt
+        res = res + (q.enginePower - q.clutchLoss - q.gearLoss - q.diffLoss - q.shaftLoss - q.wheelPower) * dt
+        flow = flow + (absd(q.enginePower) + absd(q.wheelPower)) * dt
+        shiftE = shiftE + q.shiftEnergy
+        s = q.state
+        w = o.wheels
+        if t100 < 0.0 and 0.5 * (w.w2 + w.w3) * 0.315 > 27.78 {
+            t100 = ((i + 1) as f64) * dt
+        }
+    }
+    let stored: f64 = dtrStoredEnergy(p, s) - e0
+    return Run {
+        wheel: w.w2, rpm: s.engineSpeed * 9.5493, fuel: s.fuelKg,
+        residual: (res - stored), flow: flow, work: work, events: s.lockEvents, speed100: t100
+    }
+}
+
+function main() -> i32 {
+    # 1. Energy closure with all-wheel drive over 6 s (includes shifts 1 to 3).
+    let a: Run = launch(0.001, 6.0, true)
+    println("AWD launch: engine work (kJ), closure residual (J), residual / engine work %, lock events:")
+    println(a.work / 1000.0)
+    println(a.residual)
+    println(100.0 * a.residual / a.work)
+    println(a.events)
+    if absd(a.residual / a.work) > 0.01 {
+        println("FAIL energy closure")
+        return 1
+    }
+    # 2. Step-size convergence of the state after 2 s against a 0.125 ms reference.
+    let ref: Run = launch(0.000125, 2.0, true)
+    let r2: Run = launch(0.002, 2.0, true)
+    let r1: Run = launch(0.001, 2.0, true)
+    let r05: Run = launch(0.0005, 2.0, true)
+    let e2: f64 = absd(r2.wheel - ref.wheel) / ref.wheel
+    let e1: f64 = absd(r1.wheel - ref.wheel) / ref.wheel
+    let e05: f64 = absd(r05.wheel - ref.wheel) / ref.wheel
+    println("wheel speed at 2 s, reference 0.125 ms:")
+    println(ref.wheel)
+    println("relative error at dt 2, 1, 0.5 ms (x1e6):")
+    println(e2 * 1.0e6)
+    println(e1 * 1.0e6)
+    println(e05 * 1.0e6)
+    println("engine rpm at 2 s, reference then 2 ms:")
+    println(ref.rpm)
+    println(r2.rpm)
+    if e2 > 0.01 or e1 > 0.005 or e05 > e1 + 1.0e-9 {
+        println("FAIL convergence")
+        return 2
+    }
+    # 3. Determinism: two identical runs are bit-identical.
+    let d1: Run = launch(0.001, 2.0, true)
+    let d2: Run = launch(0.001, 2.0, true)
+    if d1.wheel != d2.wheel or d1.rpm != d2.rpm or d1.fuel != d2.fuel {
+        println("FAIL determinism")
+        return 3
+    }
+    # 4. Sanity: 0 to 100 km/h on the rear drive bench with the 1500 kg load (no tire limit).
+    let rw: Run = launch(0.001, 12.0, false)
+    println("RWD bench 0-100 km/h without a tire limit (s), fuel to 12 s (kg):")
+    println(rw.speed100)
+    println(rw.fuel)
+    println("PASS dtr energy")
+    return 0
+}

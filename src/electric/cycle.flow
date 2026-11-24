@@ -1,0 +1,397 @@
+# @module electric.cycle
+# Standalone drive cycle simulation of the electric powertrain with thermal state. Prefix dc_ and Dc.
+#
+# Backward facing: the speed trace is given, the road load gives the wheel force, the gear gives
+# the shaft torque, the drive unit (electric.drive) gives the DC power, the auxiliaries are added and
+# the pack (electric.pack) supplies the terminal power. Thermal states advance together: pack modules and
+# cooling plate, motor winding, stator, rotor, housing and inverter, a coolant loop with a radiator and fan, and
+# the cabin with its HVAC.
+#
+# Speed trace: WLTC-LIKE and synthetic. The phase durations (589, 433, 455 and 323 s) and the peak speeds
+# of the phases (56.5, 76.6, 97.4 and 131.3 km/h) are those of the WLTP class 3 cycle. The shape between is a
+# hand written set of waypoints, not the official trace. Its distance, mean speed and accelerations are reported
+# by dc_trace_stats and are close to but not equal to the official cycle (23.27 km, 46.5 km/h).
+#
+# Road load: F = Crr m g + (1/2) rho CdA v^2 + m_eff a on level ground (Crr constant). Vehicle parameters are
+# assumptions for a compact car: m 1650 kg with driver, m_eff = 1.04 m, CdA 0.62 m^2, Crr 0.009, wheel radius
+# 0.31 m, gear ratio 9.0, gear efficiency 0.97 in both directions.
+# Energy ledger (all J, battery terminal side):
+#   E_term = E_aux + E_inertia + E_aero + E_roll + E_friction_brake + E_gear + E_copper + E_iron + E_mech + E_inverter - E_unmet
+# E_inertia is the change of kinetic energy. E_unmet is tractive energy the drive could not deliver (the trace is
+# followed anyway), reported so that the ledger closes. The ledger uses the power requested from the pack;
+# E_track is the integral of the difference between the pack terminal power it delivered and the request.
+# Heat ledger: pack heat + drive losses = change of stored thermal energy + coolant loop radiator duty + ambient losses.
+#
+# Coolant loop: one node of 21 kJ/K. The pack plate and the drive jacket take coolant from it and return heat to it. A
+# radiator with the NTU method (thermal.hx) rejects heat to ambient, with ram air and a fan that switches on at 35 C and
+# off at 30 C. No chiller. Pump power 100 W, fan power 250 W.
+
+import electric.cell { CellParams }
+import electric.pack { PkParams, PkPack, PkOut, PkLim, pk_params_default, pk_new, pk_free, pk_step, pk_limits, pk_current_for_power, pk_thermal_stored, pk_boundary_out, pk_equivalent }
+import electric.drive { ElParams, ElDrive, ElTherm, el_params_default, el_drive, el_torque_limit, el_regen_limit, el_therm_new, el_therm_free, el_therm_step, el_winding_temp, el_magnet_temp, el_inverter_temp, el_heat_to_coolant, el_heat_to_ambient, el_therm_stored }
+import thermal.tnet { TnNet, tn_new, tn_free, tn_node, tn_boundary, tn_link, tn_set_g, tn_set_source, tn_set_temp, tn_temp, tn_step, tn_link_flow, tn_stored }
+import thermal.cabin { CbParams, CbState, CbInputs, CbOutputs, cb_params_default, cb_new, cb_free, cb_step, cb_air_temp }
+import thermal.hx { hx_cross, HxResult, hx_ua_air, hx_ua_series, hx_equivalent_g, hx_air_flow, hx_fan_state }
+import thermal.tcorr { tc_air_density, tc_air_cp, tc_clamp, tc_max, tc_min }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export struct DcVehicle {
+    mass: f64,
+    massFactor: f64,
+    cda: f64,
+    crr: f64,
+    wheelR: f64,
+    gear: f64,
+    gearEff: f64,
+    auxBase: f64,
+    pumpPower: f64,
+    fanPower: f64
+}
+
+export struct DcConfig {
+    ambient: f64,
+    soc0: f64,
+    cabinMode: i32,
+    cabinSet: f64,
+    solar: f64,
+    dt: f64,
+    socFloor: f64
+}
+
+export struct DcLedger {
+    eTerm: f64,
+    eTermReq: f64,
+    eAux: f64,
+    eInertia: f64,
+    eAero: f64,
+    eRoll: f64,
+    eFric: f64,
+    eGear: f64,
+    eCu: f64,
+    eFe: f64,
+    eMech: f64,
+    eInv: f64,
+    eUnmet: f64,
+    ePackHeat: f64,
+    eRad: f64,
+    eAmb: f64,
+    eRegen: f64,
+    eTraction: f64,
+    dist: f64,
+    tCellMax: f64,
+    tWindMax: f64,
+    tMagMax: f64,
+    tInvMax: f64,
+    tCoolMax: f64,
+    iMax: f64,
+    iMin: f64,
+    pMax: f64,
+    limitSteps: i32,
+    steps: i32
+}
+
+export struct DcStep {
+    t: f64,
+    v: f64,
+    a: f64,
+    fWheel: f64,
+    tShaft: f64,
+    rpm: f64,
+    pDc: f64,
+    pAux: f64,
+    pTerm: f64,
+    iPack: f64,
+    vPack: f64,
+    soc: f64,
+    tCellMax: f64,
+    tCellMin: f64,
+    tCoolant: f64,
+    tWinding: f64,
+    tMagnet: f64,
+    tInverter: f64,
+    tCabin: f64,
+    pCu: f64,
+    pFe: f64,
+    pMech: f64,
+    pInv: f64,
+    pGear: f64,
+    pFric: f64,
+    pPackHeat: f64,
+    pHvac: f64,
+    eta: f64,
+    limited: i32
+}
+
+export struct DcSim {
+    veh: DcVehicle,
+    cfg: DcConfig,
+    pp: PkParams,
+    pack: PkPack,
+    el: ElParams,
+    therm: ElTherm,
+    cp: CbParams,
+    cabin: CbState,
+    loop: TnNet,
+    loopNode: i32,
+    loopAmb: i32,
+    lRad: i32,
+    fanOn: i32,
+    trace: ptr<f64>,
+    t: f64,
+    vPack: f64,
+    led: DcLedger
+}
+
+export function dc_vehicle_default() -> DcVehicle {
+    return DcVehicle { mass: 1650.0, massFactor: 1.04, cda: 0.62, crr: 0.009, wheelR: 0.31, gear: 9.0, gearEff: 0.97, auxBase: 300.0, pumpPower: 100.0, fanPower: 250.0 }
+}
+
+export function dc_config_default() -> DcConfig {
+    return DcConfig { ambient: 296.15, soc0: 0.9, cabinMode: 0, cabinSet: 295.15, solar: 0.0, dt: 0.5, socFloor: 0.05 }
+}
+
+# Speed trace waypoints, time [s] and speed [km/h], 81 points.
+function dc_wp_t() -> ptr<f64> {
+    let p: ptr<f64> = calloc(81, 8) as ptr<f64>
+    let a: array<f64, 81> = [0.0, 11.0, 25.0, 32.0, 45.0, 58.0, 75.0, 95.0, 115.0, 125.0, 140.0, 150.0, 165.0, 185.0, 215.0, 235.0, 250.0, 265.0, 285.0, 305.0, 330.0, 350.0, 362.0, 380.0, 400.0, 430.0, 455.0, 480.0, 500.0, 515.0, 530.0, 550.0, 570.0, 580.0, 589.0, 600.0, 625.0, 650.0, 680.0, 700.0, 720.0, 745.0, 775.0, 800.0, 830.0, 850.0, 870.0, 900.0, 930.0, 960.0, 990.0, 1010.0, 1022.0, 1035.0, 1060.0, 1090.0, 1120.0, 1150.0, 1180.0, 1215.0, 1250.0, 1280.0, 1310.0, 1350.0, 1390.0, 1420.0, 1450.0, 1477.0, 1490.0, 1520.0, 1550.0, 1580.0, 1610.0, 1640.0, 1670.0, 1700.0, 1730.0, 1760.0, 1780.0, 1792.0, 1800.0]
+    for i in 0 to 81 {
+        p[i] = a[i]
+    }
+    return p
+}
+
+function dc_wp_v() -> ptr<f64> {
+    let p: ptr<f64> = calloc(81, 8) as ptr<f64>
+    let a: array<f64, 81> = [0.0, 0.0, 28.0, 28.0, 0.0, 0.0, 35.0, 50.0, 56.5, 45.0, 10.0, 0.0, 0.0, 32.0, 45.0, 30.0, 0.0, 0.0, 25.0, 40.0, 36.0, 18.0, 0.0, 0.0, 30.0, 48.0, 40.0, 45.0, 25.0, 0.0, 0.0, 22.0, 35.0, 12.0, 0.0, 0.0, 40.0, 58.0, 76.6, 60.0, 45.0, 60.0, 70.0, 50.0, 20.0, 0.0, 0.0, 35.0, 55.0, 65.0, 50.0, 30.0, 10.0, 35.0, 60.0, 80.0, 97.4, 85.0, 70.0, 90.0, 76.0, 60.0, 70.0, 50.0, 40.0, 25.0, 10.0, 0.0, 0.0, 60.0, 95.0, 110.0, 125.0, 131.3, 118.0, 100.0, 115.0, 105.0, 60.0, 15.0, 0.0]
+    for i in 0 to 81 {
+        p[i] = a[i]
+    }
+    return p
+}
+
+# Speed at 1 s spacing, 1801 points, m/s.
+export function dc_trace_build() -> ptr<f64> {
+    let wt: ptr<f64> = dc_wp_t()
+    let wv: ptr<f64> = dc_wp_v()
+    let tr: ptr<f64> = calloc(1801, 8) as ptr<f64>
+    let mut j: i32 = 0
+    for k in 0 to 1801 {
+        let t: f64 = k as f64
+        while j < 79 and t > wt[j + 1] {
+            j = j + 1
+        }
+        let f: f64 = (t - wt[j]) / (wt[j + 1] - wt[j])
+        tr[k] = (wv[j] + f * (wv[j + 1] - wv[j])) / 3.6
+    }
+    return tr
+}
+
+export function dc_speed(tr: ptr<f64>, t: f64) -> f64 {
+    let tc: f64 = tc_clamp(t, 0.0, 1799.999)
+    let i: i32 = tc as i32
+    let f: f64 = tc - (i as f64)
+    return tr[i] + f * (tr[i + 1] - tr[i])
+}
+
+export function dc_new(veh: DcVehicle, cfg: DcConfig, pp: PkParams) -> DcSim {
+    let mut ppc: PkParams = pp
+    let pack: PkPack = pk_new(&ppc, cfg.soc0, cfg.ambient)
+    let mut el: ElParams = el_params_default()
+    let therm: ElTherm = el_therm_new(&el, cfg.ambient)
+    let mut cp: CbParams = cb_params_default()
+    let cabin: CbState = cb_new(&cp, cfg.ambient)
+    let mut loop: TnNet = tn_new(3, 2)
+    let node: i32 = tn_node(&loop, cfg.ambient, 21000.0)
+    let amb: i32 = tn_boundary(&loop, cfg.ambient)
+    let l_rad: i32 = tn_link(&loop, node, amb, 0.0)
+    let led: DcLedger = DcLedger {
+        eTerm: 0.0, eTermReq: 0.0, eAux: 0.0, eInertia: 0.0, eAero: 0.0, eRoll: 0.0, eFric: 0.0, eGear: 0.0, eCu: 0.0, eFe: 0.0, eMech: 0.0, eInv: 0.0, eUnmet: 0.0,
+        ePackHeat: 0.0, eRad: 0.0, eAmb: 0.0, eRegen: 0.0, eTraction: 0.0, dist: 0.0,
+        tCellMax: 0.0, tWindMax: 0.0, tMagMax: 0.0, tInvMax: 0.0, tCoolMax: 0.0, iMax: -1.0e9, iMin: 1.0e9, pMax: 0.0, limitSteps: 0, steps: 0
+    }
+    let mut sim: DcSim = DcSim {
+        veh: veh, cfg: cfg, pp: ppc, pack: pack, el: el, therm: therm, cp: cp, cabin: cabin, loop: loop, loopNode: node, loopAmb: amb, lRad: l_rad,
+        fanOn: 0, trace: dc_trace_build(), t: 0.0, vPack: 0.0, led: led
+    }
+    let o: ptr<f64> = calloc(2, 8) as ptr<f64>
+    pk_equivalent(&sim.pack, &sim.pp, o)
+    sim.vPack = o[0]
+    return sim
+}
+
+export function dc_free(s: ptr<DcSim>) -> void {
+    pk_free(&s.pack)
+    el_therm_free(&s.therm)
+    cb_free(&s.cabin)
+    tn_free(&s.loop)
+}
+
+export function dc_thermal_stored(s: ptr<DcSim>) -> f64 {
+    return pk_thermal_stored(&s.pack) + el_therm_stored(&s.therm) + tn_stored(&s.loop)
+}
+
+export function dc_pack_mean_soc(s: ptr<DcSim>) -> f64 {
+    let mut a: f64 = 0.0
+    for c in 0 to s.pack.ncell {
+        a = a + s.pack.soc[c]
+    }
+    return a / (s.pack.ncell as f64)
+}
+
+export function dc_kinetic(s: ptr<DcSim>, v: f64) -> f64 {
+    return 0.5 * s.veh.mass * s.veh.massFactor * v * v
+}
+
+# Advance one step of cfg.dt and return the telemetry of the step.
+export function dc_step(s: ptr<DcSim>) -> DcStep {
+    let dt: f64 = s.cfg.dt
+    let veh: DcVehicle = s.veh
+    let v0: f64 = dc_speed(s.trace, s.t)
+    let v1: f64 = dc_speed(s.trace, s.t + dt)
+    let vm: f64 = 0.5 * (v0 + v1)
+    let a: f64 = (v1 - v0) / dt
+    let rho: f64 = tc_air_density(s.cfg.ambient, 101325.0)
+    let m_eff: f64 = veh.mass * veh.massFactor
+    let mut f_roll: f64 = 0.0
+    if vm > 0.01 {
+        f_roll = veh.crr * veh.mass * 9.80665
+    }
+    let f_aero: f64 = 0.5 * rho * veh.cda * vm * vm
+    let f_inert: f64 = m_eff * a
+    let f_need: f64 = f_roll + f_aero + f_inert
+    let wm: f64 = veh.gear * vm / veh.wheelR
+    let tw: f64 = el_winding_temp(&s.therm)
+    let tm: f64 = el_magnet_temp(&s.therm)
+    let ti: f64 = el_inverter_temp(&s.therm)
+    # cabin and auxiliaries
+    let cin: CbInputs = CbInputs { ambient: s.cfg.ambient, solar: s.cfg.solar, speed: vm, setPoint: s.cfg.cabinSet, mode: s.cfg.cabinMode, heaterCoreHeat: 0.0 }
+    let cout: CbOutputs = cb_step(&s.cabin, &s.cp, cin, dt)
+    let t_loop: f64 = tn_temp(&s.loop, s.loopNode)
+    let fan_on: bool = hx_fan_state(s.fanOn == 1, t_loop, 308.15, 303.15)
+    s.fanOn = 0
+    if fan_on {
+        s.fanOn = 1
+    }
+    let mut p_fan: f64 = 0.0
+    if fan_on {
+        p_fan = veh.fanPower
+    }
+    let p_aux: f64 = veh.auxBase + veh.pumpPower + p_fan + cout.auxPower
+    # limits
+    let lim: PkLim = pk_limits(&s.pack, &s.pp)
+    let t_max: f64 = el_torque_limit(&s.el, wm, s.vPack, tw, tm, ti)
+    let p_chg: f64 = tc_max(lim.pChg - p_aux, 0.0)
+    let t_reg: f64 = el_regen_limit(&s.el, wm, s.vPack, tw, tm, ti, p_chg)
+    let mut t_req: f64 = 0.0
+    if wm > 1.0e-6 {
+        if f_need >= 0.0 {
+            t_req = f_need * veh.wheelR / (veh.gear * veh.gearEff)
+        } else {
+            t_req = f_need * veh.wheelR * veh.gearEff / veh.gear
+        }
+    }
+    let t_sh: f64 = tc_clamp(t_req, -t_reg, t_max)
+    let mut f_m: f64 = 0.0
+    if wm > 1.0e-6 {
+        if t_sh >= 0.0 {
+            f_m = t_sh * veh.gear * veh.gearEff / veh.wheelR
+        } else {
+            f_m = t_sh * veh.gear / (veh.gearEff * veh.wheelR)
+        }
+    }
+    let diff: f64 = f_m - f_need
+    let mut p_fric: f64 = 0.0
+    let mut p_unmet: f64 = 0.0
+    if diff > 0.0 {
+        p_fric = diff * vm
+    } else {
+        p_unmet = -diff * vm
+    }
+    let mut d: ElDrive = ElDrive { id: 0.0, iq: 0.0, te: 0.0, vabs: 0.0, iabs: 0.0, pShaft: 0.0, pDc: 0.0, lossCu: 0.0, lossFe: 0.0, lossMech: 0.0, lossInv: 0.0, eta: 0.0, limited: 0 }
+    if wm > 1.0e-6 {
+        d = el_drive(&s.el, t_sh, wm, s.vPack, tw, tm)
+    }
+    let p_sh: f64 = d.pShaft
+    let p_wm: f64 = f_m * vm
+    let p_gear: f64 = p_sh - p_wm
+    let p_term: f64 = d.pDc + p_aux
+    let mut i_pack: f64 = pk_current_for_power(&s.pack, &s.pp, p_term)
+    let mut limited: i32 = d.limited
+    if i_pack > lim.iDis {
+        i_pack = lim.iDis
+        limited = 1
+    }
+    if i_pack < -lim.iChg {
+        i_pack = -lim.iChg
+        limited = 1
+    }
+    # loop coolant inlet to the pack and jacket, flow capacity rates
+    let g_pack: f64 = 400.0
+    let g_jacket: f64 = 400.0
+    let po: PkOut = pk_step(&s.pack, &s.pp, i_pack, dt, t_loop, g_pack, s.cfg.ambient)
+    s.vPack = po.v
+    el_therm_step(&s.therm, &s.el, d, t_loop, g_jacket, s.cfg.ambient, dt)
+    # radiator link from the NTU method for the loop node
+    let mut fan_flow: f64 = 0.0
+    if fan_on {
+        fan_flow = 0.8
+    }
+    let m_air: f64 = hx_air_flow(rho, 0.30, vm, 0.35, fan_flow, 0.05)
+    let c_cool: f64 = g_pack + g_jacket
+    let ua: f64 = hx_ua_series(hx_ua_air(1200.0, m_air, 1.0), 4000.0)
+    let r: HxResult = hx_cross(ua, c_cool, t_loop, m_air * tc_air_cp(), s.cfg.ambient)
+    tn_set_g(&s.loop, s.lRad, hx_equivalent_g(r.eps, tc_min(c_cool, m_air * tc_air_cp()), c_cool))
+    let q_pack_loop: f64 = g_pack * (po.coolantOut - t_loop)
+    let q_motor_loop: f64 = el_heat_to_coolant(&s.therm)
+    tn_set_source(&s.loop, s.loopNode, q_pack_loop + q_motor_loop)
+    tn_step(&s.loop, dt)
+    # ledger
+    let l: ptr<DcLedger> = &s.led
+    l.eTerm = l.eTerm + po.p * dt
+    l.eTermReq = l.eTermReq + p_term * dt
+    l.eAux = l.eAux + p_aux * dt
+    l.eInertia = l.eInertia + f_inert * vm * dt
+    l.eAero = l.eAero + f_aero * vm * dt
+    l.eRoll = l.eRoll + f_roll * vm * dt
+    l.eFric = l.eFric + p_fric * dt
+    l.eGear = l.eGear + p_gear * dt
+    l.eCu = l.eCu + d.lossCu * dt
+    l.eFe = l.eFe + d.lossFe * dt
+    l.eMech = l.eMech + d.lossMech * dt
+    l.eInv = l.eInv + d.lossInv * dt
+    l.eUnmet = l.eUnmet + p_unmet * dt
+    l.ePackHeat = l.ePackHeat + po.heat * dt
+    l.eRad = l.eRad + tn_link_flow(&s.loop, s.lRad) * dt
+    # ambient losses of pack and drive: pack boundary flow minus the coolant carried part, plus the housing link
+    l.eAmb = l.eAmb + (pk_boundary_out(&s.pack) - g_pack * (po.coolantOut - t_loop) + el_heat_to_ambient(&s.therm)) * dt
+    if p_term < 0.0 {
+        l.eRegen = l.eRegen - p_term * dt
+    } else {
+        l.eTraction = l.eTraction + p_term * dt
+    }
+    l.dist = l.dist + vm * dt
+    l.tCellMax = tc_max(l.tCellMax, po.tMax)
+    l.tWindMax = tc_max(l.tWindMax, el_winding_temp(&s.therm))
+    l.tMagMax = tc_max(l.tMagMax, el_magnet_temp(&s.therm))
+    l.tInvMax = tc_max(l.tInvMax, el_inverter_temp(&s.therm))
+    l.tCoolMax = tc_max(l.tCoolMax, tn_temp(&s.loop, s.loopNode))
+    l.iMax = tc_max(l.iMax, i_pack)
+    l.iMin = tc_min(l.iMin, i_pack)
+    l.pMax = tc_max(l.pMax, p_term)
+    if limited == 1 {
+        l.limitSteps = l.limitSteps + 1
+    }
+    l.steps = l.steps + 1
+    s.t = s.t + dt
+    let rpm: f64 = wm * 9.549296585513721
+    let mut eta: f64 = d.eta
+    return DcStep {
+        t: s.t, v: v1, a: a, fWheel: f_m, tShaft: t_sh, rpm: rpm, pDc: d.pDc, pAux: p_aux, pTerm: p_term, iPack: i_pack, vPack: po.v, soc: po.socMean,
+        tCellMax: po.tMax, tCellMin: po.tMin, tCoolant: tn_temp(&s.loop, s.loopNode), tWinding: el_winding_temp(&s.therm), tMagnet: el_magnet_temp(&s.therm),
+        tInverter: el_inverter_temp(&s.therm), tCabin: cb_air_temp(&s.cabin), pCu: d.lossCu, pFe: d.lossFe, pMech: d.lossMech, pInv: d.lossInv,
+        pGear: p_gear, pFric: p_fric, pPackHeat: po.heat, pHvac: cout.auxPower, eta: eta, limited: limited
+    }
+}

@@ -1,0 +1,178 @@
+import vehicle.numeric { nmAlloc, nmFree, nmSolve, nmEigen, NmDual, nmdVar, nmdConst, nmdMul, nmdSin, nmdAtan, nmdDiv, nmdAdd }
+import vehicle.vmath { absd }
+
+# Largest distance from an expected value to the closest computed eigenvalue.
+function worstMatch(re: ptr<f64>, im: ptr<f64>, n: i32, er: ptr<f64>, ei: ptr<f64>) -> f64 {
+    let mut worst: f64 = 0.0
+    for k in 0 to n {
+        let mut best: f64 = 1.0e30
+        for j in 0 to n {
+            let d: f64 = sqrt((re[j] - er[k]) * (re[j] - er[k]) + (im[j] - ei[k]) * (im[j] - ei[k]))
+            if d < best {
+                best = d
+            }
+        }
+        if best > worst {
+            worst = best
+        }
+    }
+    return worst
+}
+
+function main() -> i32 {
+    # 1. Linear solve against a known solution (Hilbert-like 5x5, x = 1..5).
+    let n: i32 = 5
+    let a: ptr<f64> = nmAlloc(25)
+    let b: ptr<f64> = nmAlloc(5)
+    for i in 0 to 5 {
+        for j in 0 to 5 {
+            a[i * 5 + j] = 1.0 / ((i + j + 1) as f64) + (if i == j { 2.0 } else { 0.0 })
+        }
+    }
+    for i in 0 to 5 {
+        let mut s: f64 = 0.0
+        for j in 0 to 5 {
+            s = s + a[i * 5 + j] * ((j + 1) as f64)
+        }
+        b[i] = s
+    }
+    if nmSolve(a, b, 5) != 0 {
+        println("FAIL solve reports singular")
+        return 1
+    }
+    let mut errSolve: f64 = 0.0
+    for i in 0 to 5 {
+        errSolve = errSolve + absd(b[i] - ((i + 1) as f64))
+    }
+    println("solve error x1e12:")
+    println(errSolve * 1.0e12)
+    if errSolve > 1.0e-10 {
+        println("FAIL solve")
+        return 2
+    }
+    # 2. Companion matrix of (s+1)(s+2)(s+3)(s^2+2s+5): roots -1, -2, -3, -1 +- 2i.
+    # Polynomial: expand.
+    let c: ptr<f64> = nmAlloc(36)
+    # (s+1)(s+2)(s+3) = s^3 + 6 s^2 + 11 s + 6 ; times (s^2 + 2 s + 5)
+    # s^5 + 8 s^4 + 28 s^3 + 58 s^2 + 67 s + 30
+    let co: array<f64, 5> = [8.0, 28.0, 58.0, 67.0, 30.0]
+    for j in 0 to 5 {
+        c[j] = -co[j]
+    }
+    for i in 1 to 5 {
+        c[i * 5 + (i - 1)] = 1.0
+    }
+    let re: ptr<f64> = nmAlloc(5)
+    let im: ptr<f64> = nmAlloc(5)
+    let rc: i32 = nmEigen(c, 5, re, im)
+    let er: ptr<f64> = nmAlloc(5)
+    let ei: ptr<f64> = nmAlloc(5)
+    er[0] = -1.0
+    er[1] = -2.0
+    er[2] = -3.0
+    er[3] = -1.0
+    er[4] = -1.0
+    ei[0] = 0.0
+    ei[1] = 0.0
+    ei[2] = 0.0
+    ei[3] = 2.0
+    ei[4] = -2.0
+    let w1: f64 = worstMatch(re, im, 5, er, ei)
+    println("companion eigenvalue error x1e12:")
+    println(w1 * 1.0e12)
+    if rc != 0 or w1 > 1.0e-8 {
+        println("FAIL companion eigenvalues")
+        return 3
+    }
+    # 3. Symmetric 4x4 with known spectrum: 1D chain with free ends, eigenvalues 2 - 2 cos(k pi / 4)
+    # for the fixed-fixed chain of 3: use tridiag(-1,2,-1) n=3: 2 - sqrt2, 2, 2 + sqrt2.
+    let d: ptr<f64> = nmAlloc(9)
+    for i in 0 to 3 {
+        d[i * 3 + i] = 2.0
+        if i > 0 {
+            d[i * 3 + i - 1] = -1.0
+        }
+        if i < 2 {
+            d[i * 3 + i + 1] = -1.0
+        }
+    }
+    let re3: ptr<f64> = nmAlloc(3)
+    let im3: ptr<f64> = nmAlloc(3)
+    let rc3: i32 = nmEigen(d, 3, re3, im3)
+    let er3: ptr<f64> = nmAlloc(3)
+    let ei3: ptr<f64> = nmAlloc(3)
+    er3[0] = 2.0 - sqrt(2.0)
+    er3[1] = 2.0
+    er3[2] = 2.0 + sqrt(2.0)
+    let w2: f64 = worstMatch(re3, im3, 3, er3, ei3)
+    println("tridiagonal eigenvalue error x1e12:")
+    println(w2 * 1.0e12)
+    if rc3 != 0 or w2 > 1.0e-10 {
+        println("FAIL tridiagonal eigenvalues")
+        return 4
+    }
+    # 4. Damped oscillator m x'' + c x' + k x = 0, state (x, v): lambda = -zeta wn +- i wn sqrt(1 - zeta^2).
+    let m: f64 = 250.0
+    let k: f64 = 25000.0
+    let cd: f64 = 1500.0
+    let o: ptr<f64> = nmAlloc(4)
+    o[0] = 0.0
+    o[1] = 1.0
+    o[2] = -k / m
+    o[3] = -cd / m
+    let re2: ptr<f64> = nmAlloc(2)
+    let im2: ptr<f64> = nmAlloc(2)
+    nmEigen(o, 2, re2, im2)
+    let wn: f64 = sqrt(k / m)
+    let zeta: f64 = cd / (2.0 * sqrt(k * m))
+    let wd: f64 = wn * sqrt(1.0 - zeta * zeta)
+    let mag: f64 = sqrt(re2[0] * re2[0] + im2[0] * im2[0])
+    let zEst: f64 = -re2[0] / mag
+    println("oscillator wn error x1e12, zeta error x1e12:")
+    println(absd(mag - wn) * 1.0e12)
+    println(absd(zEst - zeta) * 1.0e12)
+    if absd(mag - wn) > 1.0e-9 or absd(zEst - zeta) > 1.0e-12 or absd(absd(im2[0]) - wd) > 1.0e-9 {
+        println("FAIL oscillator")
+        return 5
+    }
+    # 5. A random-ish 8x8 against its trace and determinant-free check: sum of eigenvalues = trace.
+    let g: ptr<f64> = nmAlloc(64)
+    let mut seed: f64 = 0.37
+    let mut trace: f64 = 0.0
+    for i in 0 to 8 {
+        for j in 0 to 8 {
+            seed = seed * 3.9 * (1.0 - seed)
+            g[i * 8 + j] = seed - 0.5
+        }
+        trace = trace + g[i * 8 + i]
+    }
+    let re8: ptr<f64> = nmAlloc(8)
+    let im8: ptr<f64> = nmAlloc(8)
+    let rc8: i32 = nmEigen(g, 8, re8, im8)
+    let mut sum: f64 = 0.0
+    let mut sumIm: f64 = 0.0
+    for i in 0 to 8 {
+        sum = sum + re8[i]
+        sumIm = sumIm + im8[i]
+    }
+    println("8x8 trace error x1e12:")
+    println(absd(sum - trace) * 1.0e12)
+    if rc8 != 0 or absd(sum - trace) > 1.0e-10 or absd(sumIm) > 1.0e-10 {
+        println("FAIL 8x8 trace")
+        return 6
+    }
+    # 6. Dual: d/dx [sin(x) atan(2x) / (1 + x)] at x = 0.7 against the closed form.
+    let x: NmDual = nmdVar(0.7)
+    let f: NmDual = nmdDiv(nmdMul(nmdSin(x), nmdAtan(nmdMul(nmdConst(2.0), x))), nmdAdd(nmdConst(1.0), x))
+    let u: f64 = sin(0.7) * atan(1.4)
+    let du: f64 = cos(0.7) * atan(1.4) + sin(0.7) * 2.0 / (1.0 + 1.96)
+    let exact: f64 = (du * 1.7 - u) / (1.7 * 1.7)
+    println("dual derivative error x1e15:")
+    println(absd(f.d - exact) * 1.0e15)
+    if absd(f.d - exact) > 1.0e-13 {
+        println("FAIL dual")
+        return 7
+    }
+    println("PASS numeric")
+    return 0
+}

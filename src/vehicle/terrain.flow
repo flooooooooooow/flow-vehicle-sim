@@ -1,0 +1,109 @@
+# @module vehicle.terrain
+# Regular-grid heightfield with bilinear sampling. Y is up. Grid node (i, j)
+# sits at x = originX + i cell, z = originZ + j cell. Samples outside the grid
+# clamp to the nearest edge cell. A second grid holds a road mask in [0, 1].
+
+import vehicle.vmath { Vec3d, vec, vnorm, clampd }
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+}
+
+export struct Terrain {
+    heights: ptr<f64>,
+    road: ptr<f64>,
+    count: i32,
+    cell: f64,
+    originX: f64,
+    originZ: f64
+}
+
+export function terrainNew(count: i32, cell: f64, originX: f64, originZ: f64) -> Terrain {
+    let n: i32 = count * count
+    let h: ptr<f64> = malloc((n * 8) as i64) as ptr<f64>
+    let r: ptr<f64> = malloc((n * 8) as i64) as ptr<f64>
+    for k in 0 to n {
+        h[k] = 0.0
+        r[k] = 0.0
+    }
+    return Terrain { heights: h, road: r, count: count, cell: cell, originX: originX, originZ: originZ }
+}
+
+export function terrainSet(t: Terrain, i: i32, j: i32, height: f64, road: f64) -> void {
+    t.heights[i * t.count + j] = height
+    t.road[i * t.count + j] = road
+}
+
+export function terrainNodeHeight(t: Terrain, i: i32, j: i32) -> f64 {
+    return t.heights[i * t.count + j]
+}
+
+export function terrainNodeRoad(t: Terrain, i: i32, j: i32) -> f64 {
+    return t.road[i * t.count + j]
+}
+
+struct Cell {
+    i: i32,
+    j: i32,
+    fx: f64,
+    fz: f64
+}
+
+function locate(t: Terrain, x: f64, z: f64) -> Cell {
+    let maxIndex: f64 = (t.count - 1) as f64
+    let gx: f64 = clampd((x - t.originX) / t.cell, 0.0, maxIndex - 1.0e-9)
+    let gz: f64 = clampd((z - t.originZ) / t.cell, 0.0, maxIndex - 1.0e-9)
+    let i: i32 = floor(gx) as i32
+    let j: i32 = floor(gz) as i32
+    return Cell { i: i, j: j, fx: gx - (i as f64), fz: gz - (j as f64) }
+}
+
+function sample(g: ptr<f64>, count: i32, c: Cell) -> f64 {
+    let h00: f64 = g[c.i * count + c.j]
+    let h01: f64 = g[c.i * count + c.j + 1]
+    let h10: f64 = g[(c.i + 1) * count + c.j]
+    let h11: f64 = g[(c.i + 1) * count + c.j + 1]
+    let a: f64 = h00 + (h10 - h00) * c.fx
+    let b: f64 = h01 + (h11 - h01) * c.fx
+    return a + (b - a) * c.fz
+}
+
+export function terrainHeight(t: Terrain, x: f64, z: f64) -> f64 {
+    return sample(t.heights, t.count, locate(t, x, z))
+}
+
+export function terrainRoad(t: Terrain, x: f64, z: f64) -> f64 {
+    return sample(t.road, t.count, locate(t, x, z))
+}
+
+# Partial derivatives (dh/dx, dh/dz) of the bilinear surface.
+export function terrainSlope(t: Terrain, x: f64, z: f64) -> Vec3d {
+    let c: Cell = locate(t, x, z)
+    let h00: f64 = t.heights[c.i * t.count + c.j]
+    let h01: f64 = t.heights[c.i * t.count + c.j + 1]
+    let h10: f64 = t.heights[(c.i + 1) * t.count + c.j]
+    let h11: f64 = t.heights[(c.i + 1) * t.count + c.j + 1]
+    let dx: f64 = ((h10 - h00) * (1.0 - c.fz) + (h11 - h01) * c.fz) / t.cell
+    let dz: f64 = ((h01 - h00) * (1.0 - c.fx) + (h11 - h10) * c.fx) / t.cell
+    return Vec3d { x: dx, y: 0.0, z: dz }
+}
+
+export function terrainNormal(t: Terrain, x: f64, z: f64) -> Vec3d {
+    let s: Vec3d = terrainSlope(t, x, z)
+    return vnorm(vec(-s.x, 1.0, -s.z))
+}
+
+# A flat or uniformly tilted plane: h = slopeX x + slopeZ z + base.
+export function terrainPlane(extent: f64, slopeX: f64, slopeZ: f64, base: f64) -> Terrain {
+    let n: i32 = 9
+    let cell: f64 = 2.0 * extent / ((n - 1) as f64)
+    let t: Terrain = terrainNew(n, cell, -extent, -extent)
+    for i in 0 to n {
+        for j in 0 to n {
+            let x: f64 = -extent + cell * (i as f64)
+            let z: f64 = -extent + cell * (j as f64)
+            terrainSet(t, i, j, slopeX * x + slopeZ * z + base, 0.0)
+        }
+    }
+    return t
+}

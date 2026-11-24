@@ -1,0 +1,27 @@
+import herbie.vehicle { QuarterCarParameters, QuarterCarState, quarterCarStep }
+import herbie.powertrain { LongitudinalParameters, LongitudinalState, longitudinalStep }
+
+function main() -> i32 {
+    let p: QuarterCarParameters = QuarterCarParameters {
+        sprungMass: 300.0, unsprungMass: 40.0,
+        suspensionStiffness: 16000.0, suspensionDamping: 1000.0,
+        tireStiffness: 200000.0, tireDamping: 0.0
+    }
+    let s: QuarterCarState = QuarterCarState { sprungPosition: 0.01, sprungVelocity: 0.0, unsprungPosition: 0.0, unsprungVelocity: 0.0 }
+    let n: QuarterCarState = quarterCarStep(s, p, 0.0, 0.0, 0.001)
+    if n.sprungVelocity >= 0.0 {
+        println("FAIL smoke: sprung mass should accelerate downwards")
+        return 1
+    }
+    let lp: LongitudinalParameters = LongitudinalParameters {
+        vehicleMass: 1000.0, wheelRadius: 0.3, dragArea: 2.0, dragCoefficient: 0.3,
+        airDensity: 1.225, rollingResistanceCoefficient: 0.01
+    }
+    let l: LongitudinalState = longitudinalStep(LongitudinalState { distance: 0.0, speed: 0.0 }, lp, 600.0, 0.0, 0.1)
+    if l.speed <= 0.0 {
+        println("FAIL smoke: longitudinal step should gain speed")
+        return 2
+    }
+    println("PASS herbie import smoke")
+    return 0
+}

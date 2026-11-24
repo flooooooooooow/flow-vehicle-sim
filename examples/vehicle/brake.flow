@@ -1,0 +1,86 @@
+# Emergency stop from 100 km/h in the combustion car with ABS. The car cruises for one
+# second, then the brake pedal goes to the floor. The HUD shows the weight moving forward,
+# the deceleration and the disc temperature from herbie.thermal.
+#
+# Record: flow record examples/vehicle/brake.flow --frames 75 --stride 1 --width 400 --gif docs/media/brake.gif
+
+import "stdlib/gfx.flow"
+import "stdlib/text.flow"
+import "stdlib/render3d.flow"
+import vehicle.vmath { Vec3d, vec, qrotate, vdot, absd }
+import vehicle.terrain { Terrain }
+import vehicle.track { Track, trackStraight, trackTerrain }
+import vehicle.driver { Path }
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, StepDiag, vehicleStep, vehicleAtRest, getWheelDiag, forwardSpeed, withVelocity, withWheelSpin }
+import vehicle.presets { combustionCar, combustionDriveStateAt }
+import vehicle.driveline { drivelineRpm }
+import vehicle.steering { SteerAngles, ackermannAngles }
+import vehicle.view { ChaseCamera, HudData, chaseInit, chaseStep, viewSetup, viewFrame }
+
+const WIN_W: i32 = 480
+const WIN_H: i32 = 360
+const DT: f64 = 0.002
+const STEPS_PER_FRAME: i32 = 40
+const MAX_FRAMES: i32 = 100000
+
+function main() -> i32 {
+    let track: Track = trackStraight(300.0, 4.5)
+    let terrain: Terrain = trackTerrain(track, 241, 1.5, -40.0, -180.0)
+    let path: Path = track.path
+    let car: VehicleParams = combustionCar()
+    let v0: f64 = 100.0 / 3.6
+    let start: VehicleState = vehicleAtRest(car, 0.0, 0.0, 0.0, terrain, combustionDriveStateAt(car.drive, 4, v0, car.tire.radius), 20.0)
+    let mut s: VehicleState = withWheelSpin(withVelocity(start, vec(v0, 0.0, 0.0)), v0 / car.tire.radius)
+    let mut cam: ChaseCamera = chaseInit(s)
+    if !viewSetup(WIN_W, WIN_H) {
+        println("render3d init failed")
+        return 1
+    }
+    let g: Gfx = gfx_open(WIN_W, WIN_H, "Emergency stop")
+    let wb: f64 = car.frontAxle + car.rearAxle
+    let mut inputs: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.0, regen: 0.0, ambient: 20.0 }
+    let mut diag: StepDiag = vehicleStep(s, car, inputs, terrain, DT).diag
+    let mut frame: i32 = 0
+    let mut time: f64 = 0.0
+    let mut brakeStart: f64 = -1.0
+    let mut brakeX: f64 = 0.0
+    while frame < MAX_FRAMES {
+        if !gfx_frame_pump(g) {
+            break
+        }
+        for k in 0 to STEPS_PER_FRAME {
+            let mut thr: f64 = 0.0
+            let mut brk: f64 = 0.0
+            if time < 1.0 {
+                thr = 0.18
+            } else {
+                brk = 1.0
+                if brakeStart < 0.0 {
+                    brakeStart = time
+                    brakeX = s.position.x
+                }
+            }
+            inputs = VehicleInputs { steer: 0.0, throttle: thr, brake: brk, regen: 0.0, ambient: 20.0 }
+            let res: StepResult = vehicleStep(s, car, inputs, terrain, DT)
+            s = res.state
+            diag = res.diag
+            time = time + DT
+        }
+        cam = chaseStep(cam, s, terrain, 8.5, 2.6, 0.6)
+        let ack: SteerAngles = ackermannAngles(wb, car.frontTrack, s.steer)
+        let accelX: f64 = vdot(s.acceleration, qrotate(s.orientation, vec(1.0, 0.0, 0.0)))
+        let hud: HudData = HudData {
+            speedKmh: forwardSpeed(s) * 3.6, rpm: drivelineRpm(car.drive, s.drive), gear: s.drive.gear, electric: false,
+            powerKw: 0.0, soc: 0.0,
+            load0: getWheelDiag(diag, 0).normal, load1: getWheelDiag(diag, 1).normal,
+            load2: getWheelDiag(diag, 2).normal, load3: getWheelDiag(diag, 3).normal,
+            throttle: inputs.throttle, brake: inputs.brake, time: time, label: "ABS STOP",
+            gLabel: "LONG G", gValue: absd(accelX) / 9.80665,
+            extraLabel: "DISC C", extraValue: s.brake0.temperature
+        }
+        viewFrame(g, WIN_W, WIN_H, cam, s, car, terrain, path, 0, ack.left, ack.right, hud)
+        frame = frame + 1
+    }
+    gfx_close(g)
+    return 0
+}

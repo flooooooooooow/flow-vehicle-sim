@@ -1,0 +1,29 @@
+# @module vehicle.steering
+# Ackermann steering geometry. The command is the bicycle-equivalent steer
+# angle at the axle centre. Positive turns left (+Y yaw with +X forward).
+# Wheel z is positive to the right, so the left wheel is at z = -track/2.
+
+import vehicle.vmath { absd, clampd }
+
+export struct SteerAngles {
+    left: f64,
+    right: f64
+}
+
+export function ackermannAngles(wheelbase: f64, track: f64, centerAngle: f64) -> SteerAngles {
+    if absd(centerAngle) < 1.0e-9 {
+        return SteerAngles { left: 0.0, right: 0.0 }
+    }
+    let radius: f64 = wheelbase / tan(centerAngle)
+    return SteerAngles {
+        left: atan(wheelbase / (radius - 0.5 * track)),
+        right: atan(wheelbase / (radius + 0.5 * track))
+    }
+}
+
+# Move the actual steer angle toward the command at a limited rate.
+export function steerActuator(current: f64, command: f64, maxAngle: f64, maxRate: f64, dt: f64) -> f64 {
+    let target: f64 = clampd(command, -maxAngle, maxAngle)
+    let step: f64 = maxRate * dt
+    return current + clampd(target - current, -step, step)
+}

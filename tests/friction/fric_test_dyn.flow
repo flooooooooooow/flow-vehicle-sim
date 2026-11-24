@@ -1,0 +1,291 @@
+# Dynamic checks of fric_wheel on a one-wheel rig (a quarter of a 1600 kg car): stiction on a 10 percent
+# slope, locked-wheel braking, energy ledger, determinism, mirror symmetry and the step-size sweep.
+# Run: flow run tests/friction/fric_test_dyn.flow
+import vehicle.tiremodel { TmParams, tmEffectiveRadius }
+import friction.fric_model { FricParams, FricState, FricInput, FricOut, fric_params, fric_init, fric_wheel, fric_input }
+import friction.fric_surface { FRIC_ASPHALT, FRIC_ICE }
+
+const G: f64 = 9.80665
+
+struct Run {
+    v: f64,
+    x: f64,
+    xMin: f64,
+    xMax: f64,
+    work: f64,
+    pTire: f64,
+    pRoad: f64,
+    dTs: f64,
+    dTc: f64,
+    ledgerIn: f64,
+    ledgerOut: f64,
+    maxFx: f64,
+    meanDecel: f64,
+    meanMu: f64,
+    vLate: f64,
+    xLate: f64,
+    nan: i32
+}
+
+# Locked wheel (omega = 0, a handbrake) on a plane of angle theta, quarter-car mass m, starting at v0.
+# Returns the log. Output windows: meanDecel is the mean deceleration while v is between hi and lo.
+function lockedRun(p: FricParams, surface: i32, theta: f64, m: f64, v0: f64, dt: f64, seconds: f64, hi: f64, lo: f64, wet: f64) -> Run {
+    let mut s: FricState = fric_init(20.0)
+    let fzv: f64 = m * G * cos(theta)
+    let drive: f64 = m * G * sin(theta)
+    let mut v: f64 = v0
+    let mut x: f64 = 0.0
+    let mut xMin: f64 = 0.0
+    let mut xMax: f64 = 0.0
+    let mut work: f64 = 0.0
+    let mut pT: f64 = 0.0
+    let mut pR: f64 = 0.0
+    let mut inE: f64 = 0.0
+    let mut outE: f64 = 0.0
+    let mut maxFx: f64 = 0.0
+    let mut dsum: f64 = 0.0
+    let mut dn: f64 = 0.0
+    let mut musum: f64 = 0.0
+    let mut vLate: f64 = 0.0
+    let mut xLate: f64 = 0.0
+    let mut nan: i32 = 0
+    let ts0: f64 = s.surface
+    let tc0: f64 = s.carcass
+    let n: i32 = (seconds / dt) as i32
+    for k in 0 to n {
+        let mut inp: FricInput = fric_input(0.0, v, 0.0, fzv, surface)
+        inp.wetness = wet
+        inp.tSurface = -999.0
+        let o: FricOut = fric_wheel(p, s, inp, dt)
+        s = o.state
+        let a: f64 = (o.fx + drive) / m
+        if v > lo and v < hi and v0 > 1.0 {
+            dsum = dsum + (-(a))
+            dn = dn + 1.0
+            musum = musum + (-o.fx) / fzv
+        }
+        work = work + o.slipPower * dt
+        pT = pT + o.powerTire * dt
+        pR = pR + o.powerRoad * dt
+        inE = inE + (o.powerTire + o.rollingPower) * dt
+        outE = outE + (o.heatLoss) * dt
+        let fa: f64 = if o.fx < 0.0 { -o.fx } else { o.fx }
+        if fa > maxFx {
+            maxFx = fa
+        }
+        v = v + a * dt
+        x = x + v * dt
+        if x < xMin {
+            xMin = x
+        }
+        if x > xMax {
+            xMax = x
+        }
+        if k == n / 5 {
+            vLate = v
+            xLate = x
+        }
+        if o.fx != o.fx or v != v {
+            nan = nan + 1
+        }
+    }
+    let dTs: f64 = s.surface - ts0
+    let dTc: f64 = s.carcass - tc0
+    let md: f64 = if dn > 0.0 { dsum / dn } else { 0.0 }
+    let mm: f64 = if dn > 0.0 { musum / dn } else { 0.0 }
+    return Run { v: v, x: x, xMin: xMin, xMax: xMax, work: work, pTire: pT, pRoad: pR, dTs: dTs, dTc: dTc,
+                 ledgerIn: inE, ledgerOut: outE, maxFx: maxFx, meanDecel: md, meanMu: mm, vLate: vLate, xLate: xLate, nan: nan }
+}
+
+
+# Wheel spin launch: quarter car of 400 kg, wheel inertia 1.2 kg m2, 900 N m on the wheel from rest.
+function launchRun(p: FricParams, dt: f64) -> f64 {
+    let mut s: FricState = fric_init(20.0)
+    let fz: f64 = 400.0 * G
+    let mut v: f64 = 0.0
+    let mut w: f64 = 0.0
+    let n: i32 = (3.0 / dt) as i32
+    for k in 0 to n {
+        let inp: FricInput = fric_input(w, v, 0.0, fz, FRIC_ASPHALT)
+        let o: FricOut = fric_wheel(p, s, inp, dt)
+        s = o.state
+        w = w + dt * (900.0 - o.fx * o.radius) / 1.2
+        v = v + dt * o.fx / 400.0
+        if w != w or v != v {
+            return -1.0
+        }
+    }
+    return v
+}
+
+function absd(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+function main() -> i32 {
+    let p: FricParams = fric_params()
+    let tm: TmParams = p.tm
+    let mut bad: i32 = 0
+    # ---- 1. Stiction: parked on a 10 percent slope for 60 s with the wheel locked
+    let theta: f64 = atan(0.10)
+    let r1: Run = lockedRun(p, FRIC_ASPHALT, theta, 400.0, 0.0, 0.002, 60.0, 0.0, 0.0, 0.0)
+    println("stiction, 10 percent slope, 60 s: final x (mm), max excursion (mm), speed (m/s):")
+    println(r1.x * 1000.0)
+    println((r1.xMax - r1.xMin) * 1000.0)
+    println(r1.v)
+    if absd(r1.v) > 1.0e-9 or (r1.xMax - r1.xMin) > 0.02 {
+        println("FAIL stiction")
+        bad = bad + 1
+    }
+    println("creep between 12 s and 60 s (displacement, m; the check compares the position at 12 s):")
+    let creep: f64 = r1.x - r1.xLate
+    println(creep)
+    if absd(creep) > 1.0e-7 {
+        println("FAIL creep")
+        bad = bad + 1
+    }
+    # The same slope on ice (mu 0.12 x 1.04 > 0.1) holds, and on wet ice at 20 percent it must slide.
+    let r1b: Run = lockedRun(p, FRIC_ICE, atan(0.20), 400.0, 0.0, 0.002, 20.0, 0.0, 0.0, 0.0)
+    println("ice, 20 percent slope (above the friction): speed after 20 s (m/s), should be sliding:")
+    println(r1b.v)
+    if r1b.v < 5.0 {
+        println("FAIL ice slides")
+        bad = bad + 1
+    }
+    # ---- 2. Locked wheel braking from 20 m/s
+    let r2: Run = lockedRun(p, FRIC_ASPHALT, 0.0, 400.0, 20.0, 0.002, 8.0, 16.0, 8.0, 0.0)
+    let aTable: f64 = 0.713 * 1.0438 * G
+    println("locked wheel braking, mean decel for 16 > v > 8 m/s (m/s2), table mu_k g (20 C start), mean mu:")
+    println(r2.meanDecel)
+    println(aTable)
+    println(r2.meanMu)
+    println("final speed (m/s), distance (m), v^2/(2a) (m):")
+    println(r2.v)
+    println(r2.x)
+    println(20.0 * 20.0 / (2.0 * r2.meanDecel))
+    if absd(r2.meanDecel - aTable) / aTable > 0.04 {
+        println("FAIL locked wheel deceleration")
+        bad = bad + 1
+    }
+    if absd(r2.v) > 0.01 {
+        println("FAIL does not come to rest")
+        bad = bad + 1
+    }
+    # ---- 3. Energy ledger of the same run
+    let ke: f64 = 0.5 * 400.0 * 20.0 * 20.0
+    println("energy: friction work (J), kinetic energy (J), heat into tire + road (J):")
+    println(r2.work)
+    println(ke)
+    println(r2.pTire + r2.pRoad)
+    if absd(r2.work - ke) / ke > 0.03 {
+        println("FAIL work against kinetic energy")
+        bad = bad + 1
+    }
+    if absd(r2.pTire + r2.pRoad - r2.work) / r2.work > 1.0e-9 {
+        println("FAIL heat split")
+        bad = bad + 1
+    }
+    let stored: f64 = tm.cSurface * r2.dTs + tm.cCarcass * r2.dTc
+    println("tire thermal ledger: stored (J), heat in - heat out (J), relative error:")
+    println(stored)
+    println(r2.ledgerIn - r2.ledgerOut)
+    println(absd(stored - (r2.ledgerIn - r2.ledgerOut)) / stored)
+    if absd(stored - (r2.ledgerIn - r2.ledgerOut)) / stored > 1.0e-9 {
+        println("FAIL thermal ledger")
+        bad = bad + 1
+    }
+    println("tire share of the sliding heat:")
+    println(r2.pTire / r2.work)
+    # ---- 4. Determinism
+    let r2b: Run = lockedRun(p, FRIC_ASPHALT, 0.0, 400.0, 20.0, 0.002, 8.0, 16.0, 8.0, 0.0)
+    if r2b.x != r2.x or r2b.work != r2.work or r2b.v != r2.v {
+        println("FAIL determinism")
+        bad = bad + 1
+    } else {
+        println("determinism: two runs identical")
+    }
+    # ---- 5. Mirror symmetry
+    let sR: FricState = fric_init(20.0)
+    let mut iR: FricInput = fric_input(60.0, 18.0, 1.5, 3924.0, FRIC_ASPHALT)
+    iR.gamma = 0.02
+    let mut iL: FricInput = iR
+    iL.mirror = -1.0
+    iL.vy = -iR.vy
+    iL.gamma = -iR.gamma
+    let mut oR: FricOut = fric_wheel(p, sR, iR, 0.002)
+    let mut oL: FricOut = fric_wheel(p, sR, iL, 0.002)
+    let mut sRr: FricState = oR.state
+    let mut sLl: FricState = oL.state
+    for k in 0 to 300 {
+        oR = fric_wheel(p, sRr, iR, 0.002)
+        oL = fric_wheel(p, sLl, iL, 0.002)
+        sRr = oR.state
+        sLl = oL.state
+    }
+    println("mirror: Fx right, left; Fy right, left; Mz right, left:")
+    println(oR.fx)
+    println(oL.fx)
+    println(oR.fy)
+    println(oL.fy)
+    println(oR.mz)
+    println(oL.mz)
+    if absd(oR.fx - oL.fx) > 1.0e-9 or absd(oR.fy + oL.fy) > 1.0e-9 or absd(oR.mz + oL.mz) > 1.0e-9 {
+        println("FAIL mirror symmetry")
+        bad = bad + 1
+    }
+    # Axle sum at zero slip angle: the ply-steer shift of the file cancels between the two sides.
+    let mut z0: FricInput = fric_input(60.0, 18.0, 0.0, 3924.0, FRIC_ASPHALT)
+    let mut z1: FricInput = z0
+    z1.mirror = -1.0
+    let a0: FricOut = fric_wheel(p, fric_init(20.0), z0, 0.002)
+    let a1: FricOut = fric_wheel(p, fric_init(20.0), z1, 0.002)
+    println("zero slip angle: Fy of one tire (the file shift), axle sum:")
+    println(a0.fy)
+    println(a0.fy + a1.fy)
+    if absd(a0.fy + a1.fy) > 1.0e-9 {
+        println("FAIL axle sum")
+        bad = bad + 1
+    }
+    # ---- 6. Step size sweep: stop from 20 m/s, locked
+    let mut dts: array<f64, 4> = [0.0005, 0.001, 0.002, 0.004]
+    let mut ref: f64 = 0.0
+    for k in 0 to 4 {
+        let dt: f64 = dts[k]
+        let r: Run = lockedRun(p, FRIC_ASPHALT, 0.0, 400.0, 20.0, dt, 8.0, 16.0, 8.0, 0.0)
+        println("dt (ms), stop distance (m), final speed, max Fx (N), nan count:")
+        println(dt * 1000.0)
+        println(r.x)
+        println(r.v)
+        println(r.maxFx)
+        println(r.nan)
+        if k == 0 {
+            ref = r.x
+        }
+        if r.nan > 0 or absd(r.x - ref) / ref > 0.01 or r.maxFx > 1.3 * 1.05 * 3924.0 or absd(r.v) > 0.01 {
+            println("FAIL step size")
+            bad = bad + 1
+        }
+    }
+    # launch with wheelspin: speed after 3 s at each step size
+    let mut vl: array<f64, 4> = [0.0, 0.0, 0.0, 0.0]
+    for k in 0 to 4 {
+        vl[k] = launchRun(p, dts[k])
+    }
+    println("wheelspin launch, speed after 3 s at 0.5, 1, 2, 4 ms (m/s):")
+    for k in 0 to 4 {
+        println(vl[k])
+    }
+    for k in 1 to 4 {
+        if vl[k] < 0.0 or absd(vl[k] - vl[0]) / vl[0] > 0.02 {
+            println("FAIL launch step size")
+            bad = bad + 1
+        }
+    }
+    if bad == 0 {
+        println("PASS fric_test_dyn")
+    }
+    return bad
+}

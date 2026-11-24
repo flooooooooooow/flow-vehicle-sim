@@ -1,0 +1,130 @@
+# Combustion vehicle warm-up: cold start to thermostat opening and on to a loaded steady state.
+# Constant load: 15 kW brake power at 2500 rpm, 25 m/s, ambient 20 C, no heater.
+# The fuel power follows from the indicated efficiency and the oil temperature dependent friction.
+#   1  energy balance of the whole loop (fuel power in, brake work, exhaust, boundary heat, stored heat)
+#   2  time to thermostat opening against the lumped estimate C dT / Q
+#   3  steady state: radiator duty closes the heat balance, coolant temperature inside the thermostat range
+#   4  friction scale and oil temperature, cold versus warm
+#   5  hill climb on a hot day (38 C, 10 m/s, 60 kW at 3500 rpm): thermostat past half open, fan on, steady below 383 K
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import thermal.tnet { tn_stored, tn_boundary_out, tn_temp, tn_link_flow }
+import thermal.tcorr { tc_air_cp }
+import thermal.engcool { EcParams, EcInputs, EcHeat, EcState, ec_params_default, ec_heat_split, ec_new, ec_step, ec_free, ec_coolant_temp, ec_oil_temp, ec_block_temp, ec_friction_scale, ec_fan_power, ec_oil_nu }
+
+extern {
+    function fabs(x: f64) -> f64
+}
+
+function fuel_power(p: ptr<EcParams>, brake: f64, fric_scale: f64, rpm: f64) -> f64 {
+    # friction torque 18 N m at 2500 rpm when warm (assumption), indicated efficiency 0.38 (assumption)
+    let fric: f64 = 18.0 * fric_scale * rpm * 0.10471975512
+    return (brake + fric) / 0.38
+}
+
+function hill_climb() -> void {
+    let mut p: EcParams = ec_params_default()
+    let mut s: EcState = ec_new(&p, 363.15)
+    let dt: f64 = 0.1
+    let rpm: f64 = 3500.0
+    let brake: f64 = 60000.0
+    let mut fan_seen: bool = false
+    for i in 0 to 18000 {
+        let fs: f64 = ec_friction_scale(&p, ec_oil_temp(&s))
+        let fuel: f64 = fuel_power(&p, brake, fs, rpm)
+        let h: EcHeat = ec_heat_split(&p, fuel, brake)
+        let inp: EcInputs = EcInputs { rpm: rpm, fuelPower: fuel, brakePower: brake, vehicleSpeed: 10.0, ambient: 311.15, underhood: 321.15, cabinAir: 300.0, blowerFlow: 0.05, heaterOpen: 0.0 }
+        ec_step(&s, &p, inp, h, dt)
+        if s.fanOn == 1 {
+            fan_seen = true
+        }
+    }
+    tk_value("hill climb jacket temperature [K]", ec_coolant_temp(&s))
+    tk_value("hill climb oil temperature [K]", ec_oil_temp(&s))
+    tk_value("hill climb radiator duty [kW]", s.radDuty / 1000.0)
+    tk_value("hill climb lift", s.lift)
+    tk_check("hill climb: fan was used", fan_seen)
+    tk_check("hill climb: thermostat past half open", s.lift > 0.5)
+    tk_check("hill climb: oil below 423 K (150 C)", ec_oil_temp(&s) < 423.15)
+    tk_check("hill climb: jacket below 383 K (110 C)", ec_coolant_temp(&s) < 383.15)
+    ec_free(&s)
+}
+
+function main() -> i32 {
+    let mut p: EcParams = ec_params_default()
+    let mut s: EcState = ec_new(&p, 293.15)
+    let dt: f64 = 0.1
+    let mut t: f64 = 0.0
+    let mut t_open: f64 = -1.0
+    let mut t_fan: f64 = -1.0
+    let mut e_fuel: f64 = 0.0
+    let mut e_brake: f64 = 0.0
+    let mut e_exh: f64 = 0.0
+    let mut e_amb: f64 = 0.0
+    let mut e_bnd: f64 = 0.0
+    let e0: f64 = tn_stored(&s.net)
+    let rpm: f64 = 2500.0
+    let brake: f64 = 15000.0
+    let mut q_in_at_open: f64 = 0.0
+    let mut c_total: f64 = p.cBlock + p.cHead + p.cJacket + p.cMix + p.cHeater + p.cRadiator + p.cOil
+    let mut first_rad: f64 = 0.0
+    for i in 0 to 36000 {
+        let fs: f64 = ec_friction_scale(&p, ec_oil_temp(&s))
+        let fuel: f64 = fuel_power(&p, brake, fs, rpm)
+        let h: EcHeat = ec_heat_split(&p, fuel, brake)
+        let inp: EcInputs = EcInputs { rpm: rpm, fuelPower: fuel, brakePower: brake, vehicleSpeed: 25.0, ambient: 293.15, underhood: 293.15, cabinAir: 293.15, blowerFlow: 0.05, heaterOpen: 0.0 }
+        ec_step(&s, &p, inp, h, dt)
+        t = t + dt
+        e_fuel = e_fuel + dt * fuel
+        e_brake = e_brake + dt * brake
+        e_exh = e_exh + dt * h.qExhaust
+        e_amb = e_amb + dt * h.qAmbient
+        e_bnd = e_bnd + dt * tn_boundary_out(&s.net)
+        if t_open < 0.0 and ec_coolant_temp(&s) >= p.statOpenT {
+            t_open = t
+            q_in_at_open = h.qHead + h.qBlock + h.qOil
+        }
+        if t_fan < 0.0 and s.fanOn == 1 {
+            t_fan = t
+        }
+    }
+    let de: f64 = tn_stored(&s.net) - e0
+    # fuel = brake + exhaust + ambient + (heat into the loop); the loop stores de and loses e_bnd
+    let balance: f64 = e_fuel - (e_brake + e_exh + e_amb + de + e_bnd)
+    tk_value("fuel energy [MJ]", e_fuel / 1.0e6)
+    tk_value("stored in loop [MJ]", de / 1.0e6)
+    tk_value("lost to boundaries (radiator, underhood air) [MJ]", e_bnd / 1.0e6)
+    tk_value("energy residual [J]", balance)
+    tk_check("engine energy balance closes to 1e-6 of fuel energy", fabs(balance) < 1.0e-6 * e_fuel)
+
+    tk_value("time to thermostat opening [s]", t_open)
+    let t_lump: f64 = c_total * (p.statOpenT - 293.15) / q_in_at_open
+    tk_value("lumped estimate C dT / Q [s]", t_lump)
+    tk_value("ratio simulated over lumped", t_open / t_lump)
+    tk_check("thermostat opens within 0.5 to 1.3 of the lumped estimate", t_open / t_lump > 0.5 and t_open / t_lump < 1.3)
+    tk_value("time to first fan on [s]", t_fan)
+
+    let tj: f64 = ec_coolant_temp(&s)
+    tk_value("final jacket temperature [K]", tj)
+    tk_value("final block temperature [K]", ec_block_temp(&s))
+    tk_value("final oil temperature [K]", ec_oil_temp(&s))
+    tk_value("final radiator duty [kW]", s.radDuty / 1000.0)
+    tk_value("thermostat lift", s.lift)
+    tk_check("jacket temperature inside thermostat band plus fan margin", tj > p.statOpenT and tj < p.fanOnT + 3.0)
+    # steady heat balance: the heat into the loop leaves by the radiator and the underhood air
+    let fs: f64 = ec_friction_scale(&p, ec_oil_temp(&s))
+    let fuel: f64 = fuel_power(&p, brake, fs, rpm)
+    let h: EcHeat = ec_heat_split(&p, fuel, brake)
+    let qin: f64 = h.qHead + h.qBlock + h.qOil
+    let qout: f64 = tn_boundary_out(&s.net)
+    tk_value("steady heat in [kW]", qin / 1000.0)
+    tk_value("steady heat out [kW]", qout / 1000.0)
+    tk_check("steady state: heat out within 2 percent of heat in", fabs(qout - qin) < 0.02 * qin)
+    tk_check("oil friction scale warm is close to 1", ec_friction_scale(&p, ec_oil_temp(&s)) < 1.25)
+    tk_value("friction scale warm", ec_friction_scale(&p, ec_oil_temp(&s)))
+    tk_value("friction scale at 20 C oil", ec_friction_scale(&p, 293.15))
+    tk_check("cold oil raises friction", ec_friction_scale(&p, 293.15) > 1.5)
+    tk_value("oil viscosity at 20 C [mm2/s]", ec_oil_nu(&p, 293.15))
+    ec_free(&s)
+    hill_climb()
+    return tk_finish()
+}

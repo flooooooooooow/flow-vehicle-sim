@@ -1,0 +1,989 @@
+# @module aero.aero_vehicle
+# Vehicle-level aerodynamics in one module: reference vehicles and the drag and downforce build-up
+# (aero_vehicle), response surface fitting (aero_fit) and the evaluator used by the vehicle code
+# (aero_forces). The generated coefficient tables sit between the GENERATED markers at the end.
+
+import .aero_solvers { aero_pi, aero_abs, aero_min, aero_max, aero_clamp, aero_f64s, aero_i32s, aero_clock, aero_isa_density, aero_air_viscosity, aero_lu_solve, aero_out, aero_line, aero_num, aero_check_rel, aero_check_range, aero_check, aero_finish, aero_csv_open, aero_csv_text, aero_csv_num, aero_csv_close, AeroLLT, aero_llt, aero_cla_elliptic, aero_cla_helmbold, aero_cdi, aero_wieselsberger, aero_elliptic_ground_ratio, aero_thin_airfoil_cl, aero_alpha_l0_naca, AeroLattice, AeroLoads, aero_lat_new, aero_lat_npanels, aero_lat_nsurf, aero_seg_vel, aero_inf_vel, aero_hs_vel, aero_hs_vel_ground, aero_camber, aero_set_span_blend, aero_span_t, aero_cosine, aero_lat_add_surface, aero_lat_add_trapezoid, aero_lat_add_ellipse, aero_lat_add_flapped, aero_pose_point, aero_lat_pose, aero_lat_solve, aero_lat_induced, aero_lat_area, aero_lat_loads, aero_lat_trefftz, AeroMesh, aero_mesh_new, aero_mesh_nnodes, aero_mesh_npanels, aero_mesh_nwake, aero_mesh_node, aero_mesh_poly, aero_mesh_pose, aero_mesh_finalize, aero_omega_tri, aero_omega_poly, aero_int_inv_r, aero_pan_infl, aero_pan_solve, aero_pan_cp, aero_pan_loads, aero_pan_trefftz, aero_mesh_frontal_area, aero_mesh_loft, aero_mesh_cap, aero_mesh_ellipsoid, aero_mesh_sphere, aero_mesh_cylinder, aero_naca_half_thickness, aero_mesh_wing, aero_mesh_carbody, aero_cf_laminar, aero_cf_turbulent, aero_cf_mixed, aero_ff_body, aero_ff_wing, aero_friction_cda, aero_mesh_wetted_area, aero_cd_sphere, aero_cd_dome, aero_cd_plate_normal, aero_bluff_cda, aero_cd_wheel_exposed, aero_cl_wheel_exposed, aero_wheel_shield_road, aero_wheel_cda, aero_stratford, aero_base_replace, aero_centerline, aero_centerline_body, aero_base_replace0, aero_slender_side_area }
+
+
+# ================================================================================
+# from aero_vehicle.flow
+# ================================================================================
+# Reference vehicles and the drag and downforce build-up. A vehicle is a closed panel body in
+# ground effect (aero_panel), optional lifting wings (aero_vlm), and parameterised viscous terms
+# (aero_viscous). Frame: aero frame (x downstream, y right, z up, ground z = 0). The body origin is
+# the nose at x = 0. The reference point of all moments is R = (x_front_axle, 0, 0), the ground
+# point below the front axle. Angles here are aero-frame angles: positive pitch is nose up,
+# positive roll is y toward z (the right side rises, so the vehicle roll is the negative of
+# it), positive yaw puts the relative wind on the right side (the free stream then has a
+# component toward -y in body axes). aero_forces.flow does the conversion to the vehicle frame.
+#
+# What is added up:
+#   1. body pressure forces from the panel solution (potential flow, zero drag by d'Alembert),
+#   2. wing forces from the vortex lattice (lift, induced drag) plus profile drag,
+#   3. body skin friction (flat plate, form factor),
+#   4. rear separation by Stratford's criterion on the centre line and a base pressure replacement,
+#   5. wheel, mirror and miscellaneous drag as parameterised terms (assumptions are named).
+# Interaction between the body and the wings, rotating wheel wakes, underbody flow separation and
+# the real floor diffuser are not modelled.
+
+
+export struct AeroCarSpec {
+    kind: i32,
+    len: f64,
+    wid: f64,
+    hgt: f64,
+    clr: f64,
+    ne: f64,
+    nsec: i32,
+    nring: i32,
+    wheelbase: f64,
+    x_front: f64,
+    track: f64,
+    wheel_d: f64,
+    wheel_w: f64,
+    wheel_shield: f64,
+    mirror_area: f64,
+    mirror_cd: f64,
+    mirror_x: f64,
+    mirror_z: f64,
+    misc_cda: f64,
+    cp_base: f64,
+    wing_tc: f64,
+    fw_on: i32,
+    fw_span: f64,
+    fw_chord: f64,
+    fw_flap: f64,
+    fw_incid: f64,
+    fw_defl: f64,
+    fw_x: f64,
+    fw_z: f64,
+    rw_on: i32,
+    rw_span: f64,
+    rw_chord: f64,
+    rw_flap: f64,
+    rw_incid: f64,
+    rw_defl: f64,
+    rw_x: f64,
+    rw_z: f64
+}
+
+export struct AeroCarResult {
+    fx: f64,
+    fy: f64,
+    fz: f64,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    myl: f64,
+    cda_body_pressure: f64,
+    cda_sep: f64,
+    cda_fric: f64,
+    cda_wings: f64,
+    cda_wheels: f64,
+    cda_mirrors: f64,
+    cda_misc: f64,
+    fz_body: f64,
+    fz_front_wing: f64,
+    fz_rear_wing: f64,
+    fz_wheels: f64,
+    fz_sep: f64,
+    a_front: f64,
+    s_wet: f64,
+    swff: f64,
+    x_sep: f64,
+    q: f64
+}
+
+# Saloon. Overall length, width and height are the bounding box of assets/cars/saloon_body_lod2.obj
+# (Project Chrono sedan chassis visual mesh, 4.815 m by 1.775 m by 1.505 m). The wheelbase of 2.6 m,
+# track of 1.55 m and front axle position follow the double wishbone preset of vehicle.kinpresets.
+# ASSUMPTIONS: underbody plane at 0.12 m (the mesh minimum of 0.086 m includes parts below the floor),
+# wheel 0.634 m by 0.205 m, wheel shielding, mirror, miscellaneous drag and the generic body shell
+# (the shell is a smooth superellipse loft, not the mesh).
+export function aero_spec_saloon() -> AeroCarSpec {
+    return AeroCarSpec {
+        kind: 0, len: 4.815, wid: 1.775, hgt: 1.385, clr: 0.12, ne: 2.6, nsec: 36, nring: 20,
+        wheelbase: 2.60, x_front: 1.236, track: 1.55, wheel_d: 0.634, wheel_w: 0.205, wheel_shield: 0.45,
+        mirror_area: 0.022, mirror_cd: 0.45, mirror_x: 1.6, mirror_z: 1.0,
+        misc_cda: 0.04, cp_base: -0.15, wing_tc: 0.12,
+        fw_on: 0, fw_span: 0.0, fw_chord: 0.0, fw_flap: 0.0, fw_incid: 0.0, fw_defl: 0.0, fw_x: 0.0, fw_z: 0.0,
+        rw_on: 0, rw_span: 0.0, rw_chord: 0.0, rw_flap: 0.0, rw_incid: 0.0, rw_defl: 0.0, rw_x: 0.0, rw_z: 0.0
+    }
+}
+
+# Khronos concept sports car, the preset spSportsCar in libraries/vehicle-sim/src/vehicle/params/sportscar.flow. Length,
+# width and height are the bounding box of assets/cars/concept_body_lod2.obj (4.385 m long, 2.337 m wide
+# including arches, 1.146 m high with the underbody 0.108 m above the ground, so the body is 1.038
+# m tall). Wheelbase 2.798 m, track 1.958 m, tyre radius 0.384 m and the front axle at 0.792 m from the
+# nose come from the preset and the mesh. ASSUMPTIONS: tyre width 0.30 m, wheel shielding 0.45, mirror
+# and miscellaneous drag, and the generic loft shell in place of the mesh.
+export function aero_spec_sportscar() -> AeroCarSpec {
+    return AeroCarSpec {
+        kind: 0, len: 4.385, wid: 2.337, hgt: 1.038, clr: 0.108, ne: 2.8, nsec: 36, nring: 20,
+        wheelbase: 2.798, x_front: 0.792, track: 1.958, wheel_d: 0.768, wheel_w: 0.30, wheel_shield: 0.45,
+        mirror_area: 0.02, mirror_cd: 0.45, mirror_x: 1.4, mirror_z: 0.85,
+        misc_cda: 0.04, cp_base: -0.15, wing_tc: 0.12,
+        fw_on: 0, fw_span: 0.0, fw_chord: 0.0, fw_flap: 0.0, fw_incid: 0.0, fw_defl: 0.0, fw_x: 0.0, fw_z: 0.0,
+        rw_on: 0, rw_span: 0.0, rw_chord: 0.0, rw_flap: 0.0, rw_incid: 0.0, rw_defl: 0.0, rw_x: 0.0, rw_z: 0.0
+    }
+}
+
+# Open-wheel downforce car in the proportions of a modern single seater (length 5.4 m, wheelbase
+# 3.6 m, track 1.6 m, exposed wheels 0.66 m by 0.36 m, 2 element front and rear wings). The body is
+# a narrow generic shell. The floor and diffuser are absent, so the downforce is wing downforce.
+export function aero_spec_downforce() -> AeroCarSpec {
+    return AeroCarSpec {
+        kind: 1, len: 5.40, wid: 0.80, hgt: 0.65, clr: 0.05, ne: 3.0, nsec: 36, nring: 20,
+        wheelbase: 3.60, x_front: 1.00, track: 1.60, wheel_d: 0.66, wheel_w: 0.36, wheel_shield: 1.0,
+        mirror_area: 0.0, mirror_cd: 0.0, mirror_x: 1.6, mirror_z: 0.6,
+        misc_cda: 0.06, cp_base: -0.20, wing_tc: 0.10,
+        fw_on: 1, fw_span: 1.80, fw_chord: 0.46, fw_flap: 0.40, fw_incid: -0.06, fw_defl: -0.25, fw_x: 0.10, fw_z: 0.10,
+        rw_on: 1, rw_span: 0.95, rw_chord: 0.42, rw_flap: 0.35, rw_incid: -0.14, rw_defl: -0.38, rw_x: 4.80, rw_z: 0.90
+    }
+}
+
+function aero_rot_xy(c: f64, s: f64, x: f64, y: f64, xc: f64, out: ptr<f64>) -> void {
+    out[0] = xc + (x - xc) * c - y * s
+    out[1] = (x - xc) * s + y * c
+}
+
+# Evaluate the car at mean ride height h (clearance of the underbody plane above the ground at the
+# pose centre, m), pitch (rad), roll_a (rad), yaw_a (rad), speed v (m/s) and density rho. Wings
+# move with the body.
+export function aero_car_eval(s: AeroCarSpec, h: f64, pitch: f64, roll_a: f64, yaw_a: f64, v: f64, rho: f64) -> AeroCarResult {
+    let q: f64 = 0.5 * rho * v * v
+    let mu: f64 = aero_air_viscosity(288.15)
+    let xm: f64 = s.x_front + 0.5 * s.wheelbase
+    let xr: f64 = s.x_front
+    let tz: f64 = h - s.clr
+    # ---- body, panel method in ground effect
+    let npan: i32 = s.nsec * s.nring
+    let m: AeroMesh = aero_mesh_new(npan + 2 * s.nring + 8, npan + 8, 1)
+    aero_mesh_carbody(m, s.len, s.wid, s.hgt, s.clr, s.ne, s.nsec, s.nring)
+    aero_mesh_finalize(m)
+    # undisturbed geometry, used by the separation heuristic
+    let pc0: ptr<f64> = aero_f64s(3 * npan)
+    let pn0: ptr<f64> = aero_f64s(3 * npan)
+    for i in 0 to (3 * npan) {
+        pc0[i] = m.pc[i]
+        pn0[i] = m.pn[i]
+    }
+    aero_mesh_pose(m, xm, 0.0, 0.0, roll_a, pitch, yaw_a, 0.0, 0.0, tz)
+    aero_mesh_finalize(m)
+    aero_pan_solve(m, 1)
+    let bl: AeroLoads = aero_pan_loads(m, 1, rho, v, 1.0, 1.0, xr, 0.0, 0.0)
+    let a_front: f64 = aero_mesh_frontal_area(m)
+    let s_wet: f64 = aero_mesh_wetted_area(m)
+    let mut fx: f64 = bl.fx
+    let mut fy: f64 = bl.fy
+    let mut fz: f64 = bl.fz
+    let mut mx: f64 = bl.mx
+    let mut my: f64 = bl.my
+    let mut mz: f64 = bl.mz
+    # vertical-force-only pitch moment about R: -(x - xr) Fz
+    let mut myl: f64 = 0.0
+    for p in 0 to m.cnt[1] {
+        let f: f64 = -q * m.cp[p] * m.pa[p] * m.pn[3 * p + 2]
+        myl = myl - (m.pc[3 * p] - xr) * f
+    }
+    let fz_body: f64 = bl.fz
+    let cda_body_pressure: f64 = bl.fx / q
+    # ---- rear separation, Stratford on the body-fixed centre line, base pressure replacement
+    let xs: ptr<f64> = aero_f64s(s.nsec)
+    let cps: ptr<f64> = aero_f64s(s.nsec)
+    let x0: ptr<f64> = aero_f64s(s.nsec)
+    let nc: i32 = aero_centerline_body(m, pc0, s.nsec, s.nring, s.nring / 4 - 1, xs, cps, x0)
+    let isep: i32 = aero_stratford(xs, cps, nc, rho, v, mu)
+    let mut x_sep: f64 = s.len * 10.0
+    let mut dfx_sep: f64 = 0.0
+    let mut dfz_sep: f64 = 0.0
+    if isep < nc {
+        x_sep = x0[isep]
+        let o: ptr<f64> = aero_f64s(6)
+        aero_base_replace0(m, pc0, pn0, x_sep, s.cp_base, q, o)
+        dfx_sep = o[0]
+        dfz_sep = o[1]
+        fx = fx + dfx_sep
+        fz = fz + dfz_sep
+        my = my + (o[4]) * dfx_sep - (o[3] - xr) * dfz_sep
+        myl = myl - (o[3] - xr) * dfz_sep
+    }
+    # ---- yaw side force: slender wing theory on the side projection (assumption k_g = 1)
+    let fy_slender: f64 = -q * aero_slender_side_area(h + s.hgt, yaw_a, 1.0)
+    fy = fy + fy_slender
+    # applied at 40 percent of the length from the nose (assumption), at mid height
+    mx = mx - (h + 0.5 * s.hgt) * fy_slender
+    mz = mz + (s.x_front + 0.0 - xr + 0.0) * 0.0 + (0.40 * s.len - xr) * fy_slender
+    # ---- body skin friction
+        # No form factor on the body: the separation step below supplies the pressure drag that
+    # the Hoerner form factor would otherwise add a second time.
+    let swff_body: f64 = s_wet
+    let cf_body: f64 = aero_cf_mixed(rho * v * s.len / mu, 5.0e5)
+    let cda_fric_body: f64 = cf_body * swff_body
+    let zmid: f64 = h + 0.5 * s.hgt
+    fx = fx + q * cda_fric_body
+    my = my + zmid * q * cda_fric_body
+    # ---- wings
+    let mut cda_wings: f64 = 0.0
+    let mut fz_fw: f64 = 0.0
+    let mut fz_rw: f64 = 0.0
+    let mut cda_fric_w: f64 = 0.0
+    let mut swff_w: f64 = 0.0
+    for w in 0 to 2 {
+        let mut on: i32 = s.fw_on
+        let mut b: f64 = s.fw_span
+        let mut c: f64 = s.fw_chord
+        let mut cf: f64 = s.fw_flap
+        let mut inc: f64 = s.fw_incid
+        let mut dfl: f64 = s.fw_defl
+        let mut wx: f64 = s.fw_x
+        let mut wz: f64 = s.fw_z
+        if w == 1 {
+            on = s.rw_on
+            b = s.rw_span
+            c = s.rw_chord
+            cf = s.rw_flap
+            inc = s.rw_incid
+            dfl = s.rw_defl
+            wx = s.rw_x
+            wz = s.rw_z
+        }
+        if on == 1 {
+            let l: AeroLattice = aero_lat_new(14 * 24 + 8, 4)
+            aero_lat_add_flapped(l, b, c, cf, dfl, 0.01, 0.0, inc, wx, wz - s.clr + s.clr, 8, 5, 24)
+            aero_lat_pose(l, xm, 0.0, 0.0, roll_a, pitch, yaw_a, 0.0, 0.0, tz)
+            aero_lat_solve(l, 1)
+            let wl: AeroLoads = aero_lat_loads(l, 1, rho, v, b * c, c, xr, 0.0, 0.0)
+            fx = fx + wl.fx
+            fy = fy + wl.fy
+            fz = fz + wl.fz
+            mx = mx + wl.mx
+            my = my + wl.my
+            mz = mz + wl.mz
+            cda_wings = cda_wings + wl.fx / q
+            let mut mylw: f64 = 0.0
+            for p in 0 to l.cnt[0] {
+                let xmid: f64 = 0.5 * (l.pa[3 * p] + l.pb[3 * p])
+                mylw = mylw - (xmid - xr) * l.fz[p]
+            }
+            myl = myl + mylw
+            if w == 0 {
+                fz_fw = wl.fz
+            } else {
+                fz_rw = wl.fz
+            }
+            # profile drag of the two elements: Cf FF 2 S_plan (Hoerner), chord Reynolds number
+            let sw: f64 = 2.0 * b * c
+            let ffw: f64 = aero_ff_wing(s.wing_tc)
+            let cfw: f64 = aero_cf_mixed(rho * v * c / mu, 5.0e5)
+            cda_fric_w = cda_fric_w + cfw * ffw * sw
+            swff_w = swff_w + ffw * sw
+            fx = fx + q * cfw * ffw * sw
+            my = my + (wz + tz) * q * cfw * ffw * sw
+        }
+    }
+    # ---- wheels, mirrors, miscellaneous
+    let cdw: f64 = aero_wheel_cda(4.0, s.wheel_w, s.wheel_d, aero_cd_wheel_exposed(), s.wheel_shield)
+    let clw: f64 = 4.0 * s.wheel_w * s.wheel_d * aero_cl_wheel_exposed() * s.wheel_shield
+    fx = fx + q * cdw
+    fz = fz + q * clw
+    my = my + 0.5 * s.wheel_d * q * cdw - (xm - xr) * q * clw
+    myl = myl - (xm - xr) * q * clw
+    let cdm: f64 = 2.0 * s.mirror_cd * s.mirror_area
+    fx = fx + q * cdm
+    my = my + s.mirror_z * q * cdm
+    fx = fx + q * s.misc_cda
+    my = my + (h + 0.3 * s.hgt) * q * s.misc_cda
+    # Wheel and mirror drag also yaw moment under yaw: drag along x at lateral offset zero for the
+    # symmetric set, so no moment. Side force from yawed wheels is not modelled (assumption).
+    return AeroCarResult {
+        fx: fx, fy: fy, fz: fz, mx: mx, my: my, mz: mz, myl: myl,
+        cda_body_pressure: cda_body_pressure,
+        cda_sep: dfx_sep / q,
+        cda_fric: cda_fric_body + cda_fric_w,
+        cda_wings: cda_wings,
+        cda_wheels: cdw,
+        cda_mirrors: cdm,
+        cda_misc: s.misc_cda,
+        fz_body: fz_body,
+        fz_front_wing: fz_fw,
+        fz_rear_wing: fz_rw,
+        fz_wheels: q * clw,
+        fz_sep: dfz_sep,
+        a_front: a_front,
+        s_wet: s_wet,
+        swff: swff_body + swff_w,
+        x_sep: x_sep,
+        q: q
+    }
+}
+
+
+# ================================================================================
+# from aero_fit.flow
+# ================================================================================
+# Least squares response surfaces for the aerodynamic tables. The basis is a full quadratic in four
+# normalised variables (1, z_i, z_i^2, z_i z_j: 15 terms) plus z_0^3, z_1^3, z_0^2 z_1, z_0 z_1^2 for the
+# strong ride height dependence (19 terms). z_0 and z_1 are the logs of the front and rear ride heights.. Normal equations with a small ridge
+# term, solved by the dense LU in aero_core.
+
+
+export function aero_fit_nbasis() -> i32 {
+    return 19
+}
+
+# Basis values for z[0..3] into out[0..18].
+export function aero_fit_basis(z: ptr<f64>, out: ptr<f64>) -> void {
+    out[0] = 1.0
+    for i in 0 to 4 {
+        out[1 + i] = z[i]
+        out[5 + i] = z[i] * z[i]
+    }
+    let mut k: i32 = 9
+    for i in 0 to 4 {
+        for j in (i + 1) to 4 {
+            out[k] = z[i] * z[j]
+            k = k + 1
+        }
+    }
+    out[15] = z[0] * z[0] * z[0]
+    out[16] = z[1] * z[1] * z[1]
+    out[17] = z[0] * z[0] * z[1]
+    out[18] = z[0] * z[1] * z[1]
+}
+
+# Fit y (npts values) on the basis matrix bm (npts x 19, row major). Coefficients into c[0..18].
+export function aero_fit_lsq(npts: i32, bm: ptr<f64>, y: ptr<f64>, c: ptr<f64>) -> i32 {
+    let nb: i32 = 19
+    let a: ptr<f64> = aero_f64s(nb * nb)
+    let r: ptr<f64> = aero_f64s(nb)
+    for p in 0 to npts {
+        for i in 0 to nb {
+            r[i] = r[i] + bm[p * nb + i] * y[p]
+            for j in 0 to nb {
+                a[i * nb + j] = a[i * nb + j] + bm[p * nb + i] * bm[p * nb + j]
+            }
+        }
+    }
+    for i in 0 to nb {
+        a[i * nb + i] = a[i * nb + i] + 1.0e-10 * (npts as f64)
+    }
+    let st: i32 = aero_lu_solve(nb, a, r)
+    for i in 0 to nb {
+        c[i] = r[i]
+    }
+    return st
+}
+
+# Evaluate a fitted surface at z.
+export function aero_fit_eval(c: ptr<f64>, z: ptr<f64>) -> f64 {
+    let b: ptr<f64> = aero_f64s(19)
+    aero_fit_basis(z, b)
+    let mut s: f64 = 0.0
+    for i in 0 to 19 {
+        s = s + c[i] * b[i]
+    }
+    return s
+}
+
+
+# ================================================================================
+# from aero_forces.flow
+# ================================================================================
+# Vehicle-facing aerodynamic model. Call aero_forces(car, state, rx, ry, rz) each step.
+#
+# Inputs (AeroState): relative air speed (m/s, magnitude), yaw angle of the relative wind in
+# radians (positive when the wind comes from the right of the vehicle), air density, front and rear
+# ride heights (m, underbody plane above the ground at the axles), vehicle roll (rad, positive
+# right side down). The fit variables are the logs of the front and rear ride heights, so the
+# pitch of the body follows from them.
+#
+# Output (AeroForce): force and moment in the vehicle frame (+X forward, +Y up, +Z right), the
+# moment taken about the point (rx, ry, rz) given in the vehicle frame relative to the ground
+# point below the front axle (+X forward, +Y up, +Z right). The centre of pressure of the
+# vertical force and the aero balance (front share of the vertical force) are returned as well.
+#
+# The coefficients come from quadratic response surfaces fitted to sweeps of the solvers
+# (examples/aero/aero_gen_tables.flow) in ln(front ride height), ln(rear ride height), roll and yaw. Speed enters
+# through the dynamic pressure and, for the friction part of the drag, through the flat plate
+# friction coefficient at the body Reynolds number. Outside the swept ranges the fit is
+# extrapolated and clamped in each normalised variable to 1.5 times its range.
+
+
+export struct AeroState {
+    speed: f64,
+    yaw: f64,
+    rho: f64,
+    h_front: f64,
+    h_rear: f64,
+    roll: f64
+}
+
+export struct AeroForce {
+    fx: f64,
+    fy: f64,
+    fz: f64,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    x_cp: f64,
+    balance_front: f64,
+    cda: f64,
+    cya: f64,
+    cla: f64
+}
+
+function aero_tab_norm(car: i32, i: i32) -> f64 {
+    return aero_data_norm(car, i)
+}
+
+function aero_tab_coef(car: i32, o: i32, k: i32) -> f64 {
+    return aero_data_coef(car, o * 19 + k)
+}
+
+# Evaluate output o (0 cda_pressure, 1 cya, 2 cla, 3 cmx, 4 cmy, 5 cmz, 6 cmyl) at the aero-frame
+# state: front and rear ride heights, roll_a, yaw_a. Values are per unit dynamic pressure.
+export function aero_table_eval(car: i32, o: i32, hf: f64, hr: f64, roll_a: f64, yaw_a: f64) -> f64 {
+    let z: ptr<f64> = aero_f64s(4)
+    let b: ptr<f64> = aero_f64s(19)
+    z[0] = aero_clamp(log(hf / aero_tab_norm(car, 0)) / aero_tab_norm(car, 1), -1.5, 1.5)
+    z[1] = aero_clamp(log(hr / aero_tab_norm(car, 0)) / aero_tab_norm(car, 1), -1.5, 1.5)
+    z[2] = aero_clamp(roll_a / aero_tab_norm(car, 2), -1.5, 1.5)
+    z[3] = aero_clamp(yaw_a / aero_tab_norm(car, 3), -1.5, 1.5)
+    aero_fit_basis(z, b)
+    let mut s: f64 = 0.0
+    for k in 0 to 19 {
+        s = s + aero_tab_coef(car, o, k) * b[k]
+    }
+    return s
+}
+
+# car: 0 saloon, 1 sports car, 2 downforce car (the order of the generated tables).
+export function aero_forces(car: i32, st: AeroState, rx: f64, ry: f64, rz: f64) -> AeroForce {
+    let wb: f64 = aero_tab_norm(car, 6)
+    let len: f64 = aero_tab_norm(car, 8)
+    let hf: f64 = st.h_front
+    let hr: f64 = st.h_rear
+    let roll_a: f64 = -st.roll
+    let yaw_a: f64 = st.yaw
+    let q: f64 = 0.5 * st.rho * st.speed * st.speed
+    let cda_p: f64 = aero_table_eval(car, 0, hf, hr, roll_a, yaw_a)
+    let cya: f64 = aero_table_eval(car, 1, hf, hr, roll_a, yaw_a)
+    let cla: f64 = aero_table_eval(car, 2, hf, hr, roll_a, yaw_a)
+    let cmx: f64 = aero_table_eval(car, 3, hf, hr, roll_a, yaw_a)
+    let cmy: f64 = aero_table_eval(car, 4, hf, hr, roll_a, yaw_a)
+    let cmz: f64 = aero_table_eval(car, 5, hf, hr, roll_a, yaw_a)
+    let cmyl: f64 = aero_table_eval(car, 6, hf, hr, roll_a, yaw_a)
+    # friction part of the drag at this Reynolds number, wetted area times form factors from the table
+    let mu: f64 = aero_air_viscosity(288.15)
+    let cf: f64 = aero_cf_mixed(st.rho * st.speed * len / mu, 5.0e5)
+    let cda: f64 = cda_p + cf * aero_tab_norm(car, 4)
+    # aero frame: x downstream, y right, z up, about the ground point below the front axle
+    let fx_a: f64 = q * cda
+    let fy_a: f64 = q * cya
+    let fz_a: f64 = q * cla
+    let mx_a: f64 = q * cmx
+    let my_a: f64 = q * cmy
+    let mz_a: f64 = q * cmz
+    # vehicle frame: X forward = -x_a, Y up = z_a, Z right = y_a
+    let fvx: f64 = -fx_a
+    let fvy: f64 = fz_a
+    let fvz: f64 = fy_a
+    let mvx: f64 = -mx_a
+    let mvy: f64 = mz_a
+    let mvz: f64 = my_a
+    # moment about P = R + r:  M_P = M_R - r x F
+    let cx: f64 = ry * fvz - rz * fvy
+    let cy: f64 = rz * fvx - rx * fvz
+    let cz: f64 = rx * fvy - ry * fvx
+    # centre of pressure of the vertical force, distance behind the front axle
+    let mut xcp: f64 = 0.5 * wb
+    let mut bal: f64 = 0.5
+    if aero_abs(cla) > 1.0e-6 {
+        xcp = -cmyl / cla
+        bal = 1.0 - xcp / wb
+    }
+    return AeroForce {
+        fx: fvx, fy: fvy, fz: fvz,
+        mx: mvx - cx, my: mvy - cy, mz: mvz - cz,
+        x_cp: xcp, balance_front: bal,
+        cda: cda, cya: cya, cla: cla
+    }
+}
+
+# ================================================================================
+# GENERATED TABLES. Replaced by tools/aero_regen_tables.sh. Do not edit by hand.
+# ================================================================================
+# BEGIN GENERATED TABLES
+let AERO_T0_COEF: array<f64, 134> = [
+    7.044929502e-01,
+    2.877447343e-03,
+    -7.241738557e-03,
+    -1.690373626e-06,
+    -1.675544484e-07,
+    1.117002481e-03,
+    -4.177633786e-04,
+    1.369409933e-04,
+    2.491920316e-03,
+    -6.787162043e-04,
+    3.286511454e-07,
+    2.991908391e-06,
+    6.071179436e-09,
+    2.572656993e-07,
+    3.143980914e-03,
+    2.736830272e-04,
+    3.155058317e-05,
+    -3.525620750e-04,
+    9.236072788e-05,
+    1.358058976e-06,
+    3.882871936e-07,
+    -9.561412966e-08,
+    1.059447399e-03,
+    -8.374893295e-01,
+    -2.493958018e-08,
+    -1.003792119e-08,
+    -1.188273356e-08,
+    2.538908734e-08,
+    1.978192668e-08,
+    3.623842336e-04,
+    -2.017450566e-02,
+    1.567040819e-04,
+    -2.122898287e-02,
+    -3.087829664e-07,
+    -2.008492468e-09,
+    -1.106132293e-10,
+    -8.965652466e-09,
+    6.966729254e-09,
+    -2.892095698e-01,
+    1.273862259e-01,
+    3.294538409e-02,
+    1.014454585e-07,
+    -7.505399973e-07,
+    -5.544294127e-03,
+    -1.026345896e-02,
+    -3.719535712e-03,
+    -3.217693224e-01,
+    1.243286587e-02,
+    -1.119952731e-09,
+    2.429006202e-07,
+    -3.398608985e-08,
+    3.261294837e-08,
+    1.664106862e-02,
+    -1.667737007e-04,
+    -2.118530626e-03,
+    -1.519257656e-03,
+    3.242936911e-03,
+    -6.516810483e-07,
+    -3.057387342e-07,
+    -2.044077412e-08,
+    2.536640832e-02,
+    7.489457878e-01,
+    1.608151549e-09,
+    -8.769162628e-10,
+    -2.277473146e-09,
+    3.106839836e-07,
+    -1.242264060e-08,
+    -4.115599490e-03,
+    -1.011360507e-02,
+    -1.855758003e-03,
+    5.830988309e-02,
+    1.633144327e-07,
+    -8.360953035e-10,
+    -8.331168010e-10,
+    7.600033043e-09,
+    -4.413181900e-09,
+    -3.408639704e-01,
+    2.436618734e-01,
+    -4.092699908e-01,
+    -7.502164228e-07,
+    -5.865807373e-07,
+    2.523739905e-02,
+    -2.464562038e-02,
+    4.030645411e-03,
+    5.197999026e-01,
+    2.821956857e-03,
+    8.432044227e-08,
+    1.774887692e-06,
+    -3.358543098e-09,
+    1.872790075e-07,
+    8.747233430e-02,
+    3.687311805e-03,
+    -5.707146885e-04,
+    -2.814074899e-03,
+    7.497516374e-04,
+    9.198855900e-07,
+    1.603948932e-07,
+    2.678034371e-07,
+    -8.300746139e-03,
+    1.118597929e+00,
+    -9.473981844e-08,
+    5.294104321e-08,
+    -3.202739756e-08,
+    -9.266827563e-08,
+    2.358568960e-08,
+    6.613320858e-03,
+    -5.347737634e-02,
+    -6.084038060e-03,
+    -5.685066621e-02,
+    -6.596852538e-07,
+    -1.265556122e-08,
+    7.922345101e-09,
+    -1.421193472e-08,
+    1.279406925e-08,
+    -8.252352569e-01,
+    2.119105728e-01,
+    -4.035093779e-01,
+    1.728061185e-07,
+    -5.959292491e-07,
+    2.123089700e-02,
+    -2.359720488e-02,
+    4.242598629e-03,
+    5.305945964e-01,
+    2.483465837e-03,
+    9.945420891e-09,
+    3.719946572e-07,
+    -5.023368620e-08,
+    2.973804166e-08,
+    7.976964504e-02,
+    3.265535272e-03,
+    -4.340000072e-04,
+    -2.475085531e-03,
+    3.910855755e-04,
+    0.0
+]
+let AERO_T0_NORM: array<f64, 12> = [
+    1.200000000e-01,
+    3.001045925e-01,
+    3.000000000e-02,
+    2.500000000e-01,
+    2.156829030e+01,
+    4.000000000e+01,
+    2.600000000e+00,
+    1.236000000e+00,
+    4.815000000e+00,
+    0.000000000e+00,
+    0.000000000e+00,
+    0.000000000e+00
+]
+let AERO_T1_COEF: array<f64, 134> = [
+    7.966280646e-01,
+    2.843585758e-03,
+    -8.239797084e-03,
+    -3.644517470e-06,
+    1.478136920e-06,
+    1.350568615e-03,
+    -6.618728026e-04,
+    2.678463014e-04,
+    -1.033803759e-02,
+    -5.970913185e-04,
+    8.736973052e-07,
+    2.933971852e-06,
+    1.681243983e-07,
+    1.651077493e-06,
+    3.606029821e-03,
+    3.984159207e-04,
+    3.451583087e-05,
+    -1.983394924e-04,
+    -1.593228484e-04,
+    3.192844616e-06,
+    3.100387103e-07,
+    -5.713766207e-08,
+    1.492580182e-04,
+    -4.870712323e-01,
+    -1.449701736e-08,
+    -1.049300680e-10,
+    -4.431874765e-08,
+    1.425716082e-06,
+    -3.479726574e-08,
+    6.123273790e-04,
+    -1.451954378e-02,
+    2.717979580e-04,
+    -1.751921091e-02,
+    -5.696236855e-07,
+    -1.101717517e-09,
+    4.365053309e-09,
+    -8.968170740e-09,
+    -8.149081879e-10,
+    -4.894470597e-01,
+    1.969660298e-01,
+    5.243966783e-02,
+    4.008867173e-07,
+    -8.790457618e-07,
+    -1.030915862e-02,
+    -2.153305813e-02,
+    -9.769042886e-03,
+    -1.863718587e-01,
+    2.300586614e-02,
+    -6.136732718e-08,
+    2.096767845e-07,
+    -9.282120952e-08,
+    1.688760355e-07,
+    4.136748885e-02,
+    -1.449436468e-03,
+    -4.099998454e-03,
+    -9.904900761e-05,
+    4.802387603e-03,
+    -9.977606121e-07,
+    -2.973425420e-07,
+    -1.675266560e-07,
+    4.461424872e-02,
+    3.531613565e-01,
+    -9.765341331e-09,
+    -1.614189808e-08,
+    -8.987952355e-09,
+    1.355872180e-07,
+    8.476007815e-09,
+    -9.468981515e-03,
+    -3.101407339e-02,
+    -4.422567519e-03,
+    5.453910776e-02,
+    2.168484621e-07,
+    -1.108867878e-09,
+    -2.080606795e-09,
+    4.650974607e-09,
+    9.126220136e-10,
+    -1.084292508e-01,
+    3.518661442e-01,
+    -7.025191691e-01,
+    -1.306642621e-06,
+    1.520026340e-07,
+    5.154153876e-02,
+    -2.651891464e-02,
+    1.282814105e-02,
+    3.786568799e-01,
+    -1.470264320e-02,
+    1.736099586e-07,
+    1.515557709e-06,
+    6.880881485e-08,
+    7.569461225e-07,
+    2.088022310e-01,
+    9.134740287e-03,
+    2.203414356e-03,
+    -6.787411066e-03,
+    -2.457858045e-03,
+    5.602898599e-06,
+    2.821280967e-07,
+    -8.339945679e-08,
+    -1.555640252e-02,
+    2.352023422e-01,
+    -3.914035275e-08,
+    1.434281012e-08,
+    -8.410644363e-08,
+    1.785382594e-06,
+    -7.379936691e-08,
+    1.624460933e-02,
+    -3.139057683e-02,
+    -1.470464912e-02,
+    -4.767945668e-02,
+    -8.455028543e-07,
+    -2.838361541e-09,
+    1.152657639e-08,
+    -1.689640113e-08,
+    -1.717718391e-09,
+    -5.230585229e-01,
+    3.203105699e-01,
+    -6.993798909e-01,
+    3.561018053e-07,
+    -4.042389036e-07,
+    4.737450273e-02,
+    -2.545899938e-02,
+    1.310433604e-02,
+    3.883077529e-01,
+    -1.527783907e-02,
+    3.748282680e-09,
+    3.847456607e-07,
+    -8.562672534e-08,
+    1.066150273e-07,
+    1.998364704e-01,
+    8.777242322e-03,
+    2.420928878e-03,
+    -6.800352560e-03,
+    -2.662681211e-03,
+    0.0
+]
+let AERO_T1_NORM: array<f64, 12> = [
+    1.100000000e-01,
+    3.364722366e-01,
+    3.000000000e-02,
+    2.500000000e-01,
+    2.249233412e+01,
+    4.000000000e+01,
+    2.798000000e+00,
+    7.920000000e-01,
+    4.385000000e+00,
+    0.000000000e+00,
+    0.000000000e+00,
+    0.000000000e+00
+]
+let AERO_T2_COEF: array<f64, 134> = [
+    7.823463762e-01,
+    -1.273062198e-02,
+    8.179336956e-03,
+    -2.458822496e-07,
+    2.171596948e-06,
+    -9.872458589e-04,
+    2.146475958e-03,
+    1.587335619e-04,
+    2.072735155e-03,
+    -1.067385363e-03,
+    6.116741051e-08,
+    5.043566635e-07,
+    -2.113676247e-08,
+    1.942760952e-07,
+    -2.872653652e-03,
+    -3.807040247e-06,
+    3.597512834e-04,
+    6.550790165e-06,
+    -2.493523752e-04,
+    3.401393178e-06,
+    -1.225530571e-07,
+    -6.471749173e-08,
+    4.408151291e-02,
+    -8.848393631e-02,
+    -9.622662942e-09,
+    -8.511421980e-09,
+    -1.061505990e-09,
+    2.708332231e-07,
+    -1.576084332e-08,
+    -6.829799189e-03,
+    -5.802263959e-03,
+    2.682154478e-03,
+    -2.800923332e-03,
+    6.843371049e-09,
+    3.267108169e-09,
+    1.109909430e-09,
+    -3.085505129e-09,
+    -3.184429260e-09,
+    -1.870226325e+00,
+    3.574809915e-01,
+    -1.036664457e-01,
+    6.242413728e-08,
+    -6.208304211e-08,
+    -1.440597466e-02,
+    -3.656675534e-02,
+    -9.085505125e-03,
+    -5.367766481e-02,
+    4.766326356e-02,
+    -1.683333649e-08,
+    1.094750621e-07,
+    3.110050665e-09,
+    2.214500660e-08,
+    3.072369381e-02,
+    -3.671310035e-03,
+    -8.491424699e-03,
+    -8.913269617e-03,
+    1.651421793e-02,
+    -7.369736391e-07,
+    -5.158890197e-08,
+    -4.254014382e-08,
+    2.844892889e-02,
+    5.141012617e-01,
+    -9.609107503e-09,
+    -1.042407600e-08,
+    -9.026933869e-10,
+    -1.611819476e-07,
+    8.162132653e-09,
+    -1.920879501e-02,
+    -1.483505838e-01,
+    4.791942793e-03,
+    5.113076406e-02,
+    -7.550928260e-09,
+    -2.411610373e-09,
+    -2.497008364e-09,
+    2.881288634e-09,
+    1.933218488e-09,
+    7.931762333e-01,
+    2.307431480e-01,
+    -1.188664633e-01,
+    -2.231317070e-08,
+    4.774923293e-07,
+    -1.457583463e-02,
+    -2.510408043e-02,
+    -6.485879797e-03,
+    2.171570581e-01,
+    4.023723620e-02,
+    2.770212998e-08,
+    2.358494693e-07,
+    -3.616467392e-08,
+    1.006149714e-07,
+    1.901999530e-02,
+    -2.909043673e-03,
+    -4.909951332e-03,
+    -7.024784419e-03,
+    1.202853978e-02,
+    4.968968368e-06,
+    -3.692693224e-07,
+    4.460449487e-07,
+    2.518127731e-02,
+    3.186369809e-01,
+    -1.307146745e-07,
+    1.214960319e-07,
+    -2.946047270e-09,
+    5.167867937e-07,
+    -1.109632948e-08,
+    3.798161009e-03,
+    -1.859660255e-02,
+    -1.168098895e-03,
+    -1.743253102e-02,
+    -3.395540320e-07,
+    -2.688947349e-08,
+    2.506985220e-08,
+    -6.569314510e-09,
+    9.536811334e-10,
+    4.773574759e-01,
+    2.316148943e-01,
+    -1.252734793e-01,
+    4.300143566e-08,
+    -2.708175042e-08,
+    -1.444253307e-02,
+    -2.681279944e-02,
+    -6.461883398e-03,
+    2.186736363e-01,
+    4.041988925e-02,
+    1.974138336e-08,
+    5.737995181e-08,
+    -3.323404594e-08,
+    6.971918272e-08,
+    2.020045907e-02,
+    -2.909289732e-03,
+    -5.215084750e-03,
+    -6.976643909e-03,
+    1.205614194e-02,
+    0.0
+]
+let AERO_T2_NORM: array<f64, 12> = [
+    5.000000000e-02,
+    4.700036292e-01,
+    2.000000000e-02,
+    1.500000000e-01,
+    1.374031614e+01,
+    6.000000000e+01,
+    3.600000000e+00,
+    1.000000000e+00,
+    5.400000000e+00,
+    0.000000000e+00,
+    0.000000000e+00,
+    0.000000000e+00
+]
+
+export function aero_data_coef(car: i32, i: i32) -> f64 {
+    if car == 0 {
+        return AERO_T0_COEF[i]
+    }
+    if car == 1 {
+        return AERO_T1_COEF[i]
+    }
+    return AERO_T2_COEF[i]
+}
+
+export function aero_data_norm(car: i32, i: i32) -> f64 {
+    if car == 0 {
+        return AERO_T0_NORM[i]
+    }
+    if car == 1 {
+        return AERO_T1_NORM[i]
+    }
+    return AERO_T2_NORM[i]
+}
+# END GENERATED TABLES

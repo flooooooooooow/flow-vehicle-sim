@@ -1,0 +1,134 @@
+# Steady-state curves of fric_wheel for the figures of docs/tire-friction.md. Prints lines tagged
+# KAP, ALP, SPD, STR, TMP, ELL and MFK (MF 6.2 reference). tools/friction_figs.py reads them.
+#   flow run examples/friction/fric_curves.flow > build/fric_curves.out
+#   python3 tools/friction_figs.py build/fric_curves.out
+import vehicle.mf62 { MfScale, MfForces, mfSteady, mfScaleOne }
+import friction.fric_model { FricParams, FricInput, FricOut, fric_params, fric_params_soil }
+import friction.fric_tools { fric_run_steady, fric_input_slip }
+import friction.fric_surface { FRIC_ASPHALT, FRIC_GRAVEL, FRIC_SNOW, FRIC_ICE }
+
+extern {
+    function printf(fmt: string, a: f64) -> i32
+}
+
+function num(x: f64) -> void {
+    printf("%.5f,", x)
+}
+
+function steady(p: FricParams, vx: f64, kap: f64, al: f64, fz: f64, surf: i32, wet: f64, depth: f64, temp: f64) -> FricOut {
+    let mut i: FricInput = fric_input_slip(p, vx, kap, al, fz, surf)
+    i.wetness = wet
+    i.waterDepth = depth
+    i.tSurface = temp
+    return fric_run_steady(p, i, 0.002, 0.4)
+}
+
+function main() -> i32 {
+    let p: FricParams = fric_params()
+    let ps: FricParams = fric_params_soil()
+    let sc: MfScale = mfScaleOne()
+    let fz: f64 = 3924.0
+    let mut surf: array<i32, 5> = [FRIC_ASPHALT, FRIC_ASPHALT, FRIC_GRAVEL, FRIC_SNOW, FRIC_ICE]
+    let mut wets: array<f64, 5> = [0.0, 1.0, 0.0, 0.0, 0.0]
+    for s in 0 to 5 {
+        for k in 0 to 121 {
+            let kap: f64 = -0.6 + 0.01 * (k as f64)
+            let mut pp: FricParams = p
+            if s >= 2 and s <= 3 {
+                pp = ps
+            }
+            let o: FricOut = steady(pp, 15.0, kap, 0.0, fz, surf[s], wets[s], -1.0, 40.0)
+            let m: MfForces = mfSteady(p.tm.mf, kap, 0.0, 0.0, fz, 220000.0, 15.0, sc)
+            print("KAP,")
+            num(s as f64)
+            num(kap)
+            num(o.fx / fz)
+            num(m.fx / fz)
+            println("")
+        }
+    }
+    for s in 0 to 5 {
+        if s == 3 {
+            continue
+        }
+        for k in 0 to 101 {
+            let al: f64 = (-25.0 + 0.5 * (k as f64)) * 0.017453292519943295
+            let o: FricOut = steady(p, 15.0, 0.0, al, fz, surf[s], wets[s], -1.0, 40.0)
+            let m: MfForces = mfSteady(p.tm.mf, 0.0, al, 0.0, fz, 220000.0, 15.0, sc)
+            print("ALP,")
+            num(s as f64)
+            num(al * 57.29577951308232)
+            num(o.fy / fz)
+            num(m.fy / fz)
+            println("")
+        }
+    }
+    # peak mu against speed: dry, 1 mm water, 2 mm, 3 mm
+    let mut depth: array<f64, 4> = [-1.0, 0.001, 0.002, 0.003]
+    for d in 0 to 4 {
+        for k in 0 to 23 {
+            let v: f64 = 3.0 + 2.0 * (k as f64)
+            let mut pk: f64 = 0.0
+            for j in 1 to 16 {
+                let o: FricOut = steady(p, v, 0.02 * (j as f64), 0.0, fz, FRIC_ASPHALT, 0.0, depth[d], 40.0)
+                if o.fx / fz > pk {
+                    pk = o.fx / fz
+                }
+            }
+            print("SPD,")
+            num(d as f64)
+            num(v)
+            num(pk)
+            println("")
+        }
+    }
+    # locked wheel against sliding speed
+    for k in 0 to 60 {
+        let v: f64 = 0.1 + 0.5 * (k as f64)
+        let mut i: FricInput = fric_input_slip(p, v, -1.0, 0.0, fz, FRIC_ASPHALT)
+        i.tSurface = 40.0
+        let o: FricOut = fric_run_steady(p, i, 0.002, 2.0)
+        print("STR,")
+        num(v)
+        num(-o.fx / fz)
+        println("")
+    }
+    # peak mu against surface temperature
+    for s in 0 to 2 {
+        for k in 0 to 36 {
+            let t: f64 = -10.0 + 5.0 * (k as f64)
+            let mut pk: f64 = 0.0
+            let sid: i32 = if s == 0 { FRIC_ASPHALT } else { FRIC_GRAVEL }
+            for j in 1 to 16 {
+                let o: FricOut = steady(p, 15.0, 0.02 * (j as f64), 0.0, fz, sid, 0.0, -1.0, t)
+                if o.fx / fz > pk {
+                    pk = o.fx / fz
+                }
+            }
+            print("TMP,")
+            num(s as f64)
+            num(t)
+            num(pk)
+            println("")
+        }
+    }
+    # friction ellipse: kappa sweeps at fixed slip angles, model and MF
+    let mut als: array<f64, 7> = [0.0, 2.0, 4.0, 6.0, 9.0, 14.0, 25.0]
+    for a in 0 to 7 {
+        let al: f64 = als[a] * 0.017453292519943295
+        for k in 0 to 61 {
+            let kap: f64 = -0.6 + 0.02 * (k as f64)
+            let o: FricOut = steady(p, 15.0, kap, al, fz, FRIC_ASPHALT, 0.0, -1.0, 40.0)
+            let m: MfForces = mfSteady(p.tm.mf, kap, al, 0.0, fz, 220000.0, 15.0, sc)
+            print("ELL,")
+            num(als[a])
+            num(kap)
+            num(o.fx / fz)
+            num(-o.fy / fz)
+            num(m.fx / fz)
+            num(-m.fy / fz)
+            println("")
+        }
+    }
+    return 0
+}

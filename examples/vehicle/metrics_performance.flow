@@ -1,0 +1,141 @@
+# Writes the performance and ride CSVs to docs/media/data/. Run from the repository root:
+#   flow run examples/vehicle/metrics_performance.flow
+# Files: perf_launch.csv, perf_braking.csv, perf_fade.csv, ride_modes.csv, ride_damper.csv, cycle_speed.csv.
+import vehicle.metrics.csvout { CsvOut, csvOpen, csvRow, csvClose }
+import vehicle.metrics.performance { PrfBrake, prfBrake }
+import vehicle.metrics.ride { RidEigen, RidRoad, ridEquilibrium, ridEigen, ridRoadRun, ridWithUnits, ridDamperScale }
+import vehicle.metrics.roadprofile { rdpGenerate, rdpClassGd }
+import vehicle.metrics.cycle { CycTable, cycSimplified, cycSpeedAt }
+import vehicle.metrics.rig { rgInput, rgSpeed, rgSpeedStep, RgSpeed, RgPedals }
+import vehicle.numeric { nmAlloc }
+import vehicle.brakesys { BksState }
+import vehicle.hifipreset { hpSaloon, hpAtRest }
+import vehicle.hifi { HvParams, HvState, HvInput, HvResult, hvStep }
+import vehicle.roadsurface { RoadSurface, rsfFlat }
+import vehicle.drivetrain { dtrCombustionSaloon }
+
+function launchCsv(p: HvParams) -> void {
+    let road: RoadSurface = rsfFlat()
+    let mut o: CsvOut = csvOpen("docs/media/data/perf_launch.csv", "time_s,speed_ms,distance_m,rpm,gear,accel_ms2,rear_slip_ratio,engine_power_w", 8)
+    let row: ptr<f64> = nmAlloc(8)
+    let mut s: HvState = hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1)
+    let mut u: HvInput = rgInput()
+    u.throttle = 1.0
+    u.absOn = 0
+    let dt: f64 = 0.002
+    for i in 0 to 15000 {
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        s = r.state
+        if i % 25 == 0 {
+            row[0] = s.time
+            row[1] = rgSpeed(s)
+            row[2] = s.position.x
+            row[3] = r.diag.drive.rpm
+            row[4] = (r.diag.drive.gear as f64)
+            row[5] = s.acceleration.x
+            row[6] = r.diag.w2.kappa
+            row[7] = r.diag.drive.enginePower
+            csvRow(&o, row)
+        }
+    }
+    csvClose(&o)
+}
+
+function brakingCsv(p: HvParams) -> void {
+    let b0: BksState = hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1).brakes
+    let mut o: CsvOut = csvOpen("docs/media/data/perf_braking.csv", "speed_kmh,distance_abs_m,mean_decel_ms2,peak_disc_c", 4)
+    let row: ptr<f64> = nmAlloc(4)
+    for i in 0 to 6 {
+        let kmh: f64 = 40.0 + 24.0 * (i as f64)
+        let r: PrfBrake = prfBrake(p, kmh / 3.6, 1.0, 1, b0, 0.001)
+        row[0] = kmh
+        row[1] = r.distance
+        row[2] = r.meanDecel
+        row[3] = r.peakDisc
+        csvRow(&o, row)
+    }
+    csvClose(&o)
+    let mut f: CsvOut = csvOpen("docs/media/data/perf_fade.csv", "stop,distance_m,hottest_disc_c", 3)
+    let fr: ptr<f64> = nmAlloc(3)
+    let mut brakes: BksState = b0
+    for k in 0 to 12 {
+        let r: PrfBrake = prfBrake(p, 100.0 / 3.6, 0.4, 0, brakes, 0.001)
+        brakes = r.brakes
+        fr[0] = ((k + 1) as f64)
+        fr[1] = r.distance
+        fr[2] = r.peakDisc
+        csvRow(&f, fr)
+    }
+    csvClose(&f)
+}
+
+function rideCsv(p: HvParams) -> void {
+    let e: RidEigen = ridEigen(ridEquilibrium(p, 6.0, 0.001), p, 0.001, 1.0e-5)
+    let mut o: CsvOut = csvOpen("docs/media/data/ride_modes.csv", "mode_index,frequency_hz,damping_ratio", 3)
+    let row: ptr<f64> = nmAlloc(3)
+    for i in 0 to e.count {
+        row[0] = (i as f64)
+        row[1] = e.frequency[i]
+        row[2] = e.damping[i]
+        csvRow(&o, row)
+    }
+    csvClose(&o)
+    let cnt: i32 = 21000
+    let l = rdpGenerate(rdpClassGd(1), 0.03, 4.0, cnt, 0.05, 5)
+    let mut d: CsvOut = csvOpen("docs/media/data/ride_damper.csv", "damper_scale,wrms_seat_ms2,dlc,min_load_ratio", 4)
+    let dr: ptr<f64> = nmAlloc(4)
+    for i in 0 to 5 {
+        let k: f64 = 0.5 + 0.375 * (i as f64)
+        let q: HvParams = ridWithUnits(p, ridDamperScale(p.unitFront, k), ridDamperScale(p.unitRear, k))
+        let r: RidRoad = ridRoadRun(q, l, l, cnt, 0.05, 80.0 / 3.6, 45.0, 0.001)
+        dr[0] = k
+        dr[1] = r.wrmsSeat
+        dr[2] = r.dlc
+        dr[3] = r.minLoadRatio
+        csvRow(&d, dr)
+    }
+    csvClose(&d)
+}
+
+function cycleCsv(p: HvParams) -> void {
+    let tab: CycTable = cycSimplified()
+    let road: RoadSurface = rsfFlat()
+    let mut o: CsvOut = csvOpen("docs/media/data/cycle_speed.csv", "time_s,speed_ref_ms,speed_ms,fuel_used_kg,distance_m,rpm,gear", 7)
+    let row: ptr<f64> = nmAlloc(7)
+    let mut s: HvState = hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1)
+    let mut ctl: RgSpeed = RgSpeed { integral: 0.0 }
+    let mut u: HvInput = rgInput()
+    let dt: f64 = 0.002
+    let mut fuel: f64 = 0.0
+    for i in 0 to 900000 {
+        let t: f64 = (i as f64) * dt
+        let pd: RgPedals = rgSpeedStep(ctl, cycSpeedAt(tab, t + 0.3), rgSpeed(s), dt)
+        ctl = pd.ctl
+        u.throttle = pd.throttle
+        u.brake = pd.brake
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        s = r.state
+        fuel = fuel + r.diag.drive.fuelRate * dt
+        if i % 500 == 0 {
+            row[0] = t
+            row[1] = cycSpeedAt(tab, t)
+            row[2] = rgSpeed(s)
+            row[3] = fuel
+            row[4] = s.position.x
+            row[5] = r.diag.drive.rpm
+            row[6] = (r.diag.drive.gear as f64)
+            csvRow(&o, row)
+        }
+    }
+    csvClose(&o)
+}
+
+function main() -> i32 {
+    let p: HvParams = hpSaloon(dtrCombustionSaloon(), false)
+    launchCsv(p)
+    brakingCsv(p)
+    rideCsv(p)
+    cycleCsv(p)
+    println("wrote docs/media/data/perf_*.csv, ride_*.csv, cycle_speed.csv")
+    return 0
+}

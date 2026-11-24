@@ -1,0 +1,147 @@
+# @module vehicle.suspunit
+# Spring, damper, bump and rebound stops, anti-roll bar and compliance steer for one corner.
+# The geometry (spring length, motion ratio, droplink motion) comes from vehicle.kinematics.
+#
+# Sign conventions. travel q is the wheel centre displacement relative to the chassis, positive in
+# bump. Spring length L shrinks in bump. The motion ratio is mr = -dL/dq, so it is positive.
+# susForce returns the force on the wheel centre along -q, in newtons: positive pushes the wheel
+# DOWN relative to the body, which is the reaction that opposes bump. The generalised force along q
+# in a multibody equation is therefore Q_q = -susForce. The same force acts on the chassis in the
+# opposite sense, at the spring and droplink attachment points. Spring and damper share one axis
+# (coil-over), so both use the same motion ratio.
+#
+# Damper. v is the compression speed along the damper axis (positive in bump). The characteristic is
+# bilinear and odd about v = 0: slope cLow below the knee speed and cHigh above it, separately for
+# bump and rebound. cHigh < cLow gives a digressive curve, cHigh > cLow a progressive one. This is
+# the usual road-car damper model (Gillespie, section 7; Dixon, The Shock Absorber Handbook, ch. 1).
+#
+# Stops. Bump stop engages after bumpGap of travel and rebound stop after reboundGap. Force is
+# k x + k3 x^3 with x the penetration, so it stiffens with compression (a progressive
+# polyurethane or foam stop, Gillespie section 7).
+#
+# Anti-roll bar. Twist theta = (zThis - zOther) / arm, where z is the vertical displacement of the
+# droplink attachment on each lower arm from its design height and arm is the bar lever arm. Torque
+# Kt theta gives a droplink force Kt theta / arm. Through the droplink motion ratio r_a = dz/dq the
+# force on the wheel along -q is Kt (zThis - zOther) r_a / arm^2. The same function serves both
+# sides because the sign follows (zThis - zOther).
+#
+# Compliance steer: steer angle change psi = cLat Fz_lat + cLong Fx, with Fz_lat the lateral tyre
+# force on the chassis z axis and Fx the longitudinal one, both at the contact patch. The result is
+# a steer angle in radians (positive left). To apply it, add psi / kinSteerGain to the rack value.
+
+export struct SuspUnit {
+    springRate: f64,
+    freeLength: f64,
+    dampBumpLow: f64,
+    dampBumpHigh: f64,
+    dampReboundLow: f64,
+    dampReboundHigh: f64,
+    kneeSpeed: f64,
+    bumpGap: f64,
+    bumpStopRate: f64,
+    bumpStopCubic: f64,
+    reboundGap: f64,
+    reboundStopRate: f64,
+    reboundStopCubic: f64,
+    arbStiffness: f64,
+    arbArm: f64,
+    complianceLat: f64,
+    complianceLong: f64
+}
+
+function susAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+# Spring force along the axis, positive when compressed.
+export function susSpringForce(u: SuspUnit, length: f64) -> f64 {
+    return u.springRate * (u.freeLength - length)
+}
+
+# Damper force along the axis, opposing the compression speed v.
+export function susDamperForce(u: SuspUnit, v: f64) -> f64 {
+    let a: f64 = susAbs(v)
+    let mut low: f64 = u.dampBumpLow
+    let mut high: f64 = u.dampBumpHigh
+    if v < 0.0 {
+        low = u.dampReboundLow
+        high = u.dampReboundHigh
+    }
+    let mut f: f64 = low * a
+    if a > u.kneeSpeed {
+        f = low * u.kneeSpeed + high * (a - u.kneeSpeed)
+    }
+    if v < 0.0 {
+        return -f
+    }
+    return f
+}
+
+# Stop force on the wheel along -q (positive down). Zero between the gaps.
+export function susStopForce(u: SuspUnit, travel: f64) -> f64 {
+    if travel > u.bumpGap {
+        let x: f64 = travel - u.bumpGap
+        return u.bumpStopRate * x + u.bumpStopCubic * x * x * x
+    }
+    if travel < -u.reboundGap {
+        let x: f64 = -u.reboundGap - travel
+        return -(u.reboundStopRate * x + u.reboundStopCubic * x * x * x)
+    }
+    return 0.0
+}
+
+export function susArbForce(u: SuspUnit, zThis: f64, zOther: f64, arbRatio: f64) -> f64 {
+    return u.arbStiffness * (zThis - zOther) * arbRatio / (u.arbArm * u.arbArm)
+}
+
+# Total force on the wheel along -q. lengthRate is dL/dt (negative in bump).
+export function susForce(u: SuspUnit, length: f64, lengthRate: f64, travel: f64, motionRatio: f64,
+                         zArb: f64, zArbOther: f64, arbRatio: f64) -> f64 {
+    let axis: f64 = susSpringForce(u, length) + susDamperForce(u, -lengthRate)
+    return axis * motionRatio + susStopForce(u, travel) + susArbForce(u, zArb, zArbOther, arbRatio)
+}
+
+# Free length that makes the spring carry the given corner weight (sprung weight on this wheel, N)
+# at the design length with motion ratio mr: k (L0 - Ld) mr = W.
+export function susFreeLength(springRate: f64, designLength: f64, motionRatio: f64, cornerWeight: f64) -> f64 {
+    return designLength + cornerWeight / (springRate * motionRatio)
+}
+
+# Spring rate at the wheel, N/m, for a small motion about the design pose.
+export function susWheelRate(springRate: f64, motionRatio: f64) -> f64 {
+    return springRate * motionRatio * motionRatio
+}
+
+# Wheel rate of the bar for antiphase wheel motion, N/m per wheel.
+export function susArbWheelRate(u: SuspUnit, arbRatio: f64) -> f64 {
+    return 2.0 * u.arbStiffness * arbRatio * arbRatio / (u.arbArm * u.arbArm)
+}
+
+export function susComplianceSteer(u: SuspUnit, lateralForce: f64, longitudinalForce: f64) -> f64 {
+    return u.complianceLat * lateralForce + u.complianceLong * longitudinalForce
+}
+
+# Compliance coefficient from degrees per kilonewton to radians per newton.
+export function susDegPerKn(d: f64) -> f64 {
+    return d * 0.017453292519943295 / 1000.0
+}
+
+# Example corner unit. Values are assumptions for a 1500 kg saloon. A coil of 60 kN/m at a motion
+# ratio near 0.59 gives a wheel rate near 21 kN/m, a ride frequency near 1.3 Hz on 335 kg of sprung
+# mass per corner. The low-speed damping is about 0.2 (bump) to 0.3 (rebound) of critical on the
+# wheel, with a knee at 0.10 m/s (Gillespie, section 7.1, typical passenger car ranges).
+# freeLength is set from the design length by susFreeLength. An anti-roll bar of 1200 N m/rad on a
+# 0.25 m lever arm is a typical road-car value. Compliance is off.
+export function susExample(springRate: f64, freeLength: f64, arbStiffness: f64) -> SuspUnit {
+    return SuspUnit {
+        springRate: springRate, freeLength: freeLength,
+        dampBumpLow: 2800.0, dampBumpHigh: 1100.0, dampReboundLow: 4200.0, dampReboundHigh: 1600.0, kneeSpeed: 0.10,
+        bumpGap: 0.07, bumpStopRate: 60000.0, bumpStopCubic: 4.0e8,
+        reboundGap: 0.09, reboundStopRate: 40000.0, reboundStopCubic: 2.0e8,
+        arbStiffness: arbStiffness, arbArm: 0.25,
+        complianceLat: 0.0, complianceLong: 0.0
+    }
+}

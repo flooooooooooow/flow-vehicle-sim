@@ -1,0 +1,155 @@
+# @module friction.fric_surface
+# Surface table of the friction model: one row per surface id of libraries/game-engine/src/world/surface.flow plus a
+# painted line and a kerb. Every row gives the dry friction scale relative to dry asphalt, the
+# kinetic to peak ratio, the Stribeck velocity, the wet factor, the sensitivity to tire temperature,
+# the Bekker soil parameters of the deformable surfaces and the look of the mark the surface keeps.
+#
+# Sources and status of each column are listed in docs/tire-friction.md. Short form:
+#   scale, wetFactor   the table of docs/world-interface.md (the world uses the same numbers), checked
+#                      against the ranges of Gillespie, Fundamentals of Vehicle Dynamics (1992), ch. 1
+#                      and Wong, Theory of Ground Vehicles (4th ed., 2008), ch. 1. Paint and kerb are
+#                      assumptions.
+#   kRatio, vStribeck  assumptions. The asphalt kRatio is the ratio of the MF 6.2 force at kappa = 1
+#                      to its peak at 3924 N, see tests/friction/fric_test_mf.flow.
+#   soil rows          dry sand: Wong, Table of Bekker parameters (n, kc, kphi, c, phi, K) as quoted in
+#                      NASA TM-20250006958 (checked on 2026-11-20). Snow (packed), gravel, dirt and grass
+#                      are assumptions chosen to give sinkages of a few centimetres.
+# SI units: Pa, m, N. Angles in radians.
+
+export const FRIC_GRASS: i32 = 0
+export const FRIC_ASPHALT: i32 = 1
+export const FRIC_GRAVEL: i32 = 3
+export const FRIC_DIRT: i32 = 4
+export const FRIC_ROCK: i32 = 5
+export const FRIC_SNOW: i32 = 6
+export const FRIC_SAND: i32 = 7
+export const FRIC_ICE: i32 = 8
+export const FRIC_WATER: i32 = 9
+export const FRIC_PAINT: i32 = 20
+export const FRIC_KERB: i32 = 21
+
+# markKind: 0 no mark, 1 rubber (dark, on hard ground), 2 deformation track (loose ground)
+export struct FricSurface {
+    id: i32,
+    scale: f64,
+    kRatio: f64,
+    kRatioWet: f64,
+    vStribeck: f64,
+    wetFactor: f64,
+    tempSens: f64,
+    deformable: i32,
+    soilN: f64,
+    soilKc: f64,
+    soilKphi: f64,
+    soilC: f64,
+    soilPhi: f64,
+    soilK: f64,
+    markKind: i32,
+    markR: f64,
+    markG: f64,
+    markB: f64,
+    markDepth: f64,
+    markStrength: f64
+}
+
+function fricRow(id: i32, scale: f64, kRatio: f64, kRatioWet: f64, vS: f64, wetF: f64, tempSens: f64) -> FricSurface {
+    return FricSurface {
+        id: id, scale: scale, kRatio: kRatio, kRatioWet: kRatioWet, vStribeck: vS, wetFactor: wetF, tempSens: tempSens,
+        deformable: 0, soilN: 1.0, soilKc: 0.0, soilKphi: 1.0, soilC: 0.0, soilPhi: 0.5, soilK: 0.01,
+        markKind: 0, markR: 0.0, markG: 0.0, markB: 0.0, markDepth: 0.0, markStrength: 0.0
+    }
+}
+
+function fricSoil(r: FricSurface, n: f64, kc: f64, kphi: f64, c: f64, phiDeg: f64, shearK: f64) -> FricSurface {
+    return FricSurface {
+        id: r.id, scale: r.scale, kRatio: r.kRatio, kRatioWet: r.kRatioWet, vStribeck: r.vStribeck, wetFactor: r.wetFactor,
+        tempSens: r.tempSens, deformable: 1, soilN: n, soilKc: kc, soilKphi: kphi, soilC: c, soilPhi: phiDeg * 0.017453292519943295,
+        soilK: shearK, markKind: r.markKind, markR: r.markR, markG: r.markG, markB: r.markB, markDepth: r.markDepth,
+        markStrength: r.markStrength
+    }
+}
+
+function fricMark(r: FricSurface, kind: i32, cr: f64, cg: f64, cb: f64, depth: f64, strength: f64) -> FricSurface {
+    return FricSurface {
+        id: r.id, scale: r.scale, kRatio: r.kRatio, kRatioWet: r.kRatioWet, vStribeck: r.vStribeck, wetFactor: r.wetFactor,
+        tempSens: r.tempSens, deformable: r.deformable, soilN: r.soilN, soilKc: r.soilKc, soilKphi: r.soilKphi,
+        soilC: r.soilC, soilPhi: r.soilPhi, soilK: r.soilK, markKind: kind, markR: cr, markG: cg, markB: cb,
+        markDepth: depth, markStrength: strength
+    }
+}
+
+# Table row for a surface id. An unknown id gives grass.
+export function fric_surface(id: i32) -> FricSurface {
+    if id == FRIC_ASPHALT {
+        # kRatio 0.713: MF 6.2 tire file, Fx(kappa = 1) over the peak at 3924 N (tests/friction/fric_probe.flow). Wet ratio assumed.
+        return fricMark(fricRow(id, 1.00, 0.713, 0.64, 3.0, 0.62, 1.0), 1, 0.05, 0.05, 0.05, 0.0, 0.85)
+    }
+    if id == FRIC_PAINT {
+        return fricMark(fricRow(id, 0.90, 0.713, 0.55, 3.0, 0.45, 1.0), 1, 0.05, 0.05, 0.05, 0.0, 0.85)
+    }
+    if id == FRIC_KERB {
+        return fricMark(fricRow(id, 0.85, 0.713, 0.62, 3.0, 0.60, 1.0), 1, 0.06, 0.06, 0.06, 0.0, 0.70)
+    }
+    if id == FRIC_ROCK {
+        return fricMark(fricRow(id, 0.80, 0.75, 0.68, 3.0, 0.70, 0.8), 1, 0.08, 0.08, 0.08, 0.0, 0.50)
+    }
+    if id == FRIC_GRAVEL {
+        let r: FricSurface = fricSoil(fricRow(id, 0.72, 0.97, 0.95, 1.0, 0.85, 0.3), 0.8, 3000.0, 2500000.0, 1000.0, 38.0, 0.012)
+        return fricMark(r, 2, 0.30, 0.27, 0.23, 0.012, 0.55)
+    }
+    if id == FRIC_DIRT {
+        let r: FricSurface = fricSoil(fricRow(id, 0.62, 0.95, 0.90, 1.0, 0.72, 0.2), 0.7, 5000.0, 1200000.0, 4000.0, 25.0, 0.025)
+        return fricMark(r, 2, 0.17, 0.12, 0.08, 0.025, 0.70)
+    }
+    if id == FRIC_SAND {
+        # Wong, dry sand: n 1.1, kc 0.99 kN/m^2.1, kphi 1528.43 kN/m^3.1, c 1.04 kPa, phi 28 deg, K 10 mm
+        let r: FricSurface = fricSoil(fricRow(id, 0.60, 0.97, 0.95, 1.0, 0.80, 0.1), 1.1, 990.0, 1528430.0, 1040.0, 28.0, 0.010)
+        return fricMark(r, 2, 0.62, 0.55, 0.40, 0.030, 0.45)
+    }
+    if id == FRIC_SNOW {
+        let r: FricSurface = fricSoil(fricRow(id, 0.28, 0.80, 0.80, 1.0, 0.90, 0.4), 1.0, 5000.0, 3000000.0, 2000.0, 14.0, 0.020)
+        return fricMark(r, 2, 0.62, 0.66, 0.72, 0.030, 0.50)
+    }
+    if id == FRIC_ICE {
+        return fricMark(fricRow(id, 0.12, 0.65, 0.65, 1.0, 1.00, 0.5), 2, 0.78, 0.84, 0.90, 0.002, 0.25)
+    }
+    if id == FRIC_WATER {
+        return fricRow(id, 0.20, 0.85, 0.85, 1.0, 1.00, 0.2)
+    }
+    let g: FricSurface = fricSoil(fricRow(FRIC_GRASS, 0.55, 0.95, 0.90, 1.0, 0.65, 0.2), 0.9, 4000.0, 3000000.0, 5000.0, 27.0, 0.015)
+    return fricMark(g, 2, 0.20, 0.30, 0.10, 0.015, 0.55)
+}
+
+export function fric_surface_name(id: i32) -> string {
+    if id == FRIC_ASPHALT {
+        return "ASPHALT"
+    }
+    if id == FRIC_PAINT {
+        return "PAINT"
+    }
+    if id == FRIC_KERB {
+        return "KERB"
+    }
+    if id == FRIC_ROCK {
+        return "ROCK"
+    }
+    if id == FRIC_GRAVEL {
+        return "GRAVEL"
+    }
+    if id == FRIC_DIRT {
+        return "DIRT"
+    }
+    if id == FRIC_SAND {
+        return "SAND"
+    }
+    if id == FRIC_SNOW {
+        return "SNOW"
+    }
+    if id == FRIC_ICE {
+        return "ICE"
+    }
+    if id == FRIC_WATER {
+        return "WATER"
+    }
+    return "GRASS"
+}

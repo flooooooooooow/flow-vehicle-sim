@@ -1,0 +1,381 @@
+# @module electric.pack
+# Battery pack: ns series groups of np parallel cells, cell to cell variation, a thermal network
+# with module nodes and a liquid cooling plate, current limits with temperature and SOC derating.
+# Prefix pk_ and Pk.
+#
+# Electrical. Every cell is simulated (electric.cell). Within a parallel group all cells share the
+# group voltage, so with E_j = U_j - v1_j - v2_j + h_j and R_j the ohmic resistance,
+#   V_g = E_g - I_g R_g,   E_g = (sum E_j / R_j) / (sum 1 / R_j),   R_g = 1 / sum (1 / R_j),
+#   I_j = (E_j - V_g) / R_j.
+# This is exact for the given cell states and handles unequal SOC, capacity and resistance. The pack
+# voltage is the sum of group voltages. Groups are in series and carry the same current.
+#
+# Variation. Capacity, resistance and initial SOC of each cell are drawn from normal distributions
+# (capSigma, rSigma, socSigma, relative for the first two, absolute for SOC) with the generator in
+# electric.rng. Assumed sigmas: 1 percent capacity, 4 percent resistance, 0.3 percent SOC. Real cells
+# from one lot show spreads of this size, but the numbers are not from a specific lot.
+#
+# Thermal. Series groups are collected into nmod modules. Each module is one thermal node whose
+# capacity is the sum of its cells plus structure. Heat from each cell (cell_step qIrr and qRev)
+# goes to its module. Module to plate conduction gCellPlate [W/K], plate nodes are coolant
+# segments in a chain from the inlet (advective links, capacity rate set per step), module to
+# neighbouring module conduction, module to ambient. All cells in a module share its temperature,
+# so temperature differences inside a module are not resolved.
+#
+# Limits. pk_limits derates the current with cell temperature and SOC and bounds it by the group
+# voltage limits. The derating maps are assumptions typical of a BMS:
+#   discharge, temperature: 0.2 at -20 C rising to 1 at 0 C, 1 to 45 C, falling to 0 at 60 C
+#   charge, temperature:    0 at 0 C rising to 1 at 15 C, 1 to 40 C, falling to 0 at 55 C
+#   discharge, SOC:         0 at 2 percent rising to 1 at 10 percent
+#   charge, SOC:            1 to 80 percent falling to 0 at 100 percent
+
+import electric.cell { CellParams, CellState, CellOut, cell_params_nmc50, cell_step, cell_ocv, cell_r0 }
+import electric.rng { rn_seed, rn_normal }
+import thermal.tnet { TnNet, tn_new, tn_free, tn_node, tn_boundary, tn_link, tn_advection, tn_set_g, tn_set_source, tn_set_temp, tn_temp, tn_step, tn_link_flow, tn_stored, tn_boundary_out, tn_source_total }
+import thermal.tcorr { tc_clamp, tc_min, tc_max }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+}
+
+export struct PkParams {
+    ns: i32,
+    np: i32,
+    nmod: i32,
+    cell: CellParams,
+    capSigma: f64,
+    rSigma: f64,
+    socSigma: f64,
+    seed: i64,
+    cStructure: f64,
+    gCellPlate: f64,
+    gModMod: f64,
+    gAmb: f64,
+    cPlate: f64
+}
+
+export struct PkPack {
+    ns: i32,
+    np: i32,
+    nmod: i32,
+    ncell: i32,
+    soc: ptr<f64>,
+    v1: ptr<f64>,
+    v2: ptr<f64>,
+    hy: ptr<f64>,
+    capS: ptr<f64>,
+    rS: ptr<f64>,
+    ageQ: f64,
+    ageR: f64,
+    net: TnNet,
+    modNode: ptr<i32>,
+    plateNode: ptr<i32>,
+    lFlow: ptr<i32>,
+    lCool: ptr<i32>,
+    inlet: i32,
+    amb: i32,
+    scratch: ptr<f64>,
+    heat: f64,
+    heatRev: f64
+}
+
+export struct PkOut {
+    v: f64,
+    i: f64,
+    p: f64,
+    heat: f64,
+    heatRev: f64,
+    socMean: f64,
+    socMin: f64,
+    socMax: f64,
+    tMax: f64,
+    tMin: f64,
+    cellVMin: f64,
+    cellVMax: f64,
+    coolantOut: f64,
+    coolantHeat: f64
+}
+
+export struct PkLim {
+    iDis: f64,
+    iChg: f64,
+    pDis: f64,
+    pChg: f64,
+    fDis: f64,
+    fChg: f64
+}
+
+export function pk_params_default(ns: i32, np: i32, nmod: i32) -> PkParams {
+    return PkParams {
+        ns: ns, np: np, nmod: nmod, cell: cell_params_nmc50(),
+        capSigma: 0.01, rSigma: 0.04, socSigma: 0.003, seed: 20240611,
+        cStructure: 3000.0, gCellPlate: 30.0, gModMod: 2.0, gAmb: 1.0, cPlate: 1000.0
+    }
+}
+
+export function pk_new(pp: ptr<PkParams>, soc0: f64, t0: f64) -> PkPack {
+    let n: i32 = pp.ns * pp.np
+    let soc: ptr<f64> = calloc(n as i64, 8) as ptr<f64>
+    let v1: ptr<f64> = calloc(n as i64, 8) as ptr<f64>
+    let v2: ptr<f64> = calloc(n as i64, 8) as ptr<f64>
+    let hy: ptr<f64> = calloc(n as i64, 8) as ptr<f64>
+    let cap_s: ptr<f64> = calloc(n as i64, 8) as ptr<f64>
+    let r_s: ptr<f64> = calloc(n as i64, 8) as ptr<f64>
+    rn_seed(pp.seed)
+    for c in 0 to n {
+        soc[c] = soc0 + pp.socSigma * rn_normal()
+        cap_s[c] = 1.0 + pp.capSigma * rn_normal()
+        r_s[c] = 1.0 + pp.rSigma * rn_normal()
+    }
+    let mut net: TnNet = tn_new(3 * pp.nmod + 2, 5 * pp.nmod + 2)
+    let mod_node: ptr<i32> = calloc(pp.nmod as i64, 4) as ptr<i32>
+    let plate_node: ptr<i32> = calloc(pp.nmod as i64, 4) as ptr<i32>
+    let l_flow: ptr<i32> = calloc(pp.nmod as i64, 4) as ptr<i32>
+    let l_cool: ptr<i32> = calloc(pp.nmod as i64, 4) as ptr<i32>
+    let per_mod: i32 = pp.ns / pp.nmod
+    let c_mod: f64 = (per_mod * pp.np) as f64 * pp.cell.mass * pp.cell.cp + pp.cStructure
+    let inlet: i32 = tn_boundary(&net, t0)
+    let amb: i32 = tn_boundary(&net, t0)
+    for m in 0 to pp.nmod {
+        mod_node[m] = tn_node(&net, t0, c_mod)
+        plate_node[m] = tn_node(&net, t0, pp.cPlate)
+    }
+    for m in 0 to pp.nmod {
+        let mut up: i32 = inlet
+        if m > 0 {
+            up = plate_node[m - 1]
+        }
+        l_flow[m] = tn_advection(&net, up, plate_node[m], 0.0)
+        l_cool[m] = tn_link(&net, mod_node[m], plate_node[m], pp.gCellPlate)
+        tn_link(&net, mod_node[m], amb, pp.gAmb)
+        if m > 0 {
+            tn_link(&net, mod_node[m - 1], mod_node[m], pp.gModMod)
+        }
+    }
+    return PkPack {
+        ns: pp.ns, np: pp.np, nmod: pp.nmod, ncell: n, soc: soc, v1: v1, v2: v2, hy: hy, capS: cap_s, rS: r_s,
+        ageQ: 1.0, ageR: 1.0, net: net, modNode: mod_node, plateNode: plate_node, lFlow: l_flow, lCool: l_cool,
+        inlet: inlet, amb: amb, scratch: calloc(8, 8) as ptr<f64>, heat: 0.0, heatRev: 0.0
+    }
+}
+
+export function pk_free(k: ptr<PkPack>) -> void {
+    free(k.soc as ptr<void>)
+    free(k.v1 as ptr<void>)
+    free(k.v2 as ptr<void>)
+    free(k.hy as ptr<void>)
+    free(k.capS as ptr<void>)
+    free(k.rS as ptr<void>)
+    free(k.modNode as ptr<void>)
+    free(k.plateNode as ptr<void>)
+    free(k.lFlow as ptr<void>)
+    free(k.lCool as ptr<void>)
+    free(k.scratch as ptr<void>)
+    tn_free(&k.net)
+}
+
+function pk_module_of(k: ptr<PkPack>, group: i32) -> i32 {
+    return group / (k.ns / k.nmod)
+}
+
+export function pk_cell_temp(k: ptr<PkPack>, c: i32) -> f64 {
+    return tn_temp(&k.net, k.modNode[pk_module_of(k, c / k.np)])
+}
+
+function pk_cell_state(k: ptr<PkPack>, c: i32) -> CellState {
+    return CellState { soc: k.soc[c], v1: k.v1[c], v2: k.v2[c], h: k.hy[c], t: pk_cell_temp(k, c) }
+}
+
+# Open circuit style voltage E_g and ohmic resistance R_g of each group, summed over groups, written
+# to out[0] (E) and out[1] (R). Cell states as they are now.
+export function pk_equivalent(k: ptr<PkPack>, pp: ptr<PkParams>, out: ptr<f64>) -> void {
+    let mut e_sum: f64 = 0.0
+    let mut r_sum: f64 = 0.0
+    for g in 0 to k.ns {
+        let mut num: f64 = 0.0
+        let mut den: f64 = 0.0
+        for j in 0 to k.np {
+            let c: i32 = g * k.np + j
+            let s: CellState = pk_cell_state(k, c)
+            let r: f64 = cell_r0(&pp.cell, s.soc, s.t) * k.rS[c] * k.ageR
+            let e: f64 = cell_ocv(&pp.cell, s.soc, s.t) - s.v1 - s.v2 + s.h
+            num = num + e / r
+            den = den + 1.0 / r
+        }
+        e_sum = e_sum + num / den
+        r_sum = r_sum + 1.0 / den
+    }
+    out[0] = e_sum
+    out[1] = r_sum
+}
+
+# Pack current [A, discharge positive] that delivers terminal power p [W] now. If the power exceeds
+# the maximum the source can give, the current at maximum power is returned.
+export function pk_current_for_power(k: ptr<PkPack>, pp: ptr<PkParams>, p: f64) -> f64 {
+    pk_equivalent(k, pp, k.scratch)
+    let e: f64 = k.scratch[0]
+    let r: f64 = k.scratch[1]
+    let disc: f64 = e * e - 4.0 * r * p
+    if disc < 0.0 {
+        return e / (2.0 * r)
+    }
+    return (e - sqrt(disc)) / (2.0 * r)
+}
+
+function pk_ramp(x: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
+    return y0 + (y1 - y0) * tc_clamp((x - x0) / (x1 - x0), 0.0, 1.0)
+}
+
+export function pk_derate_dis_temp(t: f64) -> f64 {
+    if t < 273.15 {
+        return pk_ramp(t, 253.15, 273.15, 0.2, 1.0)
+    }
+    if t > 318.15 {
+        return pk_ramp(t, 318.15, 333.15, 1.0, 0.0)
+    }
+    return 1.0
+}
+
+export function pk_derate_chg_temp(t: f64) -> f64 {
+    if t < 288.15 {
+        return pk_ramp(t, 273.15, 288.15, 0.0, 1.0)
+    }
+    if t > 313.15 {
+        return pk_ramp(t, 313.15, 328.15, 1.0, 0.0)
+    }
+    return 1.0
+}
+
+export function pk_derate_dis_soc(z: f64) -> f64 {
+    return pk_ramp(z, 0.02, 0.10, 0.0, 1.0)
+}
+
+export function pk_derate_chg_soc(z: f64) -> f64 {
+    return pk_ramp(z, 0.80, 1.0, 1.0, 0.0)
+}
+
+# Current limits at the present state. iDis and iChg are magnitudes [A]; pDis and pChg [W] are the
+# terminal powers at those currents (pChg positive means power into the pack).
+export function pk_limits(k: ptr<PkPack>, pp: ptr<PkParams>) -> PkLim {
+    let mut f_dis: f64 = 1.0
+    let mut f_chg: f64 = 1.0
+    let mut i_v_dis: f64 = 1.0e9
+    let mut i_v_chg: f64 = 1.0e9
+    for g in 0 to k.ns {
+        let mut num: f64 = 0.0
+        let mut den: f64 = 0.0
+        for j in 0 to k.np {
+            let c: i32 = g * k.np + j
+            let s: CellState = pk_cell_state(k, c)
+            let r: f64 = cell_r0(&pp.cell, s.soc, s.t) * k.rS[c] * k.ageR
+            let e: f64 = cell_ocv(&pp.cell, s.soc, s.t) - s.v1 - s.v2 + s.h
+            num = num + e / r
+            den = den + 1.0 / r
+            f_dis = tc_min(f_dis, tc_min(pk_derate_dis_temp(s.t), pk_derate_dis_soc(s.soc)))
+            f_chg = tc_min(f_chg, tc_min(pk_derate_chg_temp(s.t), pk_derate_chg_soc(s.soc)))
+        }
+        let e_g: f64 = num / den
+        let r_g: f64 = 1.0 / den
+        i_v_dis = tc_min(i_v_dis, tc_max((e_g - pp.cell.vMin) / r_g, 0.0))
+        i_v_chg = tc_min(i_v_chg, tc_max((pp.cell.vMax - e_g) / r_g, 0.0))
+    }
+    let i_dis: f64 = tc_min(f_dis * pp.cell.iMaxDis * (k.np as f64), i_v_dis)
+    let i_chg: f64 = tc_min(f_chg * pp.cell.iMaxChg * (k.np as f64), i_v_chg)
+    pk_equivalent(k, pp, k.scratch)
+    let e: f64 = k.scratch[0]
+    let r: f64 = k.scratch[1]
+    return PkLim { iDis: i_dis, iChg: i_chg, pDis: (e - i_dis * r) * i_dis, pChg: (e + i_chg * r) * i_chg, fDis: f_dis, fChg: f_chg }
+}
+
+# Advance the pack by dt [s] at pack current i [A, discharge positive]. coolant_g is the coolant
+# capacity rate mdot cp [W/K], coolant_in and ambient are temperatures [K].
+export function pk_step(k: ptr<PkPack>, pp: ptr<PkParams>, i: f64, dt: f64, coolant_in: f64, coolant_g: f64, ambient: f64) -> PkOut {
+    let net: ptr<TnNet> = &k.net
+    let mut v_pack: f64 = 0.0
+    let mut q_tot: f64 = 0.0
+    let mut q_rev: f64 = 0.0
+    let mut soc_sum: f64 = 0.0
+    let mut soc_min: f64 = 2.0
+    let mut soc_max: f64 = -1.0
+    let mut v_min: f64 = 10.0
+    let mut v_max: f64 = 0.0
+    for m in 0 to k.nmod {
+        tn_set_source(net, k.modNode[m], 0.0)
+    }
+    for g in 0 to k.ns {
+        let mut num: f64 = 0.0
+        let mut den: f64 = 0.0
+        for j in 0 to k.np {
+            let c: i32 = g * k.np + j
+            let s: CellState = pk_cell_state(k, c)
+            let r: f64 = cell_r0(&pp.cell, s.soc, s.t) * k.rS[c] * k.ageR
+            let e: f64 = cell_ocv(&pp.cell, s.soc, s.t) - s.v1 - s.v2 + s.h
+            num = num + e / r
+            den = den + 1.0 / r
+        }
+        let e_g: f64 = num / den
+        let r_g: f64 = 1.0 / den
+        let v_g: f64 = e_g - i * r_g
+        let md: i32 = k.modNode[pk_module_of(k, g)]
+        let mut v_acc: f64 = 0.0
+        for j in 0 to k.np {
+            let c: i32 = g * k.np + j
+            let mut s: CellState = pk_cell_state(k, c)
+            let r: f64 = cell_r0(&pp.cell, s.soc, s.t) * k.rS[c] * k.ageR
+            let e: f64 = cell_ocv(&pp.cell, s.soc, s.t) - s.v1 - s.v2 + s.h
+            let ij: f64 = (e - v_g) / r
+            let o: CellOut = cell_step(&pp.cell, &s, ij, dt, k.capS[c] * k.ageQ, k.rS[c] * k.ageR)
+            k.soc[c] = s.soc
+            k.v1[c] = s.v1
+            k.v2[c] = s.v2
+            k.hy[c] = s.h
+            tn_set_source(net, md, net.S[md] + o.qIrr + o.qRev)
+            q_tot = q_tot + o.qIrr + o.qRev
+            q_rev = q_rev + o.qRev
+            v_acc = v_acc + o.v
+            soc_sum = soc_sum + s.soc
+            soc_min = tc_min(soc_min, s.soc)
+            soc_max = tc_max(soc_max, s.soc)
+            v_min = tc_min(v_min, o.v)
+            v_max = tc_max(v_max, o.v)
+        }
+        v_pack = v_pack + v_acc / (k.np as f64)
+    }
+    tn_set_temp(net, k.inlet, coolant_in)
+    tn_set_temp(net, k.amb, ambient)
+    for m in 0 to k.nmod {
+        tn_set_g(net, k.lFlow[m], coolant_g)
+    }
+    k.scratch[2] = coolant_g
+    tn_step(net, dt)
+    let mut t_max: f64 = 0.0
+    let mut t_min: f64 = 1.0e9
+    let mut q_cool: f64 = 0.0
+    for m in 0 to k.nmod {
+        let t: f64 = tn_temp(net, k.modNode[m])
+        t_max = tc_max(t_max, t)
+        t_min = tc_min(t_min, t)
+        q_cool = q_cool + tn_link_flow(net, k.lCool[m])
+    }
+    k.heat = q_tot
+    k.heatRev = q_rev
+    return PkOut {
+        v: v_pack, i: i, p: v_pack * i, heat: q_tot, heatRev: q_rev, socMean: soc_sum / (k.ncell as f64),
+        socMin: soc_min, socMax: soc_max, tMax: t_max, tMin: t_min, cellVMin: v_min, cellVMax: v_max,
+        coolantOut: tn_temp(net, k.plateNode[k.nmod - 1]), coolantHeat: q_cool
+    }
+}
+
+# Pack energy bookkeeping helpers. Thermal energy stored in module nodes [J] and the network boundary flow.
+export function pk_thermal_stored(k: ptr<PkPack>) -> f64 {
+    return tn_stored(&k.net)
+}
+
+# Heat leaving the pack to ambient and with the coolant [W]. The coolant chain is open ended, so the
+# energy carried out of the last plate node is added to the network boundary flow:
+# loss = ambient + G (T_last - T_inlet), and tn_boundary_out already holds -G (T_inlet - T_first).
+export function pk_boundary_out(k: ptr<PkPack>) -> f64 {
+    let g: f64 = k.scratch[2]
+    return tn_boundary_out(&k.net) + g * (tn_temp(&k.net, k.plateNode[k.nmod - 1]) - tn_temp(&k.net, k.plateNode[0]))
+}

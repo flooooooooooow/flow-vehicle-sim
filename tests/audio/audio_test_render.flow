@@ -1,0 +1,264 @@
+# Render properties: A-weighting against IEC 61672 values, determinism, dependence on the block
+# partition, absence of clicks in a speed sweep, a ten-minute run with varying parameters (no NaN,
+# no denormal growth, bounded output), and a level sanity check at 7.5 m.
+import audio.aud_util { aud_alloc, aud_abs, aud_max, AUD_PI, aut_check, aut_near, aut_rel, aut_finish }
+import audio.aud_dsp { AudAW, aud_aw_new, aud_aw_mag }
+import audio.aud_render { AudState, AudParams, aud_render_block }
+import audio.aud_harness { aud_load_state, aud_new_params, aud_solo, aud_render_n, aud_rms, aud_spl, aud_laeq2, aud_state_bad, aud_count_bad }
+import audio.aud_spec { AUD_ENG_I4, AUD_ENG_V6 }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+const FS: f64 = 44100.0
+
+function test_aweight() -> void {
+    let a: ptr<AudAW> = aud_aw_new(FS)
+    aut_near("A-weighting at 1 kHz, dB (0 by construction)", 20.0 * log10(aud_aw_mag(a, 1000.0, FS)), 0.0, 1.0e-9)
+    aut_near("A-weighting at 100 Hz, dB, IEC 61672 table -19.1", 20.0 * log10(aud_aw_mag(a, 100.0, FS)), -19.1, 0.3)
+    aut_near("A-weighting at 250 Hz, dB, IEC 61672 table -8.6", 20.0 * log10(aud_aw_mag(a, 250.0, FS)), -8.6, 0.3)
+    aut_near("A-weighting at 500 Hz, dB, IEC 61672 table -3.2", 20.0 * log10(aud_aw_mag(a, 500.0, FS)), -3.2, 0.3)
+    aut_near("A-weighting at 2 kHz, dB, IEC 61672 table +1.2", 20.0 * log10(aud_aw_mag(a, 2000.0, FS)), 1.2, 0.3)
+    aut_near("A-weighting at 4 kHz, dB, IEC 61672 table +1.0", 20.0 * log10(aud_aw_mag(a, 4000.0, FS)), 1.0, 0.5)
+    aut_near("A-weighting at 8 kHz, dB, IEC 61672 table -1.1 (bilinear transform warps the top octave)", 20.0 * log10(aud_aw_mag(a, 8000.0, FS)), -1.1, 1.5)
+}
+
+# Sweep parameters used by several tests: rpm and throttle as functions of time.
+function set_sweep(p: ptr<AudParams>, t: f64, ramp: f64) -> void {
+    let u: f64 = aud_clampf(t / ramp)
+    p.rpm = 800.0 + 5700.0 * u
+    p.throttle = 1.0
+    p.speed = 5.0 + 25.0 * u
+    p.box_ratio = 1.5
+}
+
+function aud_clampf(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0
+    }
+    if x > 1.0 {
+        return 1.0
+    }
+    return x
+}
+
+function render_sweep(st: ptr<AudState>, secs: f64, blk: i32, out: ptr<f64>) -> void {
+    let p: ptr<AudParams> = aud_new_params()
+    p.lis_x = 0.0
+    p.lis_y = 7.5
+    p.lis_yaw = -1.5707963
+    let n: i32 = (secs * FS) as i32
+    let nb: i32 = n / blk
+    let r: ptr<f64> = aud_alloc(blk)
+    for b in 0 to nb {
+        set_sweep(p, ((b * blk) as f64) / FS, secs)
+        aud_render_block(st, p, blk, out + b * blk, r)
+    }
+}
+
+function test_determinism() -> void {
+    let n: i32 = 44100 * 3
+    let a: ptr<f64> = aud_alloc(n)
+    let b: ptr<f64> = aud_alloc(n)
+    let st1: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    render_sweep(st1, 3.0, 441, a)
+    let st2: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    render_sweep(st2, 3.0, 441, b)
+    let mut diff: f64 = 0.0
+    for i in 0 to n {
+        diff = aud_max(diff, aud_abs(a[i] - b[i]))
+    }
+    aut_near("determinism: two identical sweeps differ by (Pa, exactly 0 expected)", diff, 0.0, 0.0)
+    aut_check("   the render is not silent", aud_rms(a, 44100, n) > 1.0e-3)
+    # Block partition at constant parameters: 441 against 512 samples per call. The control-rate
+    # update points differ (sub-blocks start at different samples) but nothing changes between them.
+    let c: ptr<f64> = aud_alloc(n)
+    let d: ptr<f64> = aud_alloc(n)
+    let sa: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let sb: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let p: ptr<AudParams> = aud_new_params()
+    p.rpm = 3000.0
+    p.throttle = 0.8
+    p.speed = 18.0
+    p.box_ratio = 1.5
+    p.lis_y = 7.5
+    p.lis_yaw = -1.5707963
+    let junk: ptr<f64> = aud_alloc(n)
+    let mut done: i32 = 0
+    while done + 441 <= n {
+        aud_render_block(sa, p, 441, c + done, junk)
+        done = done + 441
+    }
+    done = 0
+    while done + 512 <= n {
+        aud_render_block(sb, p, 512, d + done, junk)
+        done = done + 512
+    }
+    let mut e: f64 = 0.0
+    let mut r: f64 = 0.0
+    for i in 44100 to 44100 * 2 {
+        e = e + (c[i] - d[i]) * (c[i] - d[i])
+        r = r + c[i] * c[i]
+    }
+    aut_near("block partition 441 against 512 at constant parameters: relative rms difference over 1 s", sqrt(e / r), 0.0, 1.0e-6)
+}
+
+# Largest |dx| over the local rms of dx (50 ms) for a render, ignoring the first second.
+function jump_ratio(x: ptr<f64>, n: i32) -> f64 {
+    let w: i32 = 2205
+    let mut worst: f64 = 0.0
+    let mut i: i32 = 44100
+    while i + w < n {
+        let mut s: f64 = 0.0
+        let mut mx: f64 = 0.0
+        for k in 0 to w {
+            let d: f64 = x[i + k] - x[i + k - 1]
+            s = s + d * d
+            if aud_abs(d) > mx {
+                mx = aud_abs(d)
+            }
+        }
+        let r: f64 = mx / sqrt(s / (w as f64) + 1.0e-300)
+        if r > worst {
+            worst = r
+        }
+        i = i + w
+    }
+    return worst
+}
+
+function test_clicks() -> void {
+    let n: i32 = 44100 * 7
+    let x: ptr<f64> = aud_alloc(n)
+    let st: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    render_sweep(st, 7.0, 441, x)
+    let jr: f64 = jump_ratio(x, n)
+    # reference: steady renders along the sweep's own rpm and speed pairing (u = 0, 0.25, 0.5, 0.75, 1),
+    # because the ratio depends on speed: at low speed the smooth tyre and wind noise is small and the
+    # impulsive engine content dominates the local rms.
+    let mut steady: f64 = 0.0
+    let m: i32 = 44100 * 3
+    for q in 0 to 5 {
+        let u: f64 = (q as f64) / 4.0
+        let st2: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+        let p: ptr<AudParams> = aud_new_params()
+        p.lis_x = 0.0
+        p.lis_y = 7.5
+        p.lis_yaw = -1.5707963
+        p.throttle = 1.0
+        p.speed = 5.0 + 25.0 * u
+        p.box_ratio = 1.5
+        p.rpm = 800.0 + 5700.0 * u
+        let y: ptr<f64> = aud_alloc(m)
+        aud_render_n(st2, p, m, y, aud_alloc(m))
+        steady = aud_max(steady, jump_ratio(y, m))
+    }
+    aut_near("sweep jump ratio (max |dx| over local rms of dx), informational", jr, jr, 1.0e-9)
+    aut_near("steady renders: largest jump ratio along the sweep rpm and speed pairing, informational", steady, steady, 1.0e-9)
+    aut_check("no clicks in the swept render: its jump ratio is at most 1.25 times the worst steady ratio", jr <= 1.25 * steady)
+    let mut mx: f64 = 0.0
+    for i in 0 to n {
+        mx = aud_max(mx, aud_abs(x[i]))
+    }
+    aut_check("sweep output is finite and below 20 Pa", mx < 20.0 and mx == mx)
+}
+
+function test_long() -> void {
+    let st: ptr<AudState> = aud_load_state(AUD_ENG_V6, true)
+    let p: ptr<AudParams> = aud_new_params()
+    p.lis_x = 0.0
+    p.lis_y = 7.5
+    p.lis_yaw = -1.5707963
+    let blk: i32 = 441
+    let secs: i32 = 600
+    let nb: i32 = secs * 100
+    let ol: ptr<f64> = aud_alloc(blk)
+    let or_: ptr<f64> = aud_alloc(blk)
+    let mut bad_out: i32 = 0
+    let mut mx: f64 = 0.0
+    let mut e_first: f64 = 0.0
+    let mut e_last: f64 = 0.0
+    let mut bad_state_max: i32 = 0
+    for b in 0 to nb {
+        let t: f64 = (b as f64) * 0.01
+        # engine speed: triangle 800 to 6500 rpm with a 47 s period; throttle: slow sine from closed to
+        # open with a 31 s period; fuel cut while the speed falls; gear ratio steps with time
+        let ph: f64 = t / 47.0
+        let fr: f64 = ph - floor(ph)
+        let mut tri: f64 = 2.0 * fr
+        if tri > 1.0 {
+            tri = 2.0 - tri
+        }
+        p.rpm = 800.0 + 5700.0 * tri
+        p.throttle = 0.5 + 0.5 * sin(2.0 * AUD_PI * t / 31.0)
+        p.fuel = 1.0
+        if fr > 0.5 and p.throttle < 0.3 {
+            p.fuel = 0.0
+        }
+        p.speed = 3.0 + 27.0 * tri
+        p.box_ratio = 0.0
+        if tri > 0.1 {
+            p.box_ratio = 3.6 / (1.0 + 2.0 * tri)
+        }
+        aud_render_block(st, p, blk, ol, or_)
+        for i in 0 to blk {
+            let v: f64 = ol[i]
+            if v != v or v > 1.0e6 or v < -1.0e6 {
+                bad_out = bad_out + 1
+            }
+            if aud_abs(v) > mx {
+                mx = aud_abs(v)
+            }
+            if b < 6000 {
+                e_first = e_first + v * v
+            }
+            if b >= nb - 6000 {
+                e_last = e_last + v * v
+            }
+        }
+        if b % 6000 == 5999 {
+            let c: i32 = aud_state_bad(st)
+            if c > bad_state_max {
+                bad_state_max = c
+            }
+        }
+    }
+    aut_near("ten-minute render: non-finite or huge output samples", (bad_out as f64), 0.0, 0.0)
+    aut_check("ten-minute render: peak below 20 Pa", mx < 20.0)
+    aut_near("   peak pressure, Pa (informational)", mx, mx, 1.0e-9)
+    aut_near("ten-minute render: subnormal or non-finite recursive state entries, worst of 10 checks (one per minute)", (bad_state_max as f64), 0.0, 0.0)
+    aut_near("   rms of the last minute over the first minute, dB (informational; the parameter pattern differs)", 10.0 * log10(e_last / e_first), 10.0 * log10(e_last / e_first), 1.0e-9)
+    aut_check("   the two minutes agree within 6 dB", aud_abs(10.0 * log10(e_last / e_first)) < 6.0)
+}
+
+# Level at 7.5 m, inline four, full throttle, 3500 rpm, abeam (vehicle at the closest point).
+function test_level() -> void {
+    let st: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let p: ptr<AudParams> = aud_new_params()
+    p.rpm = 3500.0
+    p.throttle = 1.0
+    p.speed = 17.0
+    p.box_ratio = 1.5
+    p.lis_x = 0.0
+    p.lis_y = 7.5
+    p.lis_z = 1.2
+    p.lis_yaw = -1.5707963
+    let n: i32 = 44100 * 3
+    let ol: ptr<f64> = aud_alloc(n)
+    let or_: ptr<f64> = aud_alloc(n)
+    aud_render_n(st, p, n, ol, or_)
+    let la: f64 = aud_laeq2(ol, or_, 44100, n, FS)
+    printf("   LAeq at 7.5 m, inline four, 3500 rpm, full throttle, 17 m/s (static abeam): %.1f dB\\n", la)
+    aut_check("level at 7.5 m is between 62 and 80 dB(A): typical ISO 362 pass-by values for passenger cars are 66 to 74 dB(A)", la > 62.0 and la < 80.0)
+    aut_near("   LAeq at 7.5 m (reported)", la, la, 1.0e-9)
+}
+
+function main() -> i32 {
+    test_aweight()
+    test_determinism()
+    test_clicks()
+    test_level()
+    test_long()
+    return aut_finish()
+}

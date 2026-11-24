@@ -1,0 +1,27 @@
+# @module vehicle.aero
+# Aerodynamic drag and downforce. SI units.
+# Drag: F = -1/2 rho CdA |v| v in the world frame (air at rest).
+# Downforce: 1/2 rho ClA v^2 along the body down axis, split over two points.
+
+import vehicle.vmath { Vec3d, vscale, vlen }
+
+export struct AeroParams {
+    airDensity: f64,
+    dragArea: f64,
+    downforceAreaFront: f64,
+    downforceAreaRear: f64
+}
+
+export function aeroDrag(p: AeroParams, velocity: Vec3d) -> Vec3d {
+    let speed: f64 = vlen(velocity)
+    return vscale(velocity, -0.5 * p.airDensity * p.dragArea * speed)
+}
+
+# Magnitudes (front, rear) in newtons, positive pressing the car down.
+export function aeroFrontDownforce(p: AeroParams, speed: f64) -> f64 {
+    return 0.5 * p.airDensity * p.downforceAreaFront * speed * speed
+}
+
+export function aeroRearDownforce(p: AeroParams, speed: f64) -> f64 {
+    return 0.5 * p.airDensity * p.downforceAreaRear * speed * speed
+}

@@ -1,0 +1,171 @@
+# Generates the aerodynamic tables for the two reference vehicles.
+#
+# For each vehicle it sweeps front ride height (5 values, log spaced), rear ride height (5), roll (3) and yaw (5)
+# with the panel method, vortex lattice and viscous terms (aero_vehicle.aero_car_eval), writes the
+# sweep to CSV and fits a quadratic response surface per coefficient (aero_fit). The fitted
+# coefficients are written to scratch/aero_tables_block.txt, and tools/aero_regen_tables.sh splices them into
+# the GENERATED section of libraries/vehicle-sim/src/aero/aero_vehicle.flow.
+#
+# Run from the repository root:  flow run examples/aero/aero_gen_tables.flow
+# CSV schema (one row per case, SI units, aero frame, moments about the ground point below the
+# front axle):
+#   hf_m, hr_m, pitch_rad, roll_rad, yaw_rad, v_mps, cda_m2, cya_m2, cla_m2, cmx_m3, cmy_m3,
+#   cmz_m3, cmyl_m3, cda_fric_m2
+# where cda is the drag area Fx/q (includes friction), cya the side force area Fy/q, cla the lift
+# area Fz/q (negative is downforce), cmx, cmy, cmz the moments divided by q, cmyl the pitch moment
+# of the vertical force alone divided by q, and cda_fric the friction part of cda at v_mps.
+
+import aero.aero_solvers { aero_pi, aero_f64s, aero_csv_open, aero_csv_text, aero_csv_num, aero_csv_close, aero_line, aero_num, aero_clock, aero_abs }
+import aero.aero_vehicle { AeroCarSpec, AeroCarResult, aero_spec_saloon, aero_spec_sportscar, aero_spec_downforce, aero_car_eval, aero_fit_basis, aero_fit_lsq }
+
+extern {
+    function exp(x: f64) -> f64
+    function log(x: f64) -> f64
+    function fprintf(f: ptr<void>, fmt: string, v: f64) -> i32
+    function fputs(s: string, f: ptr<void>) -> i32
+}
+
+let mut gen_rms_cla: f64 = 0.0
+
+function norm_z(hf: f64, hr: f64, roll: f64, yaw: f64, h0: f64, sh: f64, sr: f64, sy: f64, z: ptr<f64>) -> void {
+    z[0] = log(hf / h0) / sh
+    z[1] = log(hr / h0) / sh
+    z[2] = roll / sr
+    z[3] = yaw / sy
+}
+
+function sweep(car: i32, spec: AeroCarSpec, h0: f64, hratio: f64, sr: f64, sy: f64, vref: f64, csv: string, out: ptr<void>) -> void {
+    let sh: f64 = log(hratio)
+    let nh: i32 = 5
+    let np: i32 = 5
+    let nr: i32 = 3
+    let ny: i32 = 5
+    let npts: i32 = nh * np * nr * ny
+    let bm: ptr<f64> = aero_f64s(npts * 19)
+    let ys: ptr<f64> = aero_f64s(npts * 8)
+    let f: ptr<void> = aero_csv_open(csv)
+    aero_csv_text(f, "hf_m,hr_m,pitch_rad,roll_rad,yaw_rad,v_mps,cda_m2,cya_m2,cla_m2,cmx_m3,cmy_m3,cmz_m3,cmyl_m3,cda_fric_m2\n")
+    let z: ptr<f64> = aero_f64s(4)
+    let mut n: i32 = 0
+    let mut swff: f64 = 0.0
+    for a in 0 to nh {
+        let hf: f64 = h0 * exp(sh * (((a as f64) - 2.0) / 2.0))
+        for b in 0 to np {
+            let hr: f64 = h0 * exp(sh * (((b as f64) - 2.0) / 2.0))
+            let h: f64 = 0.5 * (hf + hr)
+            let pitch: f64 = asin((hf - hr) / spec.wheelbase)
+            for c in 0 to nr {
+                let roll: f64 = sr * (((c as f64) - 1.0))
+                for d in 0 to ny {
+                    let yaw: f64 = sy * (((d as f64) - 2.0) / 2.0)
+                    let r: AeroCarResult = aero_car_eval(spec, h, pitch, roll, yaw, vref, 1.225)
+                    let q: f64 = r.q
+                    norm_z(hf, hr, roll, yaw, h0, sh, sr, sy, z)
+                    aero_fit_basis(z, bm + n * 19)
+                    let cda_p: f64 = r.fx / q - r.cda_fric
+                    ys[n * 8] = cda_p
+                    ys[n * 8 + 1] = r.fy / q
+                    ys[n * 8 + 2] = r.fz / q
+                    ys[n * 8 + 3] = r.mx / q
+                    ys[n * 8 + 4] = r.my / q
+                    ys[n * 8 + 5] = r.mz / q
+                    ys[n * 8 + 6] = r.myl / q
+                    swff = swff + r.swff
+                    aero_csv_num(f, hf)
+                    aero_csv_text(f, ",")
+                    aero_csv_num(f, hr)
+                    aero_csv_text(f, ",")
+                    aero_csv_num(f, pitch)
+                    aero_csv_text(f, ",")
+                    aero_csv_num(f, roll)
+                    aero_csv_text(f, ",")
+                    aero_csv_num(f, yaw)
+                    aero_csv_text(f, ",")
+                    aero_csv_num(f, vref)
+                    for k in 0 to 7 {
+                        aero_csv_text(f, ",")
+                        if k == 0 {
+                            aero_csv_num(f, r.fx / q)
+                        } else {
+                            aero_csv_num(f, ys[n * 8 + k])
+                        }
+                    }
+                    aero_csv_text(f, ",")
+                    aero_csv_num(f, r.cda_fric)
+                    aero_csv_text(f, "\n")
+                    n = n + 1
+                }
+            }
+        }
+    }
+    aero_csv_close(f)
+    swff = swff / (npts as f64)
+    # Fit each output and report residuals.
+    let coef: ptr<f64> = aero_f64s(19)
+    let yk: ptr<f64> = aero_f64s(npts)
+    let names0: string = "cda_pressure"
+    fputs("let AERO_T", out)
+    fprintf(out, "%.0f_COEF: array<f64, 134> = [\n", car as f64)
+    for k in 0 to 7 {
+        for p in 0 to npts {
+            yk[p] = ys[p * 8 + k]
+        }
+        aero_fit_lsq(npts, bm, yk, coef)
+        let mut s2: f64 = 0.0
+        let mut mx: f64 = 0.0
+        let mut sc: f64 = 0.0
+        for p in 0 to npts {
+            let mut fit: f64 = 0.0
+            for i in 0 to 19 {
+                fit = fit + coef[i] * bm[p * 19 + i]
+            }
+            let e: f64 = fit - yk[p]
+            s2 = s2 + e * e
+            if aero_abs(e) > mx {
+                mx = aero_abs(e)
+            }
+            sc = sc + yk[p] * yk[p]
+        }
+        aero_num("fit output index", k as f64)
+        aero_num("  rms residual", sqrt(s2 / (npts as f64)))
+        aero_num("  max residual", mx)
+        aero_num("  rms of the quantity", sqrt(sc / (npts as f64)))
+        for i in 0 to 19 {
+            fprintf(out, "    %.9e,\n", coef[i])
+        }
+        if k == 2 {
+            gen_rms_cla = sqrt(s2 / (npts as f64))
+        }
+    }
+    fputs("    0.0\n]\n", out)
+    fputs("let AERO_T", out)
+    fprintf(out, "%.0f_NORM: array<f64, 12> = [\n", car as f64)
+    fprintf(out, "    %.9e,\n", h0)
+    fprintf(out, "    %.9e,\n", sh)
+    fprintf(out, "    %.9e,\n", sr)
+    fprintf(out, "    %.9e,\n", sy)
+    fprintf(out, "    %.9e,\n", swff)
+    fprintf(out, "    %.9e,\n", vref)
+    fprintf(out, "    %.9e,\n", spec.wheelbase)
+    fprintf(out, "    %.9e,\n", spec.x_front)
+    fprintf(out, "    %.9e,\n", spec.len)
+    fprintf(out, "    %.9e,\n", 0.0)
+    fprintf(out, "    %.9e,\n", 0.0)
+    fprintf(out, "    %.9e\n", 0.0)
+    fputs("]\n", out)
+}
+
+function main() -> i32 {
+    let t0: f64 = aero_clock()
+    let out: ptr<void> = aero_csv_open("scratch/aero_tables_block.txt")
+    aero_line("== saloon sweep")
+    sweep(0, aero_spec_saloon(), 0.12, 1.35, 0.03, 0.25, 40.0, "examples/aero/data/aero_sweep_saloon.csv", out)
+    aero_line("== sports car sweep")
+    sweep(1, aero_spec_sportscar(), 0.11, 1.4, 0.03, 0.25, 40.0, "examples/aero/data/aero_sweep_sportscar.csv", out)
+    aero_line("== downforce car sweep")
+    sweep(2, aero_spec_downforce(), 0.05, 1.6, 0.02, 0.15, 60.0, "examples/aero/data/aero_sweep_downforce.csv", out)
+    aero_csv_text(out, "\nexport function aero_data_coef(car: i32, i: i32) -> f64 {\n    if car == 0 {\n        return AERO_T0_COEF[i]\n    }\n    if car == 1 {\n        return AERO_T1_COEF[i]\n    }\n    return AERO_T2_COEF[i]\n}\n\nexport function aero_data_norm(car: i32, i: i32) -> f64 {\n    if car == 0 {\n        return AERO_T0_NORM[i]\n    }\n    if car == 1 {\n        return AERO_T1_NORM[i]\n    }\n    return AERO_T2_NORM[i]\n}\n")
+    aero_csv_close(out)
+    aero_num("cpu seconds", aero_clock() - t0)
+    return 0
+}

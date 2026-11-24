@@ -1,0 +1,59 @@
+# Dual properties against the f64 properties and against finite differences.
+import engine.eng_util { eng_abs }
+import engine.eng_testkit { etk_check, etk_near, etk_rel, etk_finish }
+import engine.eng_dual { EngD, eng_dvar, eng_dc, eng_dm, eng_dq, eng_dexp, eng_dlog, eng_dsqrt, eng_dpow }
+import engine.eng_thermo { EngThermo, EngBurned, eng_th_new, eng_bt_new, eng_bt_h, eng_bt_u, eng_bt_r }
+import engine.eng_gas { EngFluid, EngBP, eng_fluid_new, eng_bt_d, eng_mix_d, eng_gas_props, EngGasP, eng_gas_temp_from_u, eng_gas_gamma }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    let th: EngThermo = eng_th_new()
+    let bt: EngBurned = eng_bt_new(th)
+    let fl: EngFluid = eng_fluid_new(th, bt, 0.95)
+    # Dual operations against closed forms.
+    let x: EngD = eng_dvar(1.7)
+    etk_near("d(x*x)/dx", eng_dm(x, x).d, 3.4, 1.0e-14)
+    etk_near("d(exp(x))/dx", eng_dexp(x).d, exp(1.7), 1.0e-13)
+    etk_near("d(log x)/dx", eng_dlog(x).d, 1.0 / 1.7, 1.0e-14)
+    etk_near("d(sqrt x)/dx", eng_dsqrt(x).d, 0.5 / sqrt(1.7), 1.0e-14)
+    etk_near("d(x^2.5)/dx", eng_dpow(x, 2.5).d, 2.5 * pow(1.7, 1.5), 1.0e-13)
+    etk_near("d(1/x)/dx", eng_dq(eng_dc(1.0), x).d, -1.0 / (1.7 * 1.7), 1.0e-14)
+    # Burned-gas dual value equals the f64 lookup; tangent equals a finite difference taken
+    # inside one table cell (the interpolant is multilinear, so it is exact there).
+    let T: f64 = 1873.0
+    let p: f64 = 2.3e6
+    let bp: EngBP = eng_bt_d(fl, eng_dvar(T), eng_dc(p), 0.95)
+    etk_rel("burned h value", bp.h.v, eng_bt_h(bt, T, p, 0.95), 1.0e-13)
+    etk_rel("burned u value", bp.u.v, eng_bt_u(bt, T, p, 0.95), 1.0e-13)
+    etk_rel("burned r value", bp.r.v, eng_bt_r(bt, T, p, 0.95), 1.0e-13)
+    let hh: f64 = 0.5
+    let fd_h: f64 = (eng_bt_h(bt, T + hh, p, 0.95) - eng_bt_h(bt, T - hh, p, 0.95)) / (2.0 * hh)
+    etk_rel("burned dh/dT tangent", bp.h.d, fd_h, 1.0e-9)
+    let fd_u: f64 = (eng_bt_u(bt, T + hh, p, 0.95) - eng_bt_u(bt, T - hh, p, 0.95)) / (2.0 * hh)
+    etk_rel("burned du/dT tangent", bp.u.d, fd_u, 1.0e-9)
+    # Pressure tangent.
+    let bp2: EngBP = eng_bt_d(fl, eng_dc(T), eng_dvar(p), 0.95)
+    let dp: f64 = 1.0e3
+    let fd_p: f64 = (eng_bt_u(bt, T, p + dp, 0.95) - eng_bt_u(bt, T, p - dp, 0.95)) / (2.0 * dp)
+    etk_rel("burned du/dp tangent", bp2.u.d, fd_p, 1.0e-6)
+    # Mixture value against the f64 mixture when the F fraction is zero and one.
+    let g0: EngGasP = eng_gas_props(fl, 0.0, 1.0, T, p)
+    etk_rel("gas props B only", g0.u, eng_bt_u(bt, T, p, 0.95), 1.0e-13)
+    let mx: EngBP = eng_mix_d(fl, 0.3, eng_dc(700.0), eng_dc(1.0e6))
+    let g1: EngGasP = eng_gas_props(fl, 0.3, 0.7, 700.0, 1.0e6)
+    etk_rel("mixture u dual equals f64", mx.u.v, g1.u, 1.0e-13)
+    etk_rel("mixture cp dual equals f64", mx.cp, g1.cp, 1.0e-13)
+    # Temperature inversion.
+    let Tinv: f64 = eng_gas_temp_from_u(fl, 0.3, 0.7, g1.u, 1.0e6, 500.0)
+    etk_near("u(T) inversion", Tinv, 700.0, 1.0e-6)
+    let gam: f64 = eng_gas_gamma(fl, 1.0, 0.0, 300.0, 1.0e5)
+    printf("gamma of fresh charge at 300 K, phi 0.95: %.4f\n", gam)
+    etk_check("fresh charge gamma in 1.33 to 1.37 at 300 K (air 1.40, vapour fuel lowers it)", gam > 1.33 and gam < 1.37)
+    let gb: f64 = eng_gas_gamma(fl, 0.0, 1.0, 1500.0, 2.0e6)
+    printf("gamma of burned gas at 1500 K: %.4f\n", gb)
+    etk_check("burned gamma at 1500 K in 1.22 to 1.30", gb > 1.22 and gb < 1.30)
+    return etk_finish()
+}

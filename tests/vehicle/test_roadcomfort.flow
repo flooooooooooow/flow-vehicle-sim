@@ -1,0 +1,77 @@
+import vehicle.metrics.roadprofile { rdpClassGd, rdpVariance, rdpGenerate }
+import vehicle.metrics.comfort { cmfWkMagnitude, cmfWeightedRms }
+import vehicle.numeric { nmAlloc }
+import vehicle.vmath { absd }
+
+function main() -> i32 {
+    # Wk factors at one-third octave centres against values recalled from ISO 2631-1 Table 3.
+    let fs: array<f64, 6> = [1.0, 5.0, 8.0, 12.5, 20.0, 50.0]
+    let ref: array<f64, 6> = [0.482, 1.039, 1.036, 0.902, 0.636, 0.246]
+    let mut worst: f64 = 0.0
+    for i in 0 to 6 {
+        let m: f64 = cmfWkMagnitude(fs[i])
+        let e: f64 = absd(m - ref[i]) / ref[i]
+        println(m)
+        if e > worst {
+            worst = e
+        }
+    }
+    println("worst Wk relative error x1000:")
+    println(worst * 1000.0)
+    if worst > 0.02 {
+        println("FAIL Wk magnitude")
+        return 1
+    }
+    # Digital filter gain on a sine against the analytic magnitude.
+    let rate: f64 = 1000.0
+    let n: i32 = 30000
+    let a: ptr<f64> = nmAlloc(n)
+    let mut worstDig: f64 = 0.0
+    for t in 0 to 4 {
+        let f: f64 = 2.0 + 4.0 * (t as f64)
+        for i in 0 to n {
+            a[i] = sin(6.283185307179586 * f * (i as f64) / rate)
+        }
+        let rms: f64 = cmfWeightedRms(a, n, rate)
+        let want: f64 = cmfWkMagnitude(f) * 0.7071067811865476
+        let e: f64 = absd(rms - want) / want
+        if e > worstDig {
+            worstDig = e
+        }
+    }
+    println("digital filter worst gain error x1000:")
+    println(worstDig * 1000.0)
+    if worstDig > 0.02 {
+        println("FAIL digital Wk")
+        return 2
+    }
+    # Road: sample variance against the integral of the PSD. Average over seeds.
+    let dx: f64 = 0.05
+    let cnt: i32 = 8000
+    let mut acc: f64 = 0.0
+    let seeds: i32 = 4
+    for sd in 0 to seeds {
+        let z: ptr<f64> = rdpGenerate(rdpClassGd(2), 0.05, 5.0, cnt, dx, sd + 3)
+        let mut mean: f64 = 0.0
+        for i in 0 to cnt {
+            mean = mean + z[i]
+        }
+        mean = mean / (cnt as f64)
+        let mut v: f64 = 0.0
+        for i in 0 to cnt {
+            v = v + (z[i] - mean) * (z[i] - mean)
+        }
+        acc = acc + v / (cnt as f64)
+    }
+    let measured: f64 = acc / (seeds as f64)
+    let theory: f64 = rdpVariance(rdpClassGd(2), 0.05, 5.0)
+    println("road variance measured, theory (mm^2):")
+    println(measured * 1.0e6)
+    println(theory * 1.0e6)
+    if absd(measured / theory - 1.0) > 0.25 {
+        println("FAIL road variance")
+        return 3
+    }
+    println("PASS roadcomfort")
+    return 0
+}

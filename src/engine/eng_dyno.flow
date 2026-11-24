@@ -1,0 +1,98 @@
+# @module engine.eng_dyno
+# Steady-state operating points: speed held, spark chosen by the model, cycles run until the
+# cycle metrics settle.
+
+import engine.eng_util { eng_abs, eng_min, eng_max }
+import engine.eng_engine { EngSys, EngCycle, eng_run_steady }
+import engine.eng_spark { eng_mbt, eng_knock_limit }
+
+# Spark policy: 0 uses the given advance, 1 uses MBT, 2 uses MBT limited by knock.
+export const ENG_SPARK_FIXED: i32 = 0
+export const ENG_SPARK_MBT: i32 = 1
+export const ENG_SPARK_KNOCK: i32 = 2
+
+# One steady operating point. The spark advance is searched from the trapped state of cylinder
+# 0 and the cycles are rerun until the advance stops moving by more than 0.1 degree.
+export function eng_dyno_point(s: ptr<EngSys>, rpm: f64, throttle: f64, policy: i32) -> EngCycle {
+    s.throttle = throttle
+    s.fuel_on = 1
+    eng_run_steady(s, rpm, 2.0e-4, 60)
+    if policy != ENG_SPARK_FIXED {
+        for pass in 0 to 4 {
+            let mbt: f64 = eng_mbt(s, 0, s.adv)
+            let mut a: f64 = mbt
+            if policy == ENG_SPARK_KNOCK {
+                let kl: f64 = eng_knock_limit(s, 0, 1.0)
+                a = eng_min(mbt, kl)
+            }
+            let moved: f64 = eng_abs(a - s.adv)
+            s.adv = a
+            eng_run_steady(s, rpm, 2.0e-4, 60)
+            if moved < 0.1 {
+                break
+            }
+        }
+    }
+    return s.last
+}
+
+# Full-throttle point with the intake cam phase chosen from a list of candidate closing angles:
+# the one that gives the highest brake torque. Leaves the best phase set in s.pr.ivc.
+export function eng_wot_point(s: ptr<EngSys>, rpm: f64, ivcs: ptr<f64>, n: i32, policy: i32) -> EngCycle {
+    let mut best: f64 = -1.0e9
+    let mut best_ivc: f64 = ivcs[0]
+    for i in 0 to n {
+        s.pr.ivc = ivcs[i]
+        let c: EngCycle = eng_dyno_point(s, rpm, 1.0, policy)
+        if c.torque > best {
+            best = c.torque
+            best_ivc = ivcs[i]
+        }
+    }
+    s.pr.ivc = best_ivc
+    return eng_dyno_point(s, rpm, 1.0, policy)
+}
+
+# Throttle that gives the requested brake torque at the given speed, by bisection (brake torque
+# rises with throttle). Returns the cycle at the solution; s.throttle holds the throttle. When the
+# target is above the full-throttle torque the full-throttle cycle is returned.
+export function eng_find_throttle(s: ptr<EngSys>, rpm: f64, torque: f64, policy: i32) -> EngCycle {
+    let top: EngCycle = eng_dyno_point(s, rpm, 1.0, policy)
+    if top.torque <= torque {
+        return top
+    }
+    let mut lo: f64 = 0.0
+    let mut hi: f64 = 1.0
+    let mut c: EngCycle = top
+    for i in 0 to 14 {
+        let mid: f64 = 0.5 * (lo + hi)
+        s.adv = 20.0
+        c = eng_dyno_point(s, rpm, mid, policy)
+        if eng_abs(c.torque - torque) < 0.25 {
+            return c
+        }
+        if c.torque > torque {
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    return c
+}
+
+# At a speed and torque, the intake cam phase from the candidate list that gives the lowest
+# brake specific fuel consumption. Leaves the best phase in s.pr.ivc and returns that cycle.
+export function eng_part_load_best_ivc(s: ptr<EngSys>, rpm: f64, torque: f64, ivcs: ptr<f64>, n: i32, policy: i32) -> EngCycle {
+    let mut best: f64 = 1.0e9
+    let mut best_ivc: f64 = ivcs[0]
+    for i in 0 to n {
+        s.pr.ivc = ivcs[i]
+        let c: EngCycle = eng_find_throttle(s, rpm, torque, policy)
+        if eng_abs(c.torque - torque) < 1.0 and c.bsfc < best and c.bsfc > 0.0 {
+            best = c.bsfc
+            best_ivc = ivcs[i]
+        }
+    }
+    s.pr.ivc = best_ivc
+    return eng_find_throttle(s, rpm, torque, policy)
+}

@@ -1,0 +1,81 @@
+# @module vehicle.drivetrainrig
+# A bench for the drivetrain: four wheels with inertia and a load, stepped with the implicit
+# update that dtrStep's torque slopes are designed for. Used by the drivetrain tests and by the
+# metrics code for driveline-only runs. Each wheel carries the inertia of the wheel plus a share
+# of the vehicle mass reflected to the wheel (m r^2 / 4).
+#
+# Wheel equation: Iw dw/dt = t - (T0 tanh(w) + b w + c w^2), with t from the half-shaft.
+
+import vehicle.drivetrain { DtrParams, DtrState, DtrInput, DtrOut, dtrStep, dtrStepWithTorque }
+import vehicle.torquemap { TqOut }
+
+export struct DtrRig {
+    wheelInertia: f64,
+    rollTorque: f64,
+    linearLoad: f64,
+    quadLoad: f64
+}
+
+export struct DtrWheels {
+    w0: f64,
+    w1: f64,
+    w2: f64,
+    w3: f64
+}
+
+export struct DtrRigOut {
+    out: DtrOut,
+    wheels: DtrWheels,
+    loadPower: f64,
+    wheelKinetic: f64
+}
+
+function dtrRigLoad(g: DtrRig, w: f64) -> f64 {
+    return g.rollTorque * tanh(w) + g.linearLoad * w + g.quadLoad * w * w
+}
+
+function dtrRigSlope(g: DtrRig, w: f64) -> f64 {
+    let c: f64 = cosh(w)
+    return g.rollTorque / (c * c) + g.linearLoad + 2.0 * g.quadLoad * w
+}
+
+function dtrRigWheel(g: DtrRig, w: f64, t: f64, d: f64, dt: f64) -> f64 {
+    return w + dt * (t - dtrRigLoad(g, w)) / (g.wheelInertia + dt * (-d + dtrRigSlope(g, w)))
+}
+
+export function dtrRigStep(p: DtrParams, g: DtrRig, s: DtrState, w: DtrWheels, throttle: f64, clutchPedal: f64,
+                           gearRequest: i32, regen: f64, torqueCut: f64, dt: f64) -> DtrRigOut {
+    let u: DtrInput = DtrInput {
+        throttle: throttle, clutchPedal: clutchPedal, gearRequest: gearRequest, regen: regen, torqueCut: torqueCut,
+        ambient: 20.0, w0: w.w0, w1: w.w1, w2: w.w2, w3: w.w3
+    }
+    return dtrRigFinish(g, w, dtrStep(p, s, u, dt), dt)
+}
+
+# Same bench step with the engine record supplied by the caller (for tests with a given torque).
+export function dtrRigStepTorque(p: DtrParams, g: DtrRig, s: DtrState, w: DtrWheels, tq: TqOut, clutchPedal: f64,
+                                 gearRequest: i32, dt: f64) -> DtrRigOut {
+    let u: DtrInput = DtrInput {
+        throttle: 0.0, clutchPedal: clutchPedal, gearRequest: gearRequest, regen: 0.0, torqueCut: 0.0,
+        ambient: 20.0, w0: w.w0, w1: w.w1, w2: w.w2, w3: w.w3
+    }
+    return dtrRigFinish(g, w, dtrStepWithTorque(p, s, u, tq, dt), dt)
+}
+
+function dtrRigFinish(g: DtrRig, w: DtrWheels, o: DtrOut, dt: f64) -> DtrRigOut {
+    let n: DtrWheels = DtrWheels {
+        w0: dtrRigWheel(g, w.w0, o.t0, o.d0, dt), w1: dtrRigWheel(g, w.w1, o.t1, o.d1, dt),
+        w2: dtrRigWheel(g, w.w2, o.t2, o.d2, dt), w3: dtrRigWheel(g, w.w3, o.t3, o.d3, dt)
+    }
+    let load: f64 = dtrRigLoad(g, w.w0) * w.w0 + dtrRigLoad(g, w.w1) * w.w1 + dtrRigLoad(g, w.w2) * w.w2 + dtrRigLoad(g, w.w3) * w.w3
+    let ke: f64 = 0.5 * g.wheelInertia * (n.w0 * n.w0 + n.w1 * n.w1 + n.w2 * n.w2 + n.w3 * n.w3)
+    return DtrRigOut { out: o, wheels: n, loadPower: load, wheelKinetic: ke }
+}
+
+# Mean wheel inertia for a car of mass m: wheel inertia plus a quarter of m r^2.
+export function dtrRigCar(wheelInertia: f64, mass: f64, radius: f64) -> DtrRig {
+    return DtrRig {
+        wheelInertia: wheelInertia + 0.25 * mass * radius * radius,
+        rollTorque: 0.012 * mass * 9.80665 * radius * 0.25, linearLoad: 0.0, quadLoad: 0.5 * 1.225 * 0.644 * radius * radius * radius * 0.25
+    }
+}

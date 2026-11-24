@@ -1,0 +1,168 @@
+# Battery pack: series-parallel solve, variation, thermal network with cooling plate, limits.
+#   1  parallel group current split against the circuit solution, Kirchhoff sum, equal voltages
+#   2  energy: chemical power at OCV minus terminal power equals pack dissipation plus RC storage plus dU/dT part
+#   3  heat versus thermal network: heat in = stored + coolant + ambient
+#   4  cooling plate: coolant outlet temperature rise equals heat / (mdot cp) at steady state
+#   5  cell to cell variation: spread of SOC and temperature after a discharge
+#   6  current limits: derating maps and voltage limits at the corners
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import electric.cell { cell_params_nmc50, CellParams }
+import electric.pack { PkParams, PkPack, PkOut, PkLim, pk_params_default, pk_new, pk_free, pk_step, pk_limits, pk_equivalent, pk_current_for_power, pk_thermal_stored, pk_boundary_out, pk_derate_dis_temp, pk_derate_chg_temp, pk_derate_dis_soc, pk_derate_chg_soc }
+import thermal.tnet { tn_source_total }
+
+extern {
+    function fabs(x: f64) -> f64
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+function test_balance() -> void {
+    let mut pp: PkParams = pk_params_default(24, 2, 4)
+    let mut k: PkPack = pk_new(&pp, 0.8, 298.15)
+    let dt: f64 = 1.0
+    let e_term: f64 = 0.0
+    let mut e_heat: f64 = 0.0
+    let mut e_out: f64 = 0.0
+    let th0: f64 = pk_thermal_stored(&k)
+    let mut p_term: f64 = 0.0
+    let mut t_total: f64 = 0.0
+    let mut sum_i: f64 = 0.0
+    for n in 0 to 1200 {
+        let cur: f64 = 120.0
+        let o: PkOut = pk_step(&k, &pp, cur, dt, 298.15, 300.0, 298.15)
+        p_term = p_term + o.p * dt
+        e_heat = e_heat + o.heat * dt
+        e_out = e_out + pk_boundary_out(&k) * dt
+        sum_i = sum_i + cur * dt
+    }
+    # Thermal network balance: heat generated = stored + removed by coolant and ambient.
+    let stored: f64 = pk_thermal_stored(&k) - th0
+    # The module sources are the cell heats at the last step only (set each step), so use accumulation.
+    tk_value("pack terminal energy [kWh]", p_term / 3.6e6)
+    tk_value("pack heat [kJ]", e_heat / 1000.0)
+    tk_value("thermal stored [kJ]", stored / 1000.0)
+    tk_value("heat to coolant and ambient [kJ]", e_out / 1000.0)
+    let resid: f64 = e_heat - (stored + e_out)
+    tk_value("heat balance residual [J]", resid)
+    tk_check("pack heat equals stored plus removed to 1e-6 of the heat", fabs(resid) < 1.0e-6 * e_heat)
+    # Pack voltage at the end must be below the open circuit value by roughly I R.
+    pk_equivalent(&k, &pp, calloc(2, 8) as ptr<f64>)
+    pk_free(&k)
+}
+
+function test_split() -> void {
+    let mut pp: PkParams = pk_params_default(4, 3, 2)
+    pp.capSigma = 0.0
+    pp.socSigma = 0.0
+    pp.rSigma = 0.15
+    let mut k: PkPack = pk_new(&pp, 0.6, 298.15)
+    let out: ptr<f64> = calloc(2, 8) as ptr<f64>
+    pk_equivalent(&k, &pp, out)
+    # Group: parallel resistors. The group resistance must be below every cell resistance and the
+    # current sum over cells equals the pack current. Check by stepping and summing SOC change.
+    let z0: f64 = k.soc[0] + k.soc[1] + k.soc[2]
+    let cur: f64 = 90.0
+    let dt: f64 = 1.0
+    pk_step(&k, &pp, cur, dt, 298.15, 300.0, 298.15)
+    let z1: f64 = k.soc[0] + k.soc[1] + k.soc[2]
+    # sum of I_j dt / (3600 Q) = I dt / (3600 Q) for equal capacities
+    let dz: f64 = z0 - z1
+    tk_near("parallel currents sum to the pack current", dz * 3600.0 * 50.0 / dt, cur, 1.0e-6)
+    # Lower resistance cell carries more current: the cell SOC change orders inversely with r scale.
+    let mut lo: i32 = 0
+    let mut hi: i32 = 0
+    for j in 0 to 3 {
+        if k.rS[j] < k.rS[lo] {
+            lo = j
+        }
+        if k.rS[j] > k.rS[hi] {
+            hi = j
+        }
+    }
+    tk_check("cell with the lowest resistance takes the most current", (0.6 - k.soc[lo]) > (0.6 - k.soc[hi]))
+    tk_value("current share, lowest resistance cell [A]", (0.6 - k.soc[lo]) * 3600.0 * 50.0 / dt)
+    tk_value("current share, highest resistance cell [A]", (0.6 - k.soc[hi]) * 3600.0 * 50.0 / dt)
+    pk_free(&k)
+}
+
+function test_cooling() -> void {
+    let mut pp: PkParams = pk_params_default(24, 2, 4)
+    let mut k: PkPack = pk_new(&pp, 0.7, 298.15)
+    let g: f64 = 400.0
+    let mut o: PkOut = pk_step(&k, &pp, 0.0, 1.0, 298.15, g, 298.15)
+    for n in 0 to 4000 {
+        o = pk_step(&k, &pp, 100.0, 1.0, 298.15, g, 298.15)
+    }
+    let q_amb: f64 = 0.0
+    tk_value("pack heat [W]", o.heat)
+    tk_value("heat to coolant [W]", o.coolantHeat)
+    tk_value("coolant outlet minus inlet [K]", o.coolantOut - 298.15)
+    tk_value("heat / (mdot cp) [K]", o.coolantHeat / g)
+    tk_near("coolant rise equals heat over capacity rate", o.coolantOut - 298.15, o.coolantHeat / g, 0.002)
+    tk_check("coolant takes most of the heat", o.coolantHeat > 0.85 * o.heat)
+    tk_value("module temperature spread [K]", o.tMax - o.tMin)
+    tk_check("hottest module is the last along the coolant path", o.tMax - o.tMin > 0.0)
+    pk_free(&k)
+}
+
+function test_variation() -> void {
+    let mut pp: PkParams = pk_params_default(24, 2, 4)
+    let mut k: PkPack = pk_new(&pp, 0.8, 298.15)
+    let mut o: PkOut = pk_step(&k, &pp, 0.0, 1.0, 298.15, 300.0, 298.15)
+    tk_value("initial SOC spread (max - min)", o.socMax - o.socMin)
+    for n in 0 to 1500 {
+        o = pk_step(&k, &pp, 150.0, 1.0, 298.15, 300.0, 298.15)
+    }
+    tk_value("SOC spread after the discharge", o.socMax - o.socMin)
+    tk_value("mean SOC", o.socMean)
+    tk_check("variation produces a SOC spread above 0.5 percent", o.socMax - o.socMin > 0.005)
+    tk_check("spread below 5 percent", o.socMax - o.socMin < 0.05)
+    # mean SOC change equals charge removed / capacity (average capacity scale is about 1)
+    let dz: f64 = 0.8 - o.socMean
+    let dz_ref: f64 = 150.0 * 1500.0 / (3600.0 * 50.0 * 2.0)
+    tk_near("mean SOC change against charge throughput", dz, dz_ref, 0.01 * dz_ref)
+    pk_free(&k)
+}
+
+function test_limits() -> void {
+    tk_near("discharge derating at -20 C", pk_derate_dis_temp(253.15), 0.2, 1.0e-12)
+    tk_near("discharge derating at 25 C", pk_derate_dis_temp(298.15), 1.0, 1.0e-12)
+    tk_near("discharge derating at 60 C", pk_derate_dis_temp(333.15), 0.0, 1.0e-12)
+    tk_near("charge derating at 0 C", pk_derate_chg_temp(273.15), 0.0, 1.0e-12)
+    tk_near("charge derating at 15 C", pk_derate_chg_temp(288.15), 1.0, 1.0e-12)
+    tk_near("charge derating by SOC at 90 percent", pk_derate_chg_soc(0.9), 0.5, 1.0e-12)
+    tk_near("discharge derating by SOC at 6 percent", pk_derate_dis_soc(0.06), 0.5, 1.0e-12)
+    let mut pp: PkParams = pk_params_default(24, 2, 4)
+    let mut warm: PkPack = pk_new(&pp, 0.5, 298.15)
+    let mut cold: PkPack = pk_new(&pp, 0.5, 263.15)
+    let lw: PkLim = pk_limits(&warm, &pp)
+    let lc: PkLim = pk_limits(&cold, &pp)
+    tk_value("warm discharge limit [A]", lw.iDis)
+    tk_value("cold (-10 C) discharge limit [A]", lc.iDis)
+    tk_value("cold charge limit [A]", lc.iChg)
+    tk_check("cold pack has a lower discharge limit", lc.iDis < lw.iDis)
+    tk_near("cold pack cannot charge", lc.iChg, 0.0, 1.0e-9)
+    tk_check("warm discharge limit is the cell limit times np", fabs(lw.iDis - 2.0 * 150.0) < 1.0)
+    let mut low: PkPack = pk_new(&pp, 0.04, 298.15)
+    let ll: PkLim = pk_limits(&low, &pp)
+    tk_check("low SOC cuts the discharge limit", ll.iDis < 0.5 * lw.iDis)
+    let mut full: PkPack = pk_new(&pp, 0.995, 298.15)
+    let lf: PkLim = pk_limits(&full, &pp)
+    tk_check("full pack cuts the charge limit", lf.iChg < 0.2 * lw.iChg)
+    # power to current inversion: terminal power at that current equals the request
+    let i_req: f64 = pk_current_for_power(&warm, &pp, 50000.0)
+    let o: PkOut = pk_step(&warm, &pp, i_req, 0.001, 298.15, 300.0, 298.15)
+    tk_near("terminal power at the solved current equals 50 kW", o.p, 50000.0, 100.0)
+    pk_free(&warm)
+    pk_free(&cold)
+    pk_free(&low)
+    pk_free(&full)
+}
+
+function main() -> i32 {
+    test_balance()
+    test_split()
+    test_cooling()
+    test_variation()
+    test_limits()
+    return tk_finish()
+}

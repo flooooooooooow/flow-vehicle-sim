@@ -1,0 +1,31 @@
+# Drive the electric or combustion car from the keyboard on the generated track.
+#
+#   W or Up      throttle            A or Left    steer left
+#   S or Down    brake               D or Right   steer right
+#   R            reset to the start  C            cycle camera: chase, hood, orbit
+#   E            electric or combustion drive
+#   Tab          ABS and traction control on or off
+#   Esc          quit
+#
+# Run: flow gfx examples/vehicle/drive.flow
+#
+# The vehicle model is the one the tests validate (libraries/vehicle-sim/src/vehicle). Each frame advances it by the
+# wall-clock time since the last frame in fixed steps of 2 ms.
+
+import "stdlib/gfx.flow"
+import "stdlib/text.flow"
+import "stdlib/render3d.flow"
+import vehicle.driveview { driveSetup, driveOpen, driveRun }
+
+const MAX_FRAMES: i32 = 100000000
+
+function main() -> i32 {
+    if !driveSetup() {
+        println("render3d init failed")
+        return 1
+    }
+    let g: Gfx = driveOpen("Vehicle drive")
+    driveRun(g, true, MAX_FRAMES)
+    gfx_close(g)
+    return 0
+}

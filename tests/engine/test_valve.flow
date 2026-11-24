@@ -1,0 +1,37 @@
+# Orifice flow function and valve lift against closed forms.
+import engine.eng_util { ENG_PI, eng_abs }
+import engine.eng_testkit { etk_check, etk_near, etk_rel, etk_finish }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_valve { eng_flow_psi, eng_orifice, eng_valve_lift, eng_valve_area, eng_lift_i, eng_lift_e, eng_throttle_area, eng_ivc_centre }
+
+function main() -> i32 {
+    # Choked flow function for gamma 1.4 is 0.6847 (sqrt(g) (2/(g+1))^((g+1)/(2(g-1)))).
+    etk_near("choked psi gamma 1.4", eng_flow_psi(0.3, 1.4), 0.684731, 1.0e-6)
+    etk_near("choked psi independent of ratio", eng_flow_psi(0.1, 1.4), eng_flow_psi(0.5, 1.4), 1.0e-12)
+    # Continuity at the critical ratio 0.52828.
+    let pc: f64 = pow(2.0 / 2.4, 1.4 / 0.4)
+    etk_near("critical ratio gamma 1.4", pc, 0.528282, 1.0e-6)
+    etk_near("psi continuous at the critical ratio", eng_flow_psi(pc + 1.0e-9, 1.4), eng_flow_psi(pc - 1.0e-9, 1.4), 1.0e-6)
+    # Subsonic closed form at pr 0.9: sqrt(2g/(g-1) (pr^(2/g) - pr^((g+1)/g))).
+    let pr: f64 = 0.9
+    let want: f64 = sqrt(2.0 * 1.4 / 0.4 * (pow(pr, 2.0 / 1.4) - pow(pr, 2.4 / 1.4)))
+    etk_near("subsonic psi at 0.9", eng_flow_psi(pr, 1.4), want, 1.0e-12)
+    etk_near("psi at pr 1", eng_flow_psi(1.0, 1.4), 0.0, 1.0e-12)
+    # Mass flow of air through 1 cm^2 at 300 kPa and 300 K, choked: 0.0404 * A p0 / sqrt(T) form.
+    let m: f64 = eng_orifice(1.0e-4, 3.0e5, 300.0, 287.0, 1.4, 1.0e5)
+    etk_rel("choked mass flow", m, 1.0e-4 * 3.0e5 / sqrt(287.0 * 300.0) * 0.684731, 1.0e-6)
+    etk_near("no flow against pressure", eng_orifice(1.0e-4, 1.0e5, 300.0, 287.0, 1.4, 3.0e5), 0.0, 0.0)
+    # Valve lift: peak at the centre, zero outside, symmetric.
+    let p: EngParams = eng_params_skyactiv()
+    let c: f64 = eng_ivc_centre(p)
+    etk_near("peak lift", eng_lift_i(p, c), p.lmax_i, 1.0e-12)
+    etk_near("lift at closing angle", eng_lift_i(p, p.ivc), 0.0, 1.0e-9)
+    etk_near("lift after closing", eng_lift_i(p, p.ivc + 10.0), 0.0, 0.0)
+    etk_near("lift symmetric", eng_lift_i(p, c + 37.0), eng_lift_i(p, c - 37.0), 1.0e-12)
+    etk_check("area follows curtain at low lift", eng_valve_area(0.035, 0.0005, 2, 0.75, 0.65) < 2.0 * 0.75 * ENG_PI * 0.035 * 0.0005 * 1.0001)
+    let at: f64 = 2.0 * 0.65 * ENG_PI / 4.0 * 0.035 * 0.035 * 0.96
+    etk_check("area saturates at the throat", eng_valve_area(0.035, 0.02, 2, 0.75, 0.65) > 0.93 * at and eng_valve_area(0.035, 0.02, 2, 0.75, 0.65) < at)
+    etk_check("throttle area rises with position", eng_throttle_area(p, 0.5) > eng_throttle_area(p, 0.1))
+    etk_near("closed throttle is the leak area", eng_throttle_area(p, 0.0), p.a_leak, 1.0e-12)
+    return etk_finish()
+}

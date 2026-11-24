@@ -1,0 +1,153 @@
+import vehicle.vmath { Vec3d, vec, vsub, vlen, vdot, absd }
+import vehicle.kinematics { KinSpec, KinPose, KinJac, kinPoseDesign, kinSolve, kinSolveFromDesign, kinSpindle, kinUpperBall, kinLowerBall, kinMetricsAt, KinMetrics, kinJacobian, kinCurvature }
+import vehicle.kinpresets { kpFrontDoubleWishbone, kpRearDoubleWishbone, kpFrontMacPherson }
+
+extern {
+    function clock() -> i64
+}
+
+function spec(i: i32, side: f64) -> KinSpec {
+    if i == 0 {
+        return kpFrontDoubleWishbone(side)
+    }
+    if i == 1 {
+        return kpRearDoubleWishbone(side)
+    }
+    return kpFrontMacPherson(side)
+}
+
+function main() -> i32 {
+    let rad: f64 = 57.29577951308232
+    # 1. Constraint residual over the travel and rack range, all presets, both sides.
+    let mut worst: f64 = 0.0
+    let mut maxIt: i32 = 0
+    for k in 0 to 3 {
+        for sd in 0 to 2 {
+            let s: KinSpec = spec(k, if sd == 0 { -1.0 } else { 1.0 })
+            for iq in 0 to 9 {
+                for ir in 0 to 5 {
+                    let q: f64 = -0.1 + 0.025 * (iq as f64)
+                    let r: f64 = -0.04 + 0.02 * (ir as f64)
+                    let p: KinPose = kinSolveFromDesign(s, q, r)
+                    if p.residual > worst {
+                        worst = p.residual
+                    }
+                    if not p.converged {
+                        println("FAIL not converged")
+                        return 1
+                    }
+                    # Re-evaluate the residual from the pose: solving again from it must take zero steps.
+                    let p2: KinPose = kinSolve(s, q, r, p)
+                    if p2.iterations > maxIt {
+                        maxIt = p2.iterations
+                    }
+                }
+            }
+        }
+    }
+    println("worst constraint residual (m) x1e15:")
+    println(worst * 1.0e15)
+    if worst > 1.0e-11 or maxIt > 1 {
+        println("FAIL residual")
+        return 2
+    }
+    # 2. Mirror symmetry: left at (q, r) equals the right solved at (q, -r), mirrored.
+    let mut asym: f64 = 0.0
+    for k in 0 to 3 {
+        let l: KinSpec = spec(k, -1.0)
+        let rt: KinSpec = spec(k, 1.0)
+        let pl: KinPose = kinSolveFromDesign(l, 0.06, 0.025)
+        let pr: KinPose = kinSolveFromDesign(rt, 0.06, -0.025)
+        let wl: Vec3d = pl.wc
+        let wr: Vec3d = pr.wc
+        let sl: Vec3d = kinSpindle(l, pl)
+        let sr: Vec3d = kinSpindle(rt, pr)
+        let e: f64 = absd(wl.x - wr.x) + absd(wl.y - wr.y) + absd(wl.z + wr.z) + absd(sl.x - sr.x) + absd(sl.y - sr.y) + absd(sl.z + sr.z)
+        if e > asym {
+            asym = e
+        }
+    }
+    println("mirror asymmetry x1e15:")
+    println(asym * 1.0e15)
+    if asym > 1.0e-10 {
+        println("FAIL mirror")
+        return 3
+    }
+    # 3. Kingpin angles from hardpoints at the design pose: atan of the coordinate differences.
+    let f: KinSpec = kpFrontDoubleWishbone(-1.0)
+    let pd: KinPose = kinPoseDesign(f)
+    let up: Vec3d = kinUpperBall(f, pd)
+    let lo: Vec3d = kinLowerBall(f, pd)
+    let kpiRef: f64 = atan((up.z - lo.z) / (up.y - lo.y)) * rad
+    let casterRef: f64 = atan(-(up.x - lo.x) / (up.y - lo.y)) * rad
+    let m: KinMetrics = kinMetricsAt(f, pd)
+    println("KPI, caster (deg) model then reference:")
+    println(m.kpi)
+    println(kpiRef)
+    println(m.caster)
+    println(casterRef)
+    if absd(m.kpi - kpiRef) > 1.0e-9 or absd(m.caster - casterRef) > 1.0e-9 {
+        println("FAIL kingpin angles")
+        return 4
+    }
+    # 4. Newton: from a pose 1 mm away, at most 6 iterations. Warm start and cold start agree.
+    let g: KinSpec = kpRearDoubleWishbone(-1.0)
+    let a: KinPose = kinSolveFromDesign(g, 0.05, 0.0)
+    let warm: KinPose = kinSolve(g, 0.051, 0.0, a)
+    let cold: KinPose = kinSolveFromDesign(g, 0.051, 0.0)
+    let dw: f64 = vlen(vsub(warm.wc, cold.wc))
+    println("warm start iterations, warm vs cold wheel centre difference (m) x1e15:")
+    println(warm.iterations)
+    println(dw * 1.0e15)
+    if warm.iterations > 6 or dw > 1.0e-11 {
+        println("FAIL newton")
+        return 5
+    }
+    # 5. Jacobian against a central difference of solved poses.
+    let jp: KinJac = kinJacobian(g, a)
+    let h: f64 = 1.0e-6
+    let pp: KinPose = kinSolve(g, 0.05 + h, 0.0, a)
+    let pm: KinPose = kinSolve(g, 0.05 - h, 0.0, a)
+    let fd: Vec3d = vec((pp.wc.x - pm.wc.x) / (2.0 * h), (pp.wc.y - pm.wc.y) / (2.0 * h), (pp.wc.z - pm.wc.z) / (2.0 * h))
+    let ej: f64 = vlen(vsub(fd, jp.dwc))
+    println("Jacobian vs finite difference, dwc error x1e9:")
+    println(ej * 1.0e9)
+    if ej > 1.0e-6 or absd(jp.dwc.y - 1.0) > 1.0e-9 {
+        println("FAIL jacobian")
+        return 6
+    }
+    # 6. Speed of a warm-started solve, four corners at 1 ms steps of a 2 Hz, 30 mm motion.
+    let n: i32 = 20000
+    let t0: i64 = clock()
+    let mut pose: KinPose = kinPoseDesign(f)
+    let mut sumIt: i32 = 0
+    for i in 0 to n {
+        let q: f64 = 0.03 * sin(0.012566370614359173 * (i as f64))
+        pose = kinSolve(f, q, 0.0, pose)
+        sumIt = sumIt + pose.iterations
+    }
+    let t1: i64 = clock()
+    let usPer: f64 = ((t1 - t0) as f64) / (n as f64)
+    println("kinSolve microseconds per call, mean iterations:")
+    println(usPer)
+    println((sumIt as f64) / (n as f64))
+    let t2: i64 = clock()
+    for i in 0 to 2000 {
+        let q: f64 = 0.03 * sin(0.012566370614359173 * (i as f64))
+        let jj: KinJac = kinJacobian(f, pose)
+        sumIt = sumIt + (if jj.dLen > 0.0 { 1 } else { 0 })
+    }
+    let t3: i64 = clock()
+    println("kinJacobian microseconds per call:")
+    println(((t3 - t2) as f64) / 2000.0)
+    let t4: i64 = clock()
+    for i in 0 to 1000 {
+        let c: Vec3d = kinCurvature(f, pose)
+        sumIt = sumIt + (if c.x > 0.0 { 1 } else { 0 })
+    }
+    let t5: i64 = clock()
+    println("kinCurvature microseconds per call:")
+    println(((t5 - t4) as f64) / 1000.0)
+    println("PASS kin core")
+    return 0
+}

@@ -1,0 +1,128 @@
+# @module vehicle.roadsurface
+# Road surface for the high-fidelity vehicle model: a plane with grade and bank, an optional
+# sampled longitudinal profile for each wheel track, and a friction scale.
+#
+#   h(x, z) = x tan(grade) + z tan(bank) + blend(profile_left(x), profile_right(x), z)
+#
+# World frame: +Y up, +X is the direction of travel on the profile, +Z to the right. Positive
+# grade raises the road along +X. Positive bank raises the road toward +Z (the right side).
+# The profile blend is linear in z across the band z in [-halfWidth, +halfWidth] and constant
+# outside it, so the left and right wheel tracks see the left and right profiles.
+# Exported names carry the rsf prefix.
+
+import vehicle.vmath { Vec3d, vec, vnorm, clampd }
+
+export struct RoadSurface {
+    tanGrade: f64,
+    tanBank: f64,
+    profLeft: ptr<f64>,
+    profRight: ptr<f64>,
+    count: i32,
+    dx: f64,
+    halfWidth: f64,
+    mu: f64,
+    gridH: ptr<f64>,
+    gridN: i32,
+    gridCell: f64
+}
+
+export function rsfFlat() -> RoadSurface {
+    return RoadSurface { tanGrade: 0.0, tanBank: 0.0, profLeft: null, profRight: null, count: 0, dx: 1.0, halfWidth: 0.75, mu: 1.0, gridH: null, gridN: 0, gridCell: 1.0 }
+}
+
+export function rsfInclined(grade: f64, bank: f64) -> RoadSurface {
+    return RoadSurface { tanGrade: tan(grade), tanBank: tan(bank), profLeft: null, profRight: null, count: 0, dx: 1.0, halfWidth: 0.75, mu: 1.0, gridH: null, gridN: 0, gridCell: 1.0 }
+}
+
+export function rsfWithMu(r: RoadSurface, mu: f64) -> RoadSurface {
+    return RoadSurface { tanGrade: r.tanGrade, tanBank: r.tanBank, profLeft: r.profLeft, profRight: r.profRight,
+                         count: r.count, dx: r.dx, halfWidth: r.halfWidth, mu: mu, gridH: r.gridH, gridN: r.gridN, gridCell: r.gridCell }
+}
+
+export function rsfWithProfile(r: RoadSurface, left: ptr<f64>, right: ptr<f64>, count: i32, dx: f64) -> RoadSurface {
+    return RoadSurface { tanGrade: r.tanGrade, tanBank: r.tanBank, profLeft: left, profRight: right,
+                         count: count, dx: dx, halfWidth: r.halfWidth, mu: r.mu, gridH: r.gridH, gridN: r.gridN, gridCell: r.gridCell }
+}
+
+# Heightfield mode. A square ring of n by n node heights with spacing cell, addressed by the global
+# node index (i, j) = (floor(x / cell), floor(z / cell)) taken modulo n, so a caller that keeps the
+# nodes near the car filled can slide the window without moving data. Height is bilinear between nodes
+# and the slope is a central difference over one cell. The plane and profile terms are ignored while the
+# grid is set. Used by drive.drv_road to run the car on the world terrain.
+export function rsfWithGrid(r: RoadSurface, h: ptr<f64>, n: i32, cell: f64) -> RoadSurface {
+    return RoadSurface { tanGrade: r.tanGrade, tanBank: r.tanBank, profLeft: r.profLeft, profRight: r.profRight,
+                         count: r.count, dx: r.dx, halfWidth: r.halfWidth, mu: r.mu, gridH: h, gridN: n, gridCell: cell }
+}
+
+function rsfNode(r: RoadSurface, i: i32, j: i32) -> f64 {
+    let n: i32 = r.gridN
+    let a: i32 = ((i % n) + n) % n
+    let b: i32 = ((j % n) + n) % n
+    return r.gridH[a * n + b]
+}
+
+function rsfGridHeight(r: RoadSurface, x: f64, z: f64) -> f64 {
+    let gx: f64 = x / r.gridCell
+    let gz: f64 = z / r.gridCell
+    let i: i32 = floor(gx) as i32
+    let j: i32 = floor(gz) as i32
+    let fx: f64 = gx - (i as f64)
+    let fz: f64 = gz - (j as f64)
+    let h00: f64 = rsfNode(r, i, j)
+    let h10: f64 = rsfNode(r, i + 1, j)
+    let h01: f64 = rsfNode(r, i, j + 1)
+    let h11: f64 = rsfNode(r, i + 1, j + 1)
+    return (h00 * (1.0 - fx) + h10 * fx) * (1.0 - fz) + (h01 * (1.0 - fx) + h11 * fx) * fz
+}
+
+# Profile height and slope at x for one track. Zero outside the record.
+function rsfSample(p: ptr<f64>, count: i32, dx: f64, x: f64) -> Vec3d {
+    if count < 2 or x <= 0.0 or x >= ((count - 1) as f64) * dx {
+        return vec(0.0, 0.0, 0.0)
+    }
+    let g: f64 = x / dx
+    let i: i32 = floor(g) as i32
+    let f: f64 = g - (i as f64)
+    return vec(p[i] * (1.0 - f) + p[i + 1] * f, (p[i + 1] - p[i]) / dx, 0.0)
+}
+
+export function rsfHeight(r: RoadSurface, x: f64, z: f64) -> f64 {
+    if r.gridN > 0 {
+        return rsfGridHeight(r, x, z)
+    }
+    let mut h: f64 = x * r.tanGrade + z * r.tanBank
+    if r.count > 1 {
+        let l: Vec3d = rsfSample(r.profLeft, r.count, r.dx, x)
+        let rr: Vec3d = rsfSample(r.profRight, r.count, r.dx, x)
+        let w: f64 = clampd((z + r.halfWidth) / (2.0 * r.halfWidth), 0.0, 1.0)
+        h = h + l.x * (1.0 - w) + rr.x * w
+    }
+    return h
+}
+
+# Height gradient (dh/dx, dh/dz).
+export function rsfGradient(r: RoadSurface, x: f64, z: f64) -> Vec3d {
+    if r.gridN > 0 {
+        let d: f64 = r.gridCell
+        return vec((rsfGridHeight(r, x + d, z) - rsfGridHeight(r, x - d, z)) / (2.0 * d), 0.0,
+                   (rsfGridHeight(r, x, z + d) - rsfGridHeight(r, x, z - d)) / (2.0 * d))
+    }
+    let mut gx: f64 = r.tanGrade
+    let mut gz: f64 = r.tanBank
+    if r.count > 1 {
+        let l: Vec3d = rsfSample(r.profLeft, r.count, r.dx, x)
+        let rr: Vec3d = rsfSample(r.profRight, r.count, r.dx, x)
+        let w: f64 = clampd((z + r.halfWidth) / (2.0 * r.halfWidth), 0.0, 1.0)
+        gx = gx + l.y * (1.0 - w) + rr.y * w
+        if z > -r.halfWidth and z < r.halfWidth {
+            gz = gz + (rr.x - l.x) / (2.0 * r.halfWidth)
+        }
+    }
+    return vec(gx, 0.0, gz)
+}
+
+# Unit surface normal, +Y side.
+export function rsfNormal(r: RoadSurface, x: f64, z: f64) -> Vec3d {
+    let g: Vec3d = rsfGradient(r, x, z)
+    return vnorm(vec(-g.x, 1.0, -g.z))
+}

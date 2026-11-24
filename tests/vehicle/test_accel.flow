@@ -1,0 +1,149 @@
+# 0 to 100 km/h against a quasi-static reference built from Herbie kernels,
+# for the combustion car (gearbox, shifts) and the electric car, plus determinism.
+import herbie.powertrain { LongitudinalParameters, LongitudinalState, longitudinalStep }
+import herbie.maps { table2DBilinearClamped }
+import herbie.mechanics { gearOutputTorque }
+import herbie.engine { angularVelocityToRpm, rpmToAngularVelocity }
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, vehicleStep, vehicleAtRest, forwardSpeed, totalMass }
+import vehicle.presets { combustionCar, combustionDriveState, electricCar, electricDriveState }
+import vehicle.driveline { DrivelineParams, DrivelineState, gearRatio }
+import vehicle.terrain { Terrain, terrainPlane }
+import vehicle.vmath { absd, mind, maxd }
+
+const TARGET: f64 = 27.77777777777778
+
+# Reference: wheel force from the engine map at full throttle through Herbie's gear and
+# longitudinal kernels. Includes rotating inertia as extra mass, shift dead time, a clutch
+# that holds the engine at 3000 rpm while it slips, and the traction limit with load transfer.
+function referenceEngineTime(p: VehicleParams) -> f64 {
+    let d: DrivelineParams = p.drive
+    let r: f64 = p.tire.radius
+    let mass: f64 = totalMass(p)
+    let mut ls: LongitudinalState = LongitudinalState { distance: 0.0, speed: 0.0 }
+    let dt: f64 = 0.002
+    let mut gear: i32 = 1
+    let mut dead: f64 = 0.0
+    let wb: f64 = p.frontAxle + p.rearAxle
+    let h: f64 = 0.495
+    let muTraction: f64 = 1.05 * 0.93
+    let mut time: f64 = 0.0
+    while ls.speed < TARGET and time < 30.0 {
+        let ratio: f64 = gearRatio(d, gear)
+        # Engine rotor inertia seen at the wheels adds to the mass while the clutch is locked.
+        let lp: LongitudinalParameters = LongitudinalParameters {
+            vehicleMass: mass + (4.0 * p.wheelInertia + d.engine.crankInertia * ratio * ratio) / (r * r), wheelRadius: r,
+            dragArea: p.aero.dragArea, dragCoefficient: 1.0, airDensity: p.aero.airDensity,
+            rollingResistanceCoefficient: p.tire.rollingResistance
+        }
+        let wheelSpin: f64 = ls.speed / r
+        let rpmLocked: f64 = angularVelocityToRpm(wheelSpin * ratio)
+        let rpm: f64 = maxd(rpmLocked, 3000.0)
+        let gross: f64 = table2DBilinearClamped(d.torqueMap, rpm, 1.0)
+        let friction: f64 = d.engine.constantFrictionTorque + d.engine.viscousFriction * rpmToAngularVelocity(rpm)
+        let net: f64 = gross - friction
+            let mut wheelTorque: f64 = gearOutputTorque(net, ratio, d.efficiency)
+        if dead > 0.0 {
+            wheelTorque = 0.0
+            dead = dead - dt
+        }
+        # Traction limit with rear-drive load transfer: F = mu m g (a/L) / (1 - mu h / L).
+        let fMax: f64 = muTraction * mass * 9.80665 * (p.frontAxle / wb) / (1.0 - muTraction * h / wb)
+        let force: f64 = mind(wheelTorque / r, fMax)
+        ls = longitudinalStep(ls, lp, force * r, 0.0, dt)
+        if dead <= 0.0 and rpmLocked > d.upshiftRpm and gear < d.gearCount {
+            gear = gear + 1
+            dead = d.shiftTime
+        }
+        time = time + dt
+    }
+    return time
+}
+
+function simTime(p: VehicleParams, drive: DrivelineState) -> f64 {
+    let t: Terrain = terrainPlane(20000.0, 0.0, 0.0, 0.0)
+    let mut s: VehicleState = vehicleAtRest(p, 0.0, 0.0, 0.0, t, drive, 20.0)
+    let hold: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.3, regen: 0.0, ambient: 20.0 }
+    for k in 0 to 500 {
+        s = vehicleStep(s, p, hold, t, 0.002).state
+    }
+    let go: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 1.0, brake: 0.0, regen: 0.0, ambient: 20.0 }
+    let mut k: i32 = 0
+    while forwardSpeed(s) < TARGET and k < 20000 {
+        s = vehicleStep(s, p, go, t, 0.002).state
+        k = k + 1
+    }
+    return (k as f64) * 0.002
+}
+
+# Electric reference: current limited torque, power limited above the corner speed.
+function referenceElectricTime(p: VehicleParams) -> f64 {
+    let d: DrivelineParams = p.drive
+    let r: f64 = p.tire.radius
+    let mass: f64 = totalMass(p)
+    let ratio: f64 = d.finalDrive
+    let rotor: f64 = d.motor.rotorInertia * ratio * ratio
+    let lp: LongitudinalParameters = LongitudinalParameters {
+        vehicleMass: mass + (4.0 * p.wheelInertia + rotor) / (r * r), wheelRadius: r,
+        dragArea: p.aero.dragArea, dragCoefficient: 1.0, airDensity: p.aero.airDensity,
+        rollingResistanceCoefficient: p.tire.rollingResistance
+    }
+    let mut ls: LongitudinalState = LongitudinalState { distance: 0.0, speed: 0.0 }
+    let wb: f64 = p.frontAxle + p.rearAxle
+    let muTraction: f64 = 1.05 * 0.93
+    let fMax: f64 = muTraction * mass * 9.80665 * (p.frontAxle / wb) / (1.0 - muTraction * 0.495 / wb)
+    let tMax: f64 = d.motor.torqueConstant * d.maxCurrent
+    let mut time: f64 = 0.0
+    while ls.speed < TARGET and time < 30.0 {
+        let fTorque: f64 = gearOutputTorque(tMax, ratio, d.efficiency) / r
+        # Mechanical power at the motor shaft: electrical limit less copper loss at full current.
+        let pMech: f64 = d.maxElectricPower - d.motor.resistance * d.maxCurrent * d.maxCurrent
+        let fPower: f64 = pMech * d.efficiency / maxd(ls.speed, 0.5)
+        let force: f64 = mind(mind(fTorque, fPower), fMax)
+        ls = longitudinalStep(ls, lp, force * r, 0.0, 0.002)
+        time = time + 0.002
+    }
+    return time
+}
+
+function main() -> i32 {
+    let pc: VehicleParams = combustionCar()
+    let refC: f64 = referenceEngineTime(pc)
+    let simC: f64 = simTime(pc, combustionDriveState(pc.drive))
+    let pe: VehicleParams = electricCar()
+    let refE: f64 = referenceElectricTime(pe)
+    let simE: f64 = simTime(pe, electricDriveState(pe.drive, 0.9))
+    println("0-100 km/h, combustion: reference (s), simulation (s), ratio:")
+    println(refC)
+    println(simC)
+    println(simC / refC)
+    println("0-100 km/h, electric: reference (s), simulation (s), ratio:")
+    println(refE)
+    println(simE)
+    println(simE / refE)
+    if absd(simC / refC - 1.0) > 0.10 {
+        println("FAIL combustion 0-100 differs from the reference by more than 10 percent")
+        return 1
+    }
+    if absd(simE / refE - 1.0) > 0.10 {
+        println("FAIL electric 0-100 differs from the reference by more than 10 percent")
+        return 2
+    }
+    # Determinism: two identical runs give bit-identical states.
+    let t: Terrain = terrainPlane(20000.0, 0.0, 0.0, 0.0)
+    let mut a: VehicleState = vehicleAtRest(pc, 0.0, 0.0, 0.0, t, combustionDriveState(pc.drive), 20.0)
+    let mut b: VehicleState = vehicleAtRest(pc, 0.0, 0.0, 0.0, t, combustionDriveState(pc.drive), 20.0)
+    for k in 0 to 4000 {
+        let u: VehicleInputs = VehicleInputs { steer: 0.05 * sin(0.003 * (k as f64)), throttle: 0.7, brake: 0.0, regen: 0.0, ambient: 20.0 }
+        a = vehicleStep(a, pc, u, t, 0.002).state
+        b = vehicleStep(b, pc, u, t, 0.002).state
+    }
+    println("determinism: position x, y, z of two runs:")
+    println(a.position.x)
+    println(b.position.x)
+    if a.position.x != b.position.x or a.position.y != b.position.y or a.position.z != b.position.z or a.angularVelocity.y != b.angularVelocity.y or a.c2.spin != b.c2.spin or a.drive.engine.angularVelocity != b.drive.engine.angularVelocity {
+        println("FAIL runs are not bit-identical")
+        return 3
+    }
+    println("PASS acceleration and determinism")
+    return 0
+}

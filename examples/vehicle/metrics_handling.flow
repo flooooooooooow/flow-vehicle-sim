@@ -1,0 +1,59 @@
+# Handling analyses. Run from the repository root:
+#   flow run examples/vehicle/metrics_handling.flow
+# Writes CSV files to docs/media/data/: the constant radius ramp (double wishbone and MacPherson),
+# the steady yaw and sideslip gains against speed, the skidpad ramp and the g-g sweep.
+
+import vehicle.metrics.handling { HndRamp, HndCircle, HndGains, HndSkid, hndRamp, hndWriteRamp, hndCircleAnalysis, hndSteadyGains, hndSkidpad, hndGgSweep }
+import vehicle.metrics.linear { LinBicycle, linBicycle, linYawGain, linSideslipGain, linYawResponse, LinFreq }
+import vehicle.metrics.csvout { CsvOut, csvOpen, csvRow, csvClose }
+import vehicle.numeric { nmAlloc }
+import vehicle.hifi { HvParams }
+import vehicle.hifipreset { hpSaloon }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.roadsurface { rsfFlat }
+
+function main() -> i32 {
+    let p: HvParams = hpSaloon(dtrCombustionSaloon(), false)
+    let pm: HvParams = hpSaloon(dtrCombustionSaloon(), true)
+    let m: LinBicycle = linBicycle(p, 20.0)
+    let road = rsfFlat()
+    let ramp: HndRamp = hndRamp(p, road, 50.0, 8.0, 0.15, 14.5, 0.001)
+    hndWriteRamp(ramp, "docs/media/data/handling_circle_dw.csv")
+    let c: HndCircle = hndCircleAnalysis(p, ramp, m.k)
+    println("double wishbone: K deg/g, bicycle K deg/g, roll deg/g, closed roll deg/g, LLTD, closed LLTD")
+    println(c.kFitDegPerG)
+    println(c.kBicycleDegPerG)
+    println(c.rollFitDegPerG)
+    println(c.rollClosedDegPerG)
+    println(c.lltdFit)
+    println(c.lltdClosed)
+    let rampM: HndRamp = hndRamp(pm, road, 50.0, 8.0, 0.15, 14.5, 0.001)
+    hndWriteRamp(rampM, "docs/media/data/handling_circle_macpherson.csv")
+    let cm: HndCircle = hndCircleAnalysis(pm, rampM, linBicycle(pm, 20.0).k)
+    println("MacPherson: K deg/g, roll deg/g")
+    println(cm.kFitDegPerG)
+    println(cm.rollFitDegPerG)
+    # Gains against speed.
+    let mut o: CsvOut = csvOpen("docs/media/data/handling_gains.csv", "speed_ms,yaw_gain_model,yaw_gain_bicycle,sideslip_gain_model,sideslip_gain_bicycle,ay_ms2", 6)
+    let row: ptr<f64> = nmAlloc(6)
+    for k in 0 to 6 {
+        let v: f64 = 10.0 + 6.0 * (k as f64)
+        let g: HndGains = hndSteadyGains(p, v, 1.5)
+        row[0] = v
+        row[1] = g.yawGain
+        row[2] = linYawGain(m, v)
+        row[3] = g.sideslipGain
+        row[4] = linSideslipGain(m, v)
+        row[5] = g.ay
+        csvRow(&o, row)
+    }
+    csvClose(&o)
+    let s: HndSkid = hndSkidpad(p, 50.0, 0.08, 24.0)
+    println("skidpad peak g, bound g")
+    println(s.peakAyG)
+    println(s.refAyG)
+    let skid: HndRamp = hndRamp(p, road, 50.0, 14.0, 0.08, 24.0, 0.001)
+    hndWriteRamp(skid, "docs/media/data/handling_skidpad.csv")
+    println(hndGgSweep(p, "docs/media/data/handling_gg_samples.csv", "docs/media/data/handling_gg_envelope.csv"))
+    return 0
+}

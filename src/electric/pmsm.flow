@@ -1,0 +1,395 @@
+# @module electric.pmsm
+# Permanent magnet synchronous machine in the rotor dq frame. Prefix pm_ and Pm.
+#
+# Convention: amplitude invariant dq transform (peak phase quantities), p pole pairs, rotor electrical
+# speed we = p wm. Krause, Wasynczuk, Sudhoff and Pekarek, Analysis of Electric Machinery and Drive
+# Systems, 3rd ed., chapter 5 (permanent magnet machine in the rotor reference frame):
+#   v_d = R i_d + dpsi_d/dt - we psi_q
+#   v_q = R i_q + dpsi_q/dt + we psi_d
+#   psi_d = psi_f + Ld i_d,   psi_q = Lq i_q                      (linear machine)
+#   T_e = (3/2) p (psi_d i_q - psi_q i_d) = (3/2) p (psi_f i_q + (Ld - Lq) i_d i_q)
+#   input power (3/2)(v_d i_d + v_q i_q)
+# Saturation (optional): psi_d = psi_f + Ld isd atan(i_d / isd), psi_q = Lq isq atan(i_q / isq). The
+# incremental inductance falls as L / (1 + (i / is)^2). There is no cross coupling saturation.
+# Setting isd and isq to 1e9 A gives the linear machine. The torque formula in terms of flux
+# linkages holds for both.
+# Voltage limit: sqrt(v_d^2 + v_q^2) <= vdc / sqrt(3) (linear space vector modulation).
+# Current limit: sqrt(i_d^2 + i_q^2) <= imax (peak phase current).
+# Losses:
+#   copper     P_cu = (3/2) R (i_d^2 + i_q^2),   R = R20 (1 + 0.00393 (T_w - 293.15)), copper (Incropera Table A.1)
+#   iron       P_fe = (kh we + ke we^2) (psi_d^2 + psi_q^2). Hysteresis and eddy current loss in
+#              proportion to flux squared and to frequency and frequency squared (Bertotti loss
+#              separation, applied to the stator flux linkage magnitude). kh and ke are assumptions
+#              scaled so that the iron loss at base speed (about 2700 rpm) and peak torque is about 1 kW,
+#              1.4 percent of the 70 kW electrical power there, split 65 percent hysteresis and 35 percent
+#              eddy at that speed. The shape of the efficiency map depends on this choice.
+#   mechanical P_mech = cf |wm| + kw |wm|^3 (bearing friction and windage, assumptions)
+# Iron and mechanical loss act as a drag torque (P / wm) on the shaft, so that
+#   (3/2)(v_d i_d + v_q i_q) = P_cu + dW/dt + T_e wm,   W = (3/4)(Ld i_d^2 + Lq i_q^2) for the linear machine.
+# Magnet flux: psi_f = psi_f20 (1 - 0.0011 (T_m - 293.15)), the NdFeB remanence temperature coefficient
+# of about -0.11 percent per kelvin (typical datasheet value, assumption).
+# Default parameters describe a 4 pole pair traction IPM machine sized for a compact car. They are
+# assumptions chosen for plausible torque and base speed and are not a specific motor.
+
+extern {
+    function atan(x: f64) -> f64
+}
+
+export struct PmParams {
+    p: f64,
+    r20: f64,
+    psiF20: f64,
+    ld: f64,
+    lq: f64,
+    isd: f64,
+    isq: f64,
+    kh: f64,
+    ke: f64,
+    cf: f64,
+    kw: f64,
+    imax: f64,
+    inertia: f64
+}
+
+export struct PmEval {
+    psid: f64,
+    psiq: f64,
+    te: f64,
+    vd: f64,
+    vq: f64,
+    vmag: f64
+}
+
+export struct PmOp {
+    id: f64,
+    iq: f64,
+    te: f64,
+    vd: f64,
+    vq: f64,
+    iabs: f64,
+    vabs: f64,
+    limited: i32
+}
+
+export struct PmLoss {
+    cu: f64,
+    fe: f64,
+    mech: f64,
+    pac: f64,
+    pshaft: f64,
+    eta: f64
+}
+
+export function pm_params_default() -> PmParams {
+    return PmParams {
+        p: 4.0, r20: 0.015, psiF20: 0.08, ld: 0.24e-3, lq: 0.55e-3, isd: 1.0e9, isq: 1.0e9,
+        kh: 20.0, ke: 0.01, cf: 0.3, kw: 1.5e-7, imax: 380.0, inertia: 0.06
+    }
+}
+
+export function pm_r(p: ptr<PmParams>, tw: f64) -> f64 {
+    return p.r20 * (1.0 + 0.00393 * (tw - 293.15))
+}
+
+export function pm_psi_f(p: ptr<PmParams>, tm: f64) -> f64 {
+    return p.psiF20 * (1.0 - 0.0011 * (tm - 293.15))
+}
+
+export function pm_psid(p: ptr<PmParams>, id: f64, tm: f64) -> f64 {
+    return pm_psi_f(p, tm) + p.ld * p.isd * atan(id / p.isd)
+}
+
+export function pm_psiq(p: ptr<PmParams>, iq: f64) -> f64 {
+    return p.lq * p.isq * atan(iq / p.isq)
+}
+
+export function pm_torque(p: ptr<PmParams>, id: f64, iq: f64, tm: f64) -> f64 {
+    return 1.5 * p.p * (pm_psid(p, id, tm) * iq - pm_psiq(p, iq) * id)
+}
+
+# Steady state voltages at electrical speed we [rad/s] (di/dt = 0).
+export function pm_eval(p: ptr<PmParams>, id: f64, iq: f64, we: f64, tw: f64, tm: f64) -> PmEval {
+    let psid: f64 = pm_psid(p, id, tm)
+    let psiq: f64 = pm_psiq(p, iq)
+    let r: f64 = pm_r(p, tw)
+    let vd: f64 = r * id - we * psiq
+    let vq: f64 = r * iq + we * psid
+    return PmEval { psid: psid, psiq: psiq, te: 1.5 * p.p * (psid * iq - psiq * id), vd: vd, vq: vq, vmag: sqrt(vd * vd + vq * vq) }
+}
+
+export function pm_fe_loss(p: ptr<PmParams>, id: f64, iq: f64, wm: f64, tm: f64) -> f64 {
+    let we: f64 = p.p * fabs_pm(wm)
+    let psid: f64 = pm_psid(p, id, tm)
+    let psiq: f64 = pm_psiq(p, iq)
+    return (p.kh * we + p.ke * we * we) * (psid * psid + psiq * psiq)
+}
+
+export function pm_mech_loss(p: ptr<PmParams>, wm: f64) -> f64 {
+    let w: f64 = fabs_pm(wm)
+    return p.cf * w + p.kw * w * w * w
+}
+
+function fabs_pm(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+# Current magnitude on the ray at angle beta (id = I cos beta, iq = I sin beta) that gives torque t > 0.
+# Torque rises with I for beta in [90, 180] degrees. Starts from the root of the linear machine's quadratic and
+# refines with Newton steps (numerical slope) on the full flux model, falling back to bisection if the iteration
+# leaves the bracket. Returns -1 if even 1.5 imax is not enough.
+function pm_i_for_torque(p: ptr<PmParams>, beta: f64, t: f64, tm: f64) -> f64 {
+    let c: f64 = cos(beta)
+    let s: f64 = sin(beta)
+    let hi_i: f64 = 1.5 * p.imax
+    if pm_torque(p, hi_i * c, hi_i * s, tm) < t {
+        return -1.0
+    }
+    let a: f64 = 1.5 * p.p * 0.5 * (p.ld - p.lq) * sin(2.0 * beta)
+    let b: f64 = 1.5 * p.p * pm_psi_f(p, tm) * s
+    let mut i: f64 = 0.0
+    if fabs_pm(a) < 1.0e-12 {
+        i = t / b
+    } else {
+        i = (-b + sqrt(b * b + 4.0 * a * t)) / (2.0 * a)
+    }
+    if i < 0.0 or i > hi_i {
+        i = 0.5 * hi_i
+    }
+    let mut ok: bool = false
+    let mut k: i32 = 0
+    while k < 10 and not ok {
+        let f0: f64 = pm_torque(p, i * c, i * s, tm) - t
+        let h: f64 = 1.0e-3
+        let f1: f64 = pm_torque(p, (i + h) * c, (i + h) * s, tm) - t
+        let slope: f64 = (f1 - f0) / h
+        if slope <= 1.0e-9 {
+            k = 10
+        } else {
+            let di: f64 = -f0 / slope
+            i = i + di
+            if i < 0.0 {
+                i = 0.0
+            }
+            if i > hi_i {
+                i = hi_i
+            }
+            if fabs_pm(di) < 1.0e-9 {
+                ok = true
+            }
+            k = k + 1
+        }
+    }
+    if ok {
+        return i
+    }
+    let mut lo: f64 = 0.0
+    let mut hi: f64 = hi_i
+    for q in 0 to 40 {
+        let mid: f64 = 0.5 * (lo + hi)
+        if pm_torque(p, mid * c, mid * s, tm) < t {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return 0.5 * (lo + hi)
+}
+
+function pm_vmag_ray(p: ptr<PmParams>, beta: f64, i: f64, we: f64, tw: f64, tm: f64) -> f64 {
+    return pm_eval(p, i * cos(beta), i * sin(beta), we, tw, tm).vmag
+}
+
+# Largest I in [0, imax] along the ray with voltage magnitude <= vmax, or -1 if none.
+function pm_i_voltage(p: ptr<PmParams>, beta: f64, we: f64, vmax: f64, tw: f64, tm: f64) -> f64 {
+    if pm_vmag_ray(p, beta, p.imax, we, tw, tm) <= vmax {
+        return p.imax
+    }
+    # V^2 along the ray is convex for the linear machine: find its minimum by ternary search.
+    let mut a: f64 = 0.0
+    let mut b: f64 = p.imax
+    for k in 0 to 26 {
+        let m1: f64 = a + (b - a) / 3.0
+        let m2: f64 = b - (b - a) / 3.0
+        if pm_vmag_ray(p, beta, m1, we, tw, tm) < pm_vmag_ray(p, beta, m2, we, tw, tm) {
+            b = m2
+        } else {
+            a = m1
+        }
+    }
+    let im: f64 = 0.5 * (a + b)
+    if pm_vmag_ray(p, beta, im, we, tw, tm) > vmax {
+        return -1.0
+    }
+    let mut lo: f64 = im
+    let mut hi: f64 = p.imax
+    for k in 0 to 32 {
+        let mid: f64 = 0.5 * (lo + hi)
+        if pm_vmag_ray(p, beta, mid, we, tw, tm) <= vmax {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+# Largest electromagnetic torque [N m] at speed wm [rad/s] and DC voltage vdc [V] inside both limits.
+# Scans the current angle beta from 90 to 180 degrees. Writes id and iq to out[0], out[1].
+export function pm_max_torque(p: ptr<PmParams>, wm: f64, vdc: f64, tw: f64, tm: f64, out: ptr<f64>) -> f64 {
+    let we: f64 = p.p * fabs_pm(wm)
+    let vmax: f64 = vdc / 1.7320508075688772
+    let mut best: f64 = 0.0
+    let mut best_b: f64 = 1.5707963267948966
+    let n: i32 = 45
+    for k in 0 to n + 1 {
+        let b: f64 = 1.5707963267948966 + 1.5707963267948966 * (k as f64) / (n as f64)
+        let il: f64 = pm_i_voltage(p, b, we, vmax, tw, tm)
+        if il > 0.0 {
+            let t: f64 = pm_torque(p, il * cos(b), il * sin(b), tm)
+            if t > best {
+                best = t
+                best_b = b
+            }
+        }
+    }
+    let db: f64 = 1.5707963267948966 / (n as f64)
+    for k in 0 to 25 {
+        let b: f64 = best_b - db + 2.0 * db * (k as f64) / 24.0
+        if b >= 1.5707963267948966 and b <= 3.141592653589793 {
+            let il: f64 = pm_i_voltage(p, b, we, vmax, tw, tm)
+            if il > 0.0 {
+                let t: f64 = pm_torque(p, il * cos(b), il * sin(b), tm)
+                if t > best {
+                    best = t
+                    best_b = b
+                }
+            }
+        }
+    }
+    let il: f64 = pm_i_voltage(p, best_b, we, vmax, tw, tm)
+    out[0] = il * cos(best_b)
+    out[1] = il * sin(best_b)
+    return best
+}
+
+# Current magnitude for torque t at angle b if the point is inside the current and voltage limits, else 1e9.
+function pm_try(p: ptr<PmParams>, b: f64, t: f64, we: f64, vmax: f64, tw: f64, tm: f64) -> f64 {
+    let it: f64 = pm_i_for_torque(p, b, t, tm)
+    if it > 0.0 and it <= p.imax {
+        if pm_vmag_ray(p, b, it, we, tw, tm) <= vmax {
+            return it
+        }
+    }
+    return 1.0e9
+}
+
+# Operating point for electromagnetic torque te_req (either sign) at speed wm and DC voltage vdc.
+# The minimum current that gives the torque inside the voltage and current limits: the MTPA point if
+# it is feasible, a field weakening point otherwise. If the torque cannot be reached, the maximum
+# torque point is returned and limited is 1.
+export function pm_solve(p: ptr<PmParams>, te_req: f64, wm: f64, vdc: f64, tw: f64, tm: f64) -> PmOp {
+    let we: f64 = p.p * fabs_pm(wm)
+    let vmax: f64 = vdc / 1.7320508075688772
+    let t: f64 = fabs_pm(te_req)
+    let sgn: f64 = if te_req < 0.0 { -1.0 } else { 1.0 }
+    if t < 1.0e-9 {
+        # zero torque: id such that voltage stays in limit
+        let mut id0: f64 = 0.0
+        let e0: PmEval = pm_eval(p, 0.0, 0.0, we, tw, tm)
+        if e0.vmag > vmax {
+            # drive id negative until the back EMF fits (zero torque needs iq = 0)
+            let mut lo: f64 = 0.0
+            let mut hi: f64 = -p.imax
+            for k in 0 to 44 {
+                let mid: f64 = 0.5 * (lo + hi)
+                if pm_eval(p, mid, 0.0, we, tw, tm).vmag > vmax {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            id0 = hi
+        }
+        let e: PmEval = pm_eval(p, id0, 0.0, we, tw, tm)
+        return PmOp { id: id0, iq: 0.0, te: 0.0, vd: e.vd, vq: e.vq, iabs: fabs_pm(id0), vabs: e.vmag, limited: 0 }
+    }
+    let n: i32 = 60
+    let mut best_i: f64 = 1.0e9
+    let mut best_b: f64 = -1.0
+    for k in 0 to n + 1 {
+        let b: f64 = 1.5707963267948966 + 1.5707963267948966 * (k as f64) / (n as f64)
+        let it: f64 = pm_try(p, b, t, we, vmax, tw, tm)
+        if it < best_i {
+            best_i = it
+            best_b = b
+        }
+    }
+    # Near 180 degrees (current almost entirely along -id) the feasible window can be narrower than the
+    # uniform step, for small torque at high speed. Add angles spaced geometrically from 180 degrees.
+    let mut delta: f64 = 0.0008726646259971648
+    for k in 0 to 26 {
+        let b: f64 = 3.141592653589793 - delta
+        let it: f64 = pm_try(p, b, t, we, vmax, tw, tm)
+        if it < best_i {
+            best_i = it
+            best_b = b
+        }
+        delta = delta * 1.35
+    }
+    if best_b < 0.0 {
+        let o: ptr<f64> = alloc_two()
+        let tmax: f64 = pm_max_torque(p, wm, vdc, tw, tm, o)
+        let id: f64 = o[0]
+        let iq: f64 = o[1] * sgn
+        let e: PmEval = pm_eval(p, id, iq, we, tw, tm)
+        return PmOp { id: id, iq: iq, te: tmax * sgn, vd: e.vd, vq: e.vq, iabs: sqrt(id * id + iq * iq), vabs: e.vmag, limited: 1 }
+    }
+    let mut db: f64 = 1.5707963267948966 / (n as f64)
+    if best_b > 3.141592653589793 - 0.0008726646259971648 * 40.0 {
+        db = 0.35 * (3.141592653589793 - best_b) + 0.0004
+    }
+    for k in 0 to 31 {
+        let b: f64 = best_b - db + 2.0 * db * (k as f64) / 30.0
+        if b >= 1.5707963267948966 and b <= 3.141592653589793 {
+            let it: f64 = pm_try(p, b, t, we, vmax, tw, tm)
+            if it < best_i {
+                best_i = it
+                best_b = b
+            }
+        }
+    }
+    let id: f64 = best_i * cos(best_b)
+    let iq: f64 = best_i * sin(best_b) * sgn
+    let e: PmEval = pm_eval(p, id, iq, we, tw, tm)
+    return PmOp { id: id, iq: iq, te: pm_torque(p, id, iq, tm), vd: e.vd, vq: e.vq, iabs: best_i, vabs: e.vmag, limited: 0 }
+}
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+function alloc_two() -> ptr<f64> {
+    return calloc(2, 8) as ptr<f64>
+}
+
+# Loss breakdown at an operating point. pac is the electrical input power to the machine terminals
+# (3/2)(vd id + vq iq). pshaft is the shaft power: te wm minus the iron and mechanical loss, so it is
+# the delivered power when motoring and the absorbed power when generating (negative).
+export function pm_losses(p: ptr<PmParams>, op: PmOp, wm: f64, tw: f64, tm: f64) -> PmLoss {
+    let cu: f64 = 1.5 * pm_r(p, tw) * (op.id * op.id + op.iq * op.iq)
+    let fe: f64 = pm_fe_loss(p, op.id, op.iq, wm, tm)
+    let mech: f64 = pm_mech_loss(p, wm)
+    let pac: f64 = 1.5 * (op.vd * op.id + op.vq * op.iq)
+    let psh: f64 = op.te * wm - fe - mech
+    let mut eta: f64 = 0.0
+    if wm * op.te > 0.0 and pac > 1.0 {
+        eta = psh / pac
+    }
+    if wm * op.te < 0.0 and psh < -1.0 {
+        eta = pac / psh
+    }
+    return PmLoss { cu: cu, fe: fe, mech: mech, pac: pac, pshaft: psh, eta: eta }
+}

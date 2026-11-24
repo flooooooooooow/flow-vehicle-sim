@@ -1,0 +1,147 @@
+import vehicle.brakesys { BksParams, BksState, BksIn, BksOut, bksSaloon, bksInit, bksStep, bksFrictionFactor, bksPadMu, bksEscDecision, BksEsc }
+import vehicle.vmath { absd }
+
+function input(pedal: f64, speed: f64, w: f64) -> BksIn {
+    return BksIn {
+        pedal: pedal, throttle: 0.0, frontShare: 0.0, speed: speed, w0: w, w1: w, w2: w, w3: w,
+        k0: 0.0, k1: 0.0, k2: 0.0, k3: 0.0, yawRate: 0.0, steer: 0.0, ambient: 20.0, absOn: 0, tcsOn: 0, escOn: 0
+    }
+}
+
+function main() -> i32 {
+    let p: BksParams = bksSaloon()
+    # 1. Fade curve: plateau value 1 between cold and fade start, fadeMinimum at fadeStart + range,
+    # monotone fall in between, cold drop at 20 C.
+    let g1: f64 = bksFrictionFactor(p, 250.0)
+    let g2: f64 = bksFrictionFactor(p, 650.0)
+    let g3: f64 = bksFrictionFactor(p, 500.0)
+    let g4: f64 = bksFrictionFactor(p, 20.0)
+    println("friction factor at 250, 500, 650, 20 C:")
+    println(g1)
+    println(g3)
+    println(g2)
+    println(g4)
+    if absd(g1 - 1.0) > 1.0e-12 or absd(g2 - 0.55) > 1.0e-12 or absd(g3 - 0.775) > 1.0e-9 or absd(g4 - 0.8) > 1.0e-12 {
+        println("FAIL fade curve")
+        return 1
+    }
+    # 2. Static torque: front 100 bar pedal 1, hot plateau pad: T = 2 mu p A r.
+    let mut s: BksState = bksInit(p, 200.0)
+    let mut o: BksOut = bksStep(p, s, input(1.0, 0.0, 0.0), 0.001)
+    for k in 0 to 300 {
+        o = bksStep(p, o.state, input(1.0, 0.0, 0.0), 0.001)
+    }
+    let tf: f64 = 2.0 * 0.45 * 1.0e7 * 0.00251 * 0.14
+    let tr: f64 = 2.0 * 0.45 * 1.0e7 * 0.00093 * 0.12
+    println("front and rear disc torque after the lag, expected 3162, 1004:")
+    println(o.t0)
+    println(o.t2)
+    if absd(o.t0 - tf) / tf > 0.002 or absd(o.t2 - tr) / tr > 0.002 {
+        println("FAIL static torque")
+        return 2
+    }
+    # 3. Pressure lag: time constant 0.04 s, pressure at 0.04 s is 63.2 percent of the command.
+    let mut q: BksOut = bksStep(p, bksInit(p, 200.0), input(1.0, 0.0, 0.0), 0.0001)
+    for k in 1 to 400 {
+        q = bksStep(p, q.state, input(1.0, 0.0, 0.0), 0.0001)
+    }
+    println("pressure fraction at t = tau (expected 0.6321):")
+    println(q.state.pf / 1.0e7)
+    if absd(q.state.pf / 1.0e7 - 0.6321205588) > 1.0e-6 {
+        println("FAIL pressure lag")
+        return 3
+    }
+    # 4. Thermal: constant brake power into the lumped disc, no cooling difference at first.
+    # Closed form T(t) = Tamb + (P / hA)(1 - exp(-t / tau)). Wheel speed 100 rad/s at zero car speed
+    # (no speed cooling), pedal held, torque after the lag.
+    let mut z: BksOut = bksStep(p, bksInit(p, 20.0), input(0.3, 0.0, 100.0), 0.001)
+    let mut energy: f64 = 0.0
+    let steps: i32 = 20000
+    let mut lastHeat: f64 = 0.0
+    let mut peakT: f64 = 20.0
+    for k in 0 to steps {
+        z = bksStep(p, z.state, input(0.3, 0.0, 100.0), 0.001)
+        energy = energy + z.heat0 * 0.001
+        lastHeat = z.heat0
+        if z.state.c0.temperature > peakT {
+            peakT = z.state.c0.temperature
+        }
+    }
+    println("disc temperature after 20 s of braking power:")
+    println(z.state.c0.temperature)
+    println("stored heat check: m c dT vs energy in minus convection, residual % (energy integral):")
+    let stored: f64 = 8.0 * 460.0 * (z.state.c0.temperature - 20.0)
+    println(stored)
+    println(energy)
+    # Quasi-steady comparison: with mu varying with T the closed form needs the instantaneous heat; the
+    # energy ledger is the check: energy in = stored + convected, with convected = hA integral of (T - Tamb).
+    # Recompute convection by repeating the run.
+    let mut y: BksOut = bksStep(p, bksInit(p, 20.0), input(0.3, 0.0, 100.0), 0.001)
+    let mut conv: f64 = 0.0
+    for k in 0 to steps {
+        y = bksStep(p, y.state, input(0.3, 0.0, 100.0), 0.001)
+        conv = conv + 40.0 * 0.25 * (y.state.c0.temperature - 20.0) * 0.001
+    }
+    let resid: f64 = (energy - stored - conv) / energy
+    println("energy residual % :")
+    println(100.0 * resid)
+    if absd(resid) > 0.01 {
+        println("FAIL brake thermal ledger")
+        return 4
+    }
+    # 5. Fade memory and recovery: hold the disc above the fade start, then let it cool.
+    let mut h: BksOut = bksStep(p, bksInit(p, 500.0), input(0.0, 0.0, 0.0), 0.01)
+    let mut st: BksState = h.state
+    let hot: BksState = BksState {
+        pf: st.pf, pr: st.pr, m0: 1.0, m1: 1.0, m2: 1.0, m3: 1.0, d0: 0.0, d1: 0.0, d2: 0.0, d3: 0.0,
+        c0: st.c0, c1: st.c1, c2: st.c2, c3: st.c3
+    }
+    let mut u: BksOut = bksStep(p, hot, input(0.0, 0.0, 0.0), 0.01)
+    # Hold temperature at 500 C by re-seeding the thermal state each step so only the damage evolves.
+    let mut damage: f64 = 0.0
+    let mut cur: BksState = hot
+    for k in 0 to 60000 {
+        u = bksStep(p, cur, input(0.0, 0.0, 0.0), 0.01)
+        cur = BksState {
+            pf: u.state.pf, pr: u.state.pr, m0: 1.0, m1: 1.0, m2: 1.0, m3: 1.0,
+            d0: u.state.d0, d1: u.state.d1, d2: u.state.d2, d3: u.state.d3,
+            c0: hot.c0, c1: hot.c1, c2: hot.c2, c3: hot.c3
+        }
+    }
+    damage = cur.d0
+    println("damage after 600 s at 500 C (expected 1 - exp(-ku 1.5 t) = 1 - exp(-1.8)):")
+    println(damage)
+    let dExpected: f64 = 1.0 - exp(-0.002 * 1.5 * 600.0)
+    if absd(damage - dExpected) / dExpected > 0.01 {
+        println("FAIL fade damage rise")
+        return 5
+    }
+    # Recovery: cool disc at 100 C for 600 s, damage falls by exp(-kd t).
+    let cold: BksState = BksState {
+        pf: 0.0, pr: 0.0, m0: 1.0, m1: 1.0, m2: 1.0, m3: 1.0, d0: damage, d1: 0.0, d2: 0.0, d3: 0.0,
+        c0: bksInit(p, 100.0).c0, c1: bksInit(p, 100.0).c1, c2: bksInit(p, 100.0).c2, c3: bksInit(p, 100.0).c3
+    }
+    let mut r: BksState = cold
+    for k in 0 to 60000 {
+        let o2: BksOut = bksStep(p, r, input(0.0, 0.0, 0.0), 0.01)
+        r = BksState {
+            pf: 0.0, pr: 0.0, m0: 1.0, m1: 1.0, m2: 1.0, m3: 1.0, d0: o2.state.d0, d1: 0.0, d2: 0.0, d3: 0.0,
+            c0: cold.c0, c1: cold.c1, c2: cold.c2, c3: cold.c3
+        }
+    }
+    let rExpected: f64 = damage * exp(-0.0005 * 600.0)
+    println("damage after recovery 600 s, expected:")
+    println(r.d0)
+    println(rExpected)
+    if absd(r.d0 - rExpected) / rExpected > 0.01 {
+        println("FAIL fade recovery")
+        return 6
+    }
+    # Pad mu at 500 C with damage lower than at 500 C fresh.
+    if bksPadMu(p, 500.0, damage) >= bksPadMu(p, 500.0, 0.0) {
+        println("FAIL damage lowers mu")
+        return 7
+    }
+    println("PASS bks basic")
+    return 0
+}

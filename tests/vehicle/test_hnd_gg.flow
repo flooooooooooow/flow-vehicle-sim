@@ -1,0 +1,46 @@
+import vehicle.metrics.handling { HndGgPoint, hndGgRun, hndGgHeader }
+import vehicle.metrics.csvout { CsvOut, csvOpen, csvClose }
+import vehicle.numeric { nmAlloc }
+import vehicle.hifi { HvParams }
+import vehicle.hifipreset { hpSaloon }
+import vehicle.drivetrain { dtrCombustionSaloon }
+
+function main() -> i32 {
+    let p: HvParams = hpSaloon(dtrCombustionSaloon(), false)
+    let mut o: CsvOut = csvOpen("/tmp/hnd_gg_test.csv", hndGgHeader(), 4)
+    let row: ptr<f64> = nmAlloc(4)
+    let coast: HndGgPoint = hndGgRun(p, 25.0, 0.0, &o, row)
+    let brake: HndGgPoint = hndGgRun(p, 25.0, -0.8, &o, row)
+    let drive: HndGgPoint = hndGgRun(p, 25.0, 0.4, &o, row)
+    csvClose(&o)
+    println("25 m/s: coast ax, ay; braking ax, ay; driving ax, ay (g):")
+    println(coast.axG)
+    println(coast.ayG)
+    println(brake.axG)
+    println(brake.ayG)
+    println(drive.axG)
+    println(drive.ayG)
+    if coast.ayG < 0.70 or coast.ayG > 1.0 {
+        println("FAIL pure lateral peak out of range")
+        return 1
+    }
+    if brake.axG > -0.3 or drive.axG < 0.05 {
+        println("FAIL longitudinal targets not reached")
+        return 2
+    }
+    # Combined acceleration costs lateral grip.
+    if brake.ayG > coast.ayG - 0.03 or drive.ayG > coast.ayG {
+        println("FAIL no combined-slip loss")
+        return 3
+    }
+    # Friction ellipse bound: (ax / 1.0)^2 + (ay / ay0)^2 not above 1.1 (ax 1 g is a rough tire-limit bound).
+    let eb: f64 = (brake.axG * brake.axG) + (brake.ayG / coast.ayG) * (brake.ayG / coast.ayG)
+    println("ellipse sum at the braking point:")
+    println(eb)
+    if eb > 1.1 {
+        println("FAIL outside ellipse")
+        return 4
+    }
+    println("PASS hnd_gg")
+    return 0
+}

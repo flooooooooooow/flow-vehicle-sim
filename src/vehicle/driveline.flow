@@ -1,0 +1,257 @@
+# @module vehicle.driveline
+# Drive units: a mapped combustion engine with a gearbox, or an electric
+# drive (battery plus DC motor). Both couple to the wheels through a viscous
+# coupling of rate couplingDamping, limited to clutchCapacity for the engine.
+#
+# Herbie kernels called here:
+#   herbie.engine     mappedEngineStep, angularVelocityToRpm
+#   herbie.maps       Table2D (the torque map lookup is inside mappedEngineStep)
+#   herbie.mechanics  gearOutputTorque
+#   herbie.battery    batteryStep, batteryOpenCircuitVoltage
+#   herbie.motors     dcMotorStep
+#   herbie.thermal    thermalStep (battery temperature)
+#
+# Sign: positive wheel torque pushes the car forward.
+
+import herbie.engine { MappedEngineParameters, MappedEngineState, MappedEngineResult, mappedEngineStep, angularVelocityToRpm }
+import herbie.maps { Table2D }
+import herbie.mechanics { gearOutputTorque }
+import herbie.battery { BatteryParameters, BatteryState, BatteryResult, batteryStep, batteryOpenCircuitVoltage }
+import herbie.motors { DCMotorParameters, DCMotorState, dcMotorStep }
+import herbie.thermal { ThermalParameters, ThermalState, thermalStep }
+import vehicle.vmath { clampd, absd, maxd, mind }
+
+# kind: 0 combustion engine with gearbox, 1 electric drive.
+
+export struct DrivelineParams {
+    kind: i32,
+    gearRatios: ptr<f64>,
+    gearCount: i32,
+    finalDrive: f64,
+    efficiency: f64,
+    couplingDamping: f64,
+    frontShare: f64,
+    engine: MappedEngineParameters,
+    torqueMap: Table2D,
+    idleRpm: f64,
+    redlineRpm: f64,
+    upshiftRpm: f64,
+    downshiftRpm: f64,
+    shiftTime: f64,
+    clutchCapacity: f64,
+    tractionSlip: f64,
+    battery: BatteryParameters,
+    batteryThermal: ThermalParameters,
+    motor: DCMotorParameters,
+    maxCurrent: f64,
+    maxElectricPower: f64,
+    currentGain: f64,
+    regenCurrent: f64,
+    auxiliaryPower: f64
+}
+
+export struct DrivelineState {
+    engine: MappedEngineState,
+    gear: i32,
+    shiftTimer: f64,
+    battery: BatteryState,
+    batteryTemperature: ThermalState,
+    motor: DCMotorState
+}
+
+export struct DrivelineOutput {
+    state: DrivelineState,
+    wheelTorque: f64,
+    wheelDamping: f64,
+    shaftSpeed: f64,
+    shaftTorque: f64,
+    couplingLoss: f64,
+    gearLoss: f64,
+    batteryCurrent: f64,
+    batteryTerminalPower: f64,
+    batteryHeat: f64,
+    motorElectricalPower: f64,
+    motorLossPower: f64,
+    storedPowerRate: f64,
+    fuelPower: f64
+}
+
+export function gearRatio(p: DrivelineParams, gear: i32) -> f64 {
+    if p.kind == 1 {
+        return p.finalDrive
+    }
+    if gear < 1 {
+        return 0.0
+    }
+    return p.gearRatios[gear - 1] * p.finalDrive
+}
+
+export function drivelineRpm(p: DrivelineParams, s: DrivelineState) -> f64 {
+    if p.kind == 1 {
+        return angularVelocityToRpm(s.motor.angularVelocity)
+    }
+    return angularVelocityToRpm(s.engine.angularVelocity)
+}
+
+# Wheel torque and coupling damping from a viscous coupling, clamped to capacity.
+struct Coupling {
+    shaftTorque: f64,
+    wheelTorque: f64,
+    wheelDamping: f64,
+    couplingLoss: f64,
+    gearLoss: f64
+}
+
+function couple(p: DrivelineParams, shaftSpeed: f64, ratio: f64, axleSpeed: f64, capacity: f64) -> Coupling {
+    if ratio <= 0.0 {
+        return Coupling { shaftTorque: 0.0, wheelTorque: 0.0, wheelDamping: 0.0, couplingLoss: 0.0, gearLoss: 0.0 }
+    }
+    let slip: f64 = shaftSpeed - ratio * axleSpeed
+    let raw: f64 = p.couplingDamping * slip
+    let tc: f64 = clampd(raw, -capacity, capacity)
+    let mut damping: f64 = p.couplingDamping * ratio * ratio * p.efficiency
+    if absd(raw) > capacity {
+        damping = 0.0
+    }
+    let mut wheel: f64 = gearOutputTorque(tc, ratio, p.efficiency)
+    if tc < 0.0 {
+        wheel = gearOutputTorque(tc, ratio, 1.0 / p.efficiency)
+    }
+    let axleOut: f64 = wheel * axleSpeed
+    return Coupling {
+        shaftTorque: tc,
+        wheelTorque: wheel,
+        wheelDamping: damping,
+        couplingLoss: tc * slip,
+        gearLoss: tc * ratio * axleSpeed - axleOut
+    }
+}
+
+function nextGear(p: DrivelineParams, s: DrivelineState, axleSpeed: f64) -> i32 {
+    let mut gear: i32 = s.gear
+    let rpm: f64 = angularVelocityToRpm(s.engine.angularVelocity)
+    if gear < p.gearCount and rpm > p.upshiftRpm {
+        gear = gear + 1
+    }
+    if gear > 1 {
+        let lower: f64 = angularVelocityToRpm(axleSpeed * gearRatio(p, gear - 1))
+        # Downshift when the engine would still sit below the redline in the lower gear.
+        if rpm < p.downshiftRpm and lower < 0.92 * p.upshiftRpm {
+            gear = gear - 1
+        }
+    }
+    return gear
+}
+
+function engineStep(s: DrivelineState, p: DrivelineParams, throttle: f64, tractionScale: f64,
+                    axleSpeed: f64, dt: f64) -> DrivelineOutput {
+    let mut gear: i32 = s.gear
+    let mut timer: f64 = s.shiftTimer
+    let mut shifting: bool = timer > 0.0
+    if shifting {
+        timer = timer - dt
+    } else {
+        gear = nextGear(p, s, axleSpeed)
+        if gear != s.gear {
+            timer = p.shiftTime
+            shifting = true
+        }
+    }
+    let rpm: f64 = angularVelocityToRpm(s.engine.angularVelocity)
+    let mut thr: f64 = throttle * tractionScale
+    if shifting {
+        thr = 0.0
+    }
+    # Idle governor and rev limiter (not part of the Herbie engine).
+    let idleThrottle: f64 = clampd(0.12 + 0.0015 * (p.idleRpm - rpm), 0.0, 0.6)
+    thr = maxd(thr, idleThrottle)
+    if rpm > p.redlineRpm {
+        thr = 0.0
+    }
+    let mut ratio: f64 = gearRatio(p, gear)
+    if shifting {
+        ratio = 0.0
+    }
+    # Centrifugal clutch: capacity rises from a small creep torque at idle to full by idle + 1500 rpm.
+    let engage: f64 = clampd((rpm - p.idleRpm - 200.0) / 1300.0, 0.0, 1.0)
+    let capacity: f64 = 15.0 + (p.clutchCapacity - 15.0) * engage
+    let cp: Coupling = couple(p, s.engine.angularVelocity, ratio, axleSpeed, capacity)
+    let r: MappedEngineResult = mappedEngineStep(s.engine, p.engine, p.torqueMap, clampd(thr, 0.0, 1.0), cp.shaftTorque, dt)
+    return DrivelineOutput {
+        state: DrivelineState {
+            engine: r.state, gear: gear, shiftTimer: timer,
+            battery: s.battery, batteryTemperature: s.batteryTemperature, motor: s.motor
+        },
+        wheelTorque: cp.wheelTorque, wheelDamping: cp.wheelDamping,
+        shaftSpeed: s.engine.angularVelocity, shaftTorque: cp.shaftTorque,
+        couplingLoss: cp.couplingLoss, gearLoss: cp.gearLoss,
+        batteryCurrent: 0.0, batteryTerminalPower: 0.0, batteryHeat: 0.0,
+        motorElectricalPower: 0.0, motorLossPower: 0.0, storedPowerRate: 0.0,
+        fuelPower: r.grossTorque * s.engine.angularVelocity
+    }
+}
+
+# Battery current for a requested terminal power from I^2 R0 - (OCV - Vp) I + P = 0.
+function batteryCurrentForPower(s: DrivelineState, p: DrivelineParams, power: f64) -> f64 {
+    let voc: f64 = batteryOpenCircuitVoltage(s.battery, p.battery) - s.battery.polarizationVoltage
+    let r0: f64 = p.battery.ohmicResistance
+    let disc: f64 = voc * voc - 4.0 * r0 * power
+    if disc < 0.0 {
+        return voc / (2.0 * r0)
+    }
+    return (voc - sqrt(disc)) / (2.0 * r0)
+}
+
+function electricStep(s: DrivelineState, p: DrivelineParams, throttle: f64, regen: f64, tractionScale: f64,
+                      axleSpeed: f64, ambient: f64, dt: f64) -> DrivelineOutput {
+    let wm: f64 = s.motor.angularVelocity
+    let mp: DCMotorParameters = p.motor
+    let backEmf: f64 = mp.backEmfConstant * wm
+    # Power-limited current command: R i^2 + Ke w i <= Pmax.
+    let iPower: f64 = (-backEmf + sqrt(backEmf * backEmf + 4.0 * mp.resistance * p.maxElectricPower)) / (2.0 * mp.resistance)
+    let mut iCmd: f64 = clampd(throttle * tractionScale, 0.0, 1.0) * mind(p.maxCurrent, iPower)
+    if regen > 0.0 and wm > 20.0 {
+        iCmd = -clampd(regen, 0.0, 1.0) * p.regenCurrent
+    }
+    let vBus: f64 = batteryOpenCircuitVoltage(s.battery, p.battery) - s.battery.polarizationVoltage
+    # Current loop gain: at most half of the dead-beat gain L / dt, so the sampled loop is stable at any step size.
+    let gain: f64 = mind(p.currentGain, 0.5 * mp.inductance / dt)
+    let vCmd: f64 = clampd(backEmf + mp.resistance * iCmd + gain * (iCmd - s.motor.current), -vBus, vBus)
+    let ratio: f64 = p.finalDrive
+    let cp: Coupling = couple(p, wm, ratio, axleSpeed, 1.0e9)
+    let m: DCMotorState = dcMotorStep(s.motor, mp, vCmd, cp.shaftTorque, dt)
+    # Ideal converter: terminal power equals motor electrical power plus auxiliaries.
+    let pel: f64 = vCmd * s.motor.current
+    let pTerm: f64 = pel + p.auxiliaryPower
+    let ibat: f64 = batteryCurrentForPower(s, p, pTerm)
+    let br: BatteryResult = batteryStep(s.battery, p.battery, ibat, dt)
+    let heat: f64 = ibat * ibat * p.battery.ohmicResistance
+        + s.battery.polarizationVoltage * s.battery.polarizationVoltage / p.battery.polarizationResistance
+    let bt: ThermalState = thermalStep(s.batteryTemperature, p.batteryThermal, ambient, heat, dt)
+    let i: f64 = s.motor.current
+    let resistive: f64 = mp.resistance * i * i
+    let viscous: f64 = mp.viscousDamping * wm * wm
+    let stored: f64 = mp.inductance * i * (m.current - i) / dt + mp.rotorInertia * wm * (m.angularVelocity - wm) / dt
+    return DrivelineOutput {
+        state: DrivelineState {
+            engine: s.engine, gear: 1, shiftTimer: 0.0,
+            battery: br.state, batteryTemperature: bt, motor: m
+        },
+        wheelTorque: cp.wheelTorque, wheelDamping: cp.wheelDamping,
+        shaftSpeed: wm, shaftTorque: cp.shaftTorque,
+        couplingLoss: cp.couplingLoss, gearLoss: cp.gearLoss,
+        batteryCurrent: ibat, batteryTerminalPower: br.terminalPower, batteryHeat: heat,
+        motorElectricalPower: pel, motorLossPower: resistive + viscous, storedPowerRate: stored,
+        fuelPower: 0.0
+    }
+}
+
+# One step of whichever drive unit the parameters describe, selected with a `choose` stage.
+# tractionScale in [0, 1] is applied to the drive command by the vehicle's traction control.
+export function drivelineStep(s: DrivelineState, p: DrivelineParams, throttle: f64, regen: f64,
+                              tractionScale: f64, axleSpeed: f64, ambient: f64, dt: f64) -> DrivelineOutput {
+    return s |> choose p.kind {
+        1 => electricStep(_, p, throttle, regen, tractionScale, axleSpeed, ambient, dt),
+        _ => engineStep(_, p, throttle, tractionScale, axleSpeed, dt),
+    }
+}

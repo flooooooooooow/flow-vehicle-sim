@@ -1,0 +1,146 @@
+# Steady-state agreement of fric_wheel with MF 6.2 on dry asphalt at the reference temperature
+# (40 C, scale factors all 1). The wheel runs at constant kinematics until the bristle state is at rest.
+# Run: flow run tests/friction/fric_test_mf.flow
+import vehicle.mf62 { MfScale, MfForces, mfSteady, mfScaleOne }
+import vehicle.tiremodel { TmParams }
+import friction.fric_model { FricParams, FricInput, FricOut, fric_params }
+import friction.fric_tools { fric_run_steady, fric_input_slip }
+import friction.fric_surface { FRIC_ASPHALT }
+
+function main() -> i32 {
+    let p: FricParams = fric_params()
+    let tm: TmParams = p.tm
+    let fz: f64 = 3924.0
+    let vx: f64 = 20.0
+    let sc: MfScale = mfScaleOne()
+    let mut bad: i32 = 0
+    # Peak forces of MF at this load.
+    let mut pkx: f64 = 0.0
+    let mut pky: f64 = 0.0
+    for k in 1 to 300 {
+        let q: f64 = (k as f64) * 0.001
+        let fx: f64 = mfSteady(tm.mf, q, 0.0, 0.0, fz, 220000.0, vx, sc).fx
+        let fy: f64 = -mfSteady(tm.mf, 0.0, q, 0.0, fz, 220000.0, vx, sc).fy
+        if fx > pkx {
+            pkx = fx
+        }
+        if fy > pky {
+            pky = fy
+        }
+    }
+    println("MF peak Fx, Fy at 3924 N (N):")
+    println(pkx)
+    println(pky)
+    # 1. Longitudinal sweep, kappa in [-0.30, 0.30]
+    let mut maxErrX: f64 = 0.0
+    let mut kw: f64 = 0.0
+    for k in 0 to 25 {
+        let kap: f64 = -0.30 + 0.025 * (k as f64)
+        let i: FricInput = fric_input_slip(p, vx, kap, 0.0, fz, FRIC_ASPHALT)
+        let o: FricOut = fric_run_steady(p, i, 0.002, 0.6)
+        let r: MfForces = mfSteady(tm.mf, o.slipX, 0.0, 0.0, fz, 220000.0, vx, sc)
+        let rr: MfForces = mfSteady(tm.mf, kap, 0.0, 0.0, fz, 220000.0, vx, sc)
+        let e: f64 = (o.fx - rr.fx) / pkx
+        let ea: f64 = if e < 0.0 { -e } else { e }
+        if ea > maxErrX {
+            maxErrX = ea
+            kw = kap
+        }
+    }
+    println("longitudinal sweep: max |Fx - MF| / peak, at kappa:")
+    println(maxErrX)
+    println(kw)
+    if maxErrX > 0.005 {
+        println("FAIL longitudinal agreement")
+        bad = bad + 1
+    }
+    # 2. Lateral sweep, alpha in [-0.25, 0.25] rad (tan up to 0.26 of the 0.33 where the blend starts)
+    let mut maxErrY: f64 = 0.0
+    let mut aw: f64 = 0.0
+    for k in 0 to 21 {
+        let al: f64 = -0.25 + 0.025 * (k as f64)
+        let i: FricInput = fric_input_slip(p, vx, 0.0, al, fz, FRIC_ASPHALT)
+        let o: FricOut = fric_run_steady(p, i, 0.002, 0.6)
+        let rr: MfForces = mfSteady(tm.mf, 0.0, al, 0.0, fz, 220000.0, vx, sc)
+        let e: f64 = (o.fy - rr.fy) / pky
+        let ea: f64 = if e < 0.0 { -e } else { e }
+        if ea > maxErrY {
+            maxErrY = ea
+            aw = al
+        }
+    }
+    println("lateral sweep: max |Fy - MF| / peak, at alpha:")
+    println(maxErrY)
+    println(aw)
+    if maxErrY > 0.005 {
+        println("FAIL lateral agreement")
+        bad = bad + 1
+    }
+    # 3. Combined slip, MF coupling
+    let mut maxErrC: f64 = 0.0
+    for a in 0 to 5 {
+        for b in 0 to 5 {
+            let kap: f64 = -0.20 + 0.1 * (a as f64)
+            let al: f64 = -0.12 + 0.06 * (b as f64)
+            let i: FricInput = fric_input_slip(p, vx, kap, al, fz, FRIC_ASPHALT)
+            let o: FricOut = fric_run_steady(p, i, 0.002, 0.6)
+            let rr: MfForces = mfSteady(tm.mf, kap, al, 0.0, fz, 220000.0, vx, sc)
+            let ex: f64 = (o.fx - rr.fx) / pkx
+            let ey: f64 = (o.fy - rr.fy) / pky
+            let e: f64 = sqrt(ex * ex + ey * ey)
+            if e > maxErrC {
+                maxErrC = e
+            }
+        }
+    }
+    println("combined slip grid (kappa -0.2..0.2, alpha -0.12..0.12): max vector error / peak:")
+    println(maxErrC)
+    if maxErrC > 0.01 {
+        println("FAIL combined agreement")
+        bad = bad + 1
+    }
+    # 3b. Where the blend to the sliding law acts (not asserted): error against MF as a share of the peak
+    println("beyond the blend start: kappa 0.35, 0.45, 0.6, 1.0 error (Fx - MF) / peak:")
+    let mut kk: array<f64, 4> = [0.35, 0.45, 0.6, 1.0]
+    for k in 0 to 4 {
+        let i: FricInput = fric_input_slip(p, vx, kk[k], 0.0, fz, FRIC_ASPHALT)
+        let o: FricOut = fric_run_steady(p, i, 0.002, 0.6)
+        let rr: MfForces = mfSteady(tm.mf, kk[k], 0.0, 0.0, fz, 220000.0, vx, sc)
+        println((o.fx - rr.fx) / pkx)
+    }
+    println("slip angle 0.30, 0.45 rad: error (Fy - MF) / peak:")
+    let mut aa: array<f64, 2> = [0.30, 0.45]
+    for k in 0 to 2 {
+        let i: FricInput = fric_input_slip(p, vx, 0.0, aa[k], fz, FRIC_ASPHALT)
+        let o: FricOut = fric_run_steady(p, i, 0.002, 0.6)
+        let rr: MfForces = mfSteady(tm.mf, 0.0, aa[k], 0.0, fz, 220000.0, vx, sc)
+        println((o.fy - rr.fy) / pky)
+    }
+    # 4. Large slip: locked wheel kinetic ratio against the table
+    let il: FricInput = fric_input_slip(p, vx, -1.0, 0.0, fz, FRIC_ASPHALT)
+    let ol: FricOut = fric_run_steady(p, il, 0.002, 0.6)
+    let rk: f64 = (-ol.fx) / pkx
+    println("locked wheel Fx / MF peak (table kRatio 0.713, Stribeck at 20 m/s ~ 1):")
+    println(rk)
+    println(ol.sliding)
+    if rk < 0.69 or rk > 0.74 or ol.sliding < 0.99 {
+        println("FAIL locked wheel level")
+        bad = bad + 1
+    }
+    # 5. Large slip angle: force opposes the sliding velocity (friction circle)
+    let ia: FricInput = fric_input_slip(p, vx, -1.0, 0.5, fz, FRIC_ASPHALT)
+    let oa: FricOut = fric_run_steady(p, ia, 0.002, 0.6)
+    let ang: f64 = atan2(-oa.fy, -oa.fx)
+    let want: f64 = atan2(ia.vy, ia.vx - oa.radius * ia.omega)
+    println("locked wheel at alpha 0.5: force direction vs sliding direction (rad):")
+    println(ang)
+    println(want)
+    if (ang - want) * (ang - want) > 1.0e-4 {
+        println("FAIL friction circle direction")
+        bad = bad + 1
+    }
+    if bad == 0 {
+        println("PASS fric_test_mf")
+    }
+    return bad
+}

@@ -1,0 +1,51 @@
+import vehicle.metrics.handling { HndRamp, HndCircle, HndSkid, hndRamp, hndCircleAnalysis, hndSkidpad }
+import vehicle.metrics.linear { LinBicycle, linBicycle }
+import vehicle.hifi { HvParams }
+import vehicle.hifipreset { hpSaloon }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.roadsurface { rsfFlat }
+import vehicle.vmath { absd }
+
+function main() -> i32 {
+    let p: HvParams = hpSaloon(dtrCombustionSaloon(), false)
+    let s: HndSkid = hndSkidpad(p, 50.0, 0.08, 24.0)
+    println("skidpad peak g, tire-friction bound g, error %, speed m/s:")
+    println(s.peakAyG)
+    println(s.refAyG)
+    println(s.errorPct)
+    println(s.speed)
+    println("utilisation front, rear; mean |alpha| front, rear (rad):")
+    println(s.utilFront)
+    println(s.utilRear)
+    println(s.alphaFront)
+    println(s.alphaRear)
+    if s.peakAyG < 0.80 or absd(s.errorPct) > 5.0 {
+        println("FAIL skidpad")
+        return 1
+    }
+    if s.utilFront < 0.9 or s.utilRear < 0.9 {
+        println("FAIL tires not at the limit")
+        return 2
+    }
+    # MacPherson front axle next to the double wishbone.
+    let pm: HvParams = hpSaloon(dtrCombustionSaloon(), true)
+    let mm: LinBicycle = linBicycle(pm, 20.0)
+    let rm: HndRamp = hndRamp(pm, rsfFlat(), 50.0, 8.0, 0.15, 14.5, 0.001)
+    let cm: HndCircle = hndCircleAnalysis(pm, rm, mm.k)
+    let md: LinBicycle = linBicycle(p, 20.0)
+    let rd: HndRamp = hndRamp(p, rsfFlat(), 50.0, 8.0, 0.15, 14.5, 0.001)
+    let cd: HndCircle = hndCircleAnalysis(p, rd, md.k)
+    println("understeer gradient deg/g: double wishbone, MacPherson:")
+    println(cd.kFitDegPerG)
+    println(cm.kFitDegPerG)
+    println("roll gradient deg/g: double wishbone, MacPherson; closed form MacPherson:")
+    println(cd.rollFitDegPerG)
+    println(cm.rollFitDegPerG)
+    println(cm.rollClosedDegPerG)
+    if cm.reason != 0 or cm.kFitDegPerG < 0.0 or absd(cm.rollFitDegPerG - cm.rollClosedDegPerG) > 0.2 * cm.rollClosedDegPerG {
+        println("FAIL MacPherson circle")
+        return 3
+    }
+    println("PASS hnd_limit")
+    return 0
+}

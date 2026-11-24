@@ -1,0 +1,98 @@
+# @module engine.eng_valve
+# Valve lift, effective flow area and compressible orifice flow.
+#
+# Orifice flow: isentropic flow through a restriction of effective area Cd A from stagnation
+# state (p0, T0) to back pressure p1, choked below the critical pressure ratio
+# (Heywood, Internal Combustion Engine Fundamentals, chapter 6, the flow equations for
+# flow through a restriction; Ferguson and Kirkpatrick, Internal Combustion Engines, chapter 2). The same function serves the intake and exhaust
+# valves in both flow directions, the throttle and the exhaust outlet.
+#
+# Valve lift: raised cosine, lift = lmax cos^(2 s)(pi (theta - centre) / duration) for
+# |theta - centre| < duration / 2. The profile has zero lift and zero slope at both ends. The
+# cam profiles of the reference engine are not published; this shape is an assumption.
+
+import engine.eng_util { ENG_PI, eng_rad, eng_min, eng_max, eng_abs }
+import engine.eng_geom { eng_wrap360 }
+import engine.eng_params { EngParams }
+
+# Dimensionless flow function psi = mdot sqrt(R T0) / (A p0) for pressure ratio pr = p1 / p0.
+export function eng_flow_psi(pr: f64, gamma: f64) -> f64 {
+    let g: f64 = gamma
+    let pcrit: f64 = pow(2.0 / (g + 1.0), g / (g - 1.0))
+    if pr <= pcrit {
+        return sqrt(g) * pow(2.0 / (g + 1.0), (g + 1.0) / (2.0 * (g - 1.0)))
+    }
+    if pr >= 1.0 {
+        return 0.0
+    }
+    return sqrt(2.0 * g / (g - 1.0) * (pow(pr, 2.0 / g) - pow(pr, (g + 1.0) / g)))
+}
+
+# Mass flow from state 0 to state 1, kg/s, for p0 >= p1. cda is the effective area in m^2.
+export function eng_orifice(cda: f64, p0: f64, t0: f64, r: f64, gamma: f64, p1: f64) -> f64 {
+    if p0 <= p1 or cda <= 0.0 {
+        return 0.0
+    }
+    return cda * p0 / sqrt(r * t0) * eng_flow_psi(p1 / p0, gamma)
+}
+
+# Valve lift in m at crank angle theta (degrees, firing TDC zero) for a valve whose lift peaks at
+# angle centre with total duration dur.
+export function eng_valve_lift(lmax: f64, centre: f64, dur: f64, shape: f64, theta: f64) -> f64 {
+    let d: f64 = eng_wrap360(theta - centre)
+    let half: f64 = dur / 2.0
+    if d <= -half or d >= half {
+        return 0.0
+    }
+    let c: f64 = cos(ENG_PI * d / dur)
+    return lmax * pow(c * c, shape)
+}
+
+# Effective flow area of nv valves of head diameter dv at lift l, m^2. The curtain area pi dv l
+# and the throat area (pi/4) dv^2 (1 - 0.04) (stem diameter 20 percent of head) are joined by
+# a smooth minimum, so the area follows the curtain at low lift and saturates at the throat.
+export function eng_valve_area(dv: f64, l: f64, nv: i32, cd_c: f64, cd_t: f64) -> f64 {
+    if l <= 0.0 {
+        return 0.0
+    }
+    let ac: f64 = cd_c * ENG_PI * dv * l
+    let at: f64 = cd_t * ENG_PI / 4.0 * dv * dv * 0.96
+    let a: f64 = 1.0 / sqrt(1.0 / (ac * ac) + 1.0 / (at * at))
+    return a * (nv as f64)
+}
+
+# Intake valve centre (crank angle of maximum lift) from the closing angle and duration.
+export function eng_ivc_centre(p: EngParams) -> f64 {
+    return p.ivc - p.dur_i / 2.0
+}
+
+export function eng_evo_centre(p: EngParams) -> f64 {
+    return p.evo + p.dur_e / 2.0
+}
+
+export function eng_lift_i(p: EngParams, theta: f64) -> f64 {
+    return eng_valve_lift(p.lmax_i, eng_ivc_centre(p), p.dur_i, p.valve_shape, theta)
+}
+
+export function eng_lift_e(p: EngParams, theta: f64) -> f64 {
+    return eng_valve_lift(p.lmax_e, eng_evo_centre(p), p.dur_e, p.valve_shape, theta)
+}
+
+export function eng_area_i(p: EngParams, theta: f64) -> f64 {
+    return eng_valve_area(p.dv_i, eng_lift_i(p, theta), p.nvalve_i, p.cd_curtain, p.cd_throat)
+}
+
+export function eng_area_e(p: EngParams, theta: f64) -> f64 {
+    return eng_valve_area(p.dv_e, eng_lift_e(p, theta), p.nvalve_e, p.cd_curtain, p.cd_throat)
+}
+
+# Throttle effective area, m^2, for a throttle position s in [0, 1] (0 closed, 1 wide open).
+# The plate angle runs from alpha0 (closed) to 90 degrees; the open area of a plate in a bore is
+# A_bore (1 - cos(alpha) / cos(alpha0)) (Heywood, chapter 7, throttle flow; Hendricks and Sorenson, SAE 900616, 1990),
+# times the discharge coefficient, plus the leak area.
+export function eng_throttle_area(p: EngParams, s: f64) -> f64 {
+    let a0: f64 = eng_rad(p.th_alpha0)
+    let alpha: f64 = a0 + (ENG_PI / 2.0 - a0) * eng_min(1.0, eng_max(0.0, s))
+    let ab: f64 = ENG_PI / 4.0 * p.d_th * p.d_th
+    return p.cd_th * ab * (1.0 - cos(alpha) / cos(a0)) + p.a_leak
+}

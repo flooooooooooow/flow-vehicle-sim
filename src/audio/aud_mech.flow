@@ -1,0 +1,304 @@
+# @module audio.aud_mech
+# Mechanical and structural sources, all at 1 m: combustion noise, piston slap and valve train
+# impacts exciting an engine block modal bank, gear and driveline whine, supercharger whine,
+# tyre noise and wind noise.
+#
+# Combustion noise. The rate of cylinder pressure rise dp/dt drives the block structure
+# (Russell, and Priede, as the standard excitation for combustion noise; the spectral tilt of dp/dt
+# and the structural attenuation set the spectrum). Here dp/dt of each cylinder, from the table
+# pressure at the cylinder's own crank angle, is summed and filtered by the block modal bank.
+# Piston slap. The side force on the cylinder wall is N = [(p - p0) A - m x'' w^2] tan(beta) with
+# tan(beta) = (a/l) sin(t) / sqrt(1 - (a/l)^2 sin^2(t)) (Heywood chapter 2 kinematics,
+# reciprocating inertia as in the engine simulation). Impacts occur where N changes sign. Strength
+# is the size of the jump in N across the crossing (assumption: strength proportional to it).
+# Valve train. Impacts at valve opening and closing angles with strength proportional to engine
+# speed (assumption: lash and seating velocity scale with cam speed).
+# Block modal bank. Six resonances at 480, 790, 1250, 1900, 2800 and 4200 Hz with Q 14, 16, 18,
+# 20, 22, 24 and weights 1, 0.9, 0.8, 0.7, 0.55, 0.4 (all assumptions; typical block and
+# oil-pan shell modes lie between 400 Hz and 5 kHz). Excitation gains are assumptions, set so
+# that for the inline four at 3000 rpm and full throttle the A-weighted level at 1 m is 81 dB for the
+# combustion drive, 62 dB for piston slap and 65 dB for the valve train (measured with
+# audio_test_levels; the combustion gain is 1.6e-9 s applied to dp/dt in Pa/s).
+# Gear whine. Mesh frequency = teeth x shaft speed (Hz). Three meshes: the constant-mesh input
+# pair z = 22 at engine speed, the selected gear pair z = 34 on the output shaft of the gearbox
+# (speed engine / box ratio), and the final drive pinion z = 11 at propeller shaft speed (engine
+# speed / box ratio). All tooth counts are assumptions. Each mesh has two harmonics.
+# Tyre noise. White noise shaped by a broad band-pass at 1 kHz (Q 0.7) and a one-pole low-pass at
+# 5 kHz (assumed shape of a tyre / road spectrum, which is broadband with a maximum between
+# 700 Hz and 1.2 kHz). Level L = L0 + 30 log10(v / v0) (Sandberg and Ejsmont, Tyre/Road Noise
+# Reference Book, the 30 log v rule of thumb; quoted from memory).
+# Wind noise. White noise through a one-pole low-pass at 700 Hz and a second at 3 kHz. Level
+# L = L0 + 50 log10(v / v0) (assumption; aerodynamic dipole noise rises faster than tyre noise).
+# The noise levels are set by a calibration run at prepare time against an A-weighted target.
+
+import audio.aud_util { AUD_PI, aud_alloc, aud_alloc_i, aud_abs, aud_max, aud_min, aud_clamp, aud_rng_new, aud_rng_next, aud_wrap }
+import audio.aud_dsp { AudBank, AudAW, aud_bank_new, aud_bank_set, aud_bank_tick, aud_lp_coef, aud_lp_tick, aud_aw_new, aud_aw_tick }
+import audio.aud_table { AUD_NANG, aud_curve_at }
+import audio.aud_spec { AudSpec }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const AUD_NMODE: i32 = 6
+export const AUD_MAXEV: i32 = 4
+
+export struct AudMech {
+    fs: f64,
+    bank: ptr<AudBank>,
+    mw: ptr<f64>,
+    rng: ptr<f64>,
+    # slap events: angle and strength per cylinder per event; count per cylinder
+    sl_ang: ptr<f64>,
+    sl_str: ptr<f64>,
+    sl_n: ptr<i32>,
+    # valve events: 4 angles (ivo, ivc, evo, evc)
+    vv_ang: ptr<f64>,
+    # gains (assumptions)
+    g_comb: f64,
+    g_slap: f64,
+    g_valve: f64,
+    # driveline
+    ph: ptr<f64>,
+    # noise shaping states
+    tire_bank: ptr<AudBank>,
+    tire_lp: ptr<f64>,
+    wind_lp: ptr<f64>,
+    tire_a: f64,
+    wind_a1: f64,
+    wind_a2: f64,
+    g_tire: f64,
+    g_wind: f64,
+    g_gear: f64,
+    g_sc: f64,
+    z_in: f64,
+    z_sel: f64,
+    z_fd: f64
+}
+
+export function aud_mech_new(fs: f64, spec: ptr<AudSpec>) -> ptr<AudMech> {
+    let m: ptr<AudMech> = calloc(1, sizeof<AudMech>()) as ptr<AudMech>
+    let bank: ptr<AudBank> = aud_bank_new(AUD_NMODE)
+    let mw: ptr<f64> = aud_alloc(AUD_NMODE)
+    aud_bank_set(bank, 0, 480.0, 14.0, fs)
+    aud_bank_set(bank, 1, 790.0, 16.0, fs)
+    aud_bank_set(bank, 2, 1250.0, 18.0, fs)
+    aud_bank_set(bank, 3, 1900.0, 20.0, fs)
+    aud_bank_set(bank, 4, 2800.0, 22.0, fs)
+    aud_bank_set(bank, 5, 4200.0, 24.0, fs)
+    mw[0] = 1.0
+    mw[1] = 0.9
+    mw[2] = 0.8
+    mw[3] = 0.7
+    mw[4] = 0.55
+    mw[5] = 0.4
+    let tb: ptr<AudBank> = aud_bank_new(1)
+    aud_bank_set(tb, 0, 1000.0, 0.7, fs)
+    let vv: ptr<f64> = aud_alloc(4)
+    vv[0] = spec.ivo
+    vv[1] = spec.ivc
+    vv[2] = spec.evo
+    vv[3] = spec.evc
+    m[0] = AudMech {
+        fs: fs, bank: bank, mw: mw, rng: aud_rng_new(20240607),
+        sl_ang: aud_alloc(8 * AUD_MAXEV), sl_str: aud_alloc(8 * AUD_MAXEV), sl_n: aud_alloc_i(8), vv_ang: vv,
+        g_comb: 1.6e-9, g_slap: 158.0, g_valve: 3.2,
+        ph: aud_alloc(8), tire_bank: tb, tire_lp: aud_alloc(1), wind_lp: aud_alloc(2),
+        tire_a: aud_lp_coef(5000.0, fs), wind_a1: aud_lp_coef(700.0, fs), wind_a2: aud_lp_coef(3000.0, fs),
+        g_tire: 1.0, g_wind: 1.0, g_gear: 0.02, g_sc: 0.03, z_in: 22.0, z_sel: 34.0, z_fd: 11.0
+    }
+    aud_mech_calibrate(m, fs)
+    return m
+}
+
+# Block modal bank: the summed, weighted output of the modes for the drive sample x.
+@lifetime(callback)
+export function aud_mech_block(m: ptr<AudMech>, x: f64) -> f64 {
+    let mut y: f64 = 0.0
+    for i in 0 to AUD_NMODE {
+        y = y + m.mw[i] * aud_bank_tick(m.bank, i, x)
+    }
+    return y
+}
+
+# Piston slap events of the blended curve: sign changes of the side force, as angle (degrees after
+# firing TDC) and strength (the jump in N across the crossing, N). Written for one cylinder into
+# slot 0 and copied to the others (identical cylinders, shifted by their firing offset in the
+# caller's angle arithmetic).
+export function aud_mech_slap_update(m: ptr<AudMech>, spec: ptr<AudSpec>, curve: ptr<f64>, rpm: f64) -> void {
+    let a: f64 = spec.stroke / 2.0
+    let l: f64 = spec.rod
+    let ap: f64 = AUD_PI / 4.0 * spec.bore * spec.bore
+    let w: f64 = rpm * 0.10471975511965977
+    let mut n: i32 = 0
+    let mut last_sign: f64 = 0.0
+    let mut last_f: f64 = 0.0
+    let mut last_th: f64 = 0.0
+    for i in 0 to AUD_NANG + 1 {
+        let th: f64 = -360.0 + (i as f64)
+        let t: f64 = th * 0.017453292519943295
+        let s: f64 = sin(t)
+        let c: f64 = cos(t)
+        let r: f64 = sqrt(l * l - a * a * s * s)
+        let xdd: f64 = a * c + a * a * cos(2.0 * t) / r + a * a * a * a * s * s * c * c / (r * r * r)
+        let tb: f64 = (a / l) * s / sqrt(1.0 - (a / l) * (a / l) * s * s)
+        let p: f64 = curve[(i % AUD_NANG) * 3]
+        let f: f64 = ((p - 101325.0) * ap - spec.m_rec * xdd * w * w) * tb
+        let mut sg: f64 = 0.0
+        if f > 0.0 {
+            sg = 1.0
+        }
+        if f < 0.0 {
+            sg = -1.0
+        }
+        if sg != 0.0 {
+            if last_sign != 0.0 and sg != last_sign and n < AUD_MAXEV {
+                # the reversal lies between the last nonzero sample and this one; when samples
+                # in between are exactly zero (tan(beta) = 0 at top and bottom dead centre) it is at
+                # the first of them
+                let mut ang: f64 = last_th + 1.0
+                if th - last_th < 1.5 {
+                    ang = th - aud_abs(last_f) / (aud_abs(last_f) + aud_abs(f))
+                }
+                m.sl_ang[n] = ang
+                m.sl_str[n] = aud_abs(f - last_f)
+                n = n + 1
+            }
+            last_sign = sg
+            last_f = f
+            last_th = th
+        }
+    }
+    m.sl_n[0] = n
+}
+
+# Raw sample counts of impacts in this sample for cylinder angle phase. cyl_prev and cyl_now are
+# the cylinder's crank angle (degrees, -360 to 360) at the previous and present sample. Returns
+# the impact excitation of piston slap and the valve train in arbitrary units (before the gains).
+@lifetime(callback)
+export function aud_mech_events(m: ptr<AudMech>, prev: f64, now: f64, rpm: f64, load: f64) -> f64 {
+    let mut e: f64 = 0.0
+    let mut d: f64 = now - prev
+    if d < 0.0 {
+        d = d + 720.0
+    }
+    for q in 0 to m.sl_n[0] {
+        let u: f64 = now - m.sl_ang[q]
+        let mut uu: f64 = u
+        if uu < 0.0 {
+            uu = uu + 720.0
+        }
+        if uu >= 0.0 and uu < d {
+            e = e + m.g_slap * m.sl_str[q] / 1000.0
+        }
+    }
+    for q in 0 to 4 {
+        let u: f64 = now - m.vv_ang[q]
+        let mut uu: f64 = u
+        if uu < 0.0 {
+            uu = uu + 720.0
+        }
+        if uu >= 0.0 and uu < d {
+            e = e + m.g_valve * rpm / 3000.0
+        }
+    }
+    return e
+}
+
+# Gear, driveline and supercharger whine at 1 m, Pa. rpm engine speed, box_ratio the gearbox ratio
+# (engine revolutions per output shaft revolution, 0 in neutral), load 0..1, boost 0..1.
+@lifetime(callback)
+export function aud_mech_whine(m: ptr<AudMech>, rpm: f64, box_ratio: f64, load: f64, boost: f64) -> f64 {
+    let n_eng: f64 = rpm / 60.0
+    let dt: f64 = 1.0 / m.fs
+    let amp: f64 = m.g_gear * (0.3 + 0.7 * load) * rpm / 3000.0
+    let mut y: f64 = 0.0
+    let f1: f64 = m.z_in * n_eng
+    m.ph[0] = aud_wrap(m.ph[0] + f1 * dt, 1.0)
+    y = y + amp * (sin(2.0 * AUD_PI * m.ph[0]) + 0.4 * sin(4.0 * AUD_PI * m.ph[0]))
+    if box_ratio > 0.1 {
+        let n_out: f64 = n_eng / box_ratio
+        let f2: f64 = m.z_sel * n_out
+        let f3: f64 = m.z_fd * n_out
+        m.ph[1] = aud_wrap(m.ph[1] + f2 * dt, 1.0)
+        m.ph[2] = aud_wrap(m.ph[2] + f3 * dt, 1.0)
+        y = y + 0.8 * amp * (sin(2.0 * AUD_PI * m.ph[1]) + 0.4 * sin(4.0 * AUD_PI * m.ph[1]))
+        y = y + 0.6 * amp * (sin(2.0 * AUD_PI * m.ph[2]) + 0.3 * sin(4.0 * AUD_PI * m.ph[2]))
+    }
+    if boost > 0.0 {
+        let f4: f64 = 3.0 * 2.0 * n_eng
+        m.ph[3] = aud_wrap(m.ph[3] + f4 * dt, 1.0)
+        y = y + m.g_sc * boost * pow(rpm / 3000.0, 1.5) * sin(2.0 * AUD_PI * m.ph[3])
+    }
+    return y
+}
+
+# Shaped tyre noise before level scaling.
+@lifetime(callback)
+function tire_raw(m: ptr<AudMech>) -> f64 {
+    let x: f64 = aud_rng_next(m.rng) * 1.7320508
+    let y: f64 = aud_bank_tick(m.tire_bank, 0, x)
+    return aud_lp_tick(m.tire_lp, m.tire_a, y)
+}
+
+@lifetime(callback)
+function wind_raw(m: ptr<AudMech>) -> f64 {
+    let x: f64 = aud_rng_next(m.rng) * 1.7320508
+    let y: f64 = aud_lp_tick(m.wind_lp, m.wind_a1, x)
+    return aud_lp_tick(m.wind_lp + 1, m.wind_a2, y)
+}
+
+# Tyre and wind noise at 1 m, Pa, for vehicle speed v (m/s). The level follows the stated speed
+# laws from the calibrated reference levels.
+@lifetime(callback)
+export function aud_mech_tire(m: ptr<AudMech>, v: f64) -> f64 {
+    let r: f64 = tire_raw(m)
+    if v < 0.5 {
+        return 0.0
+    }
+    return m.g_tire * pow(v / 22.2, 1.5) * r
+}
+
+@lifetime(callback)
+export function aud_mech_wind(m: ptr<AudMech>, v: f64) -> f64 {
+    let r: f64 = wind_raw(m)
+    if v < 0.5 {
+        return 0.0
+    }
+    return m.g_wind * pow(v / 33.3, 2.5) * r
+}
+
+# Reference levels of the noise sources at 1 m (assumptions): tyre 85.5 dB(A) at 22.2 m/s
+# (80 km/h; corresponds to about 68 dB(A) at 7.5 m for a point source), wind 70 dB(A) at 33.3 m/s
+# (120 km/h). A-weighted levels of the shaped noise are measured here and the gains set.
+function aud_mech_calibrate(m: ptr<AudMech>, fs: f64) -> void {
+    let aw: ptr<AudAW> = aud_aw_new(fs)
+    let n: i32 = 44100
+    let mut e: f64 = 0.0
+    for i in 0 to n {
+        let y: f64 = aud_aw_tick(aw, tire_raw(m))
+        if i > 2000 {
+            e = e + y * y
+        }
+    }
+    let rms_t: f64 = sqrt(e / ((n - 2001) as f64))
+    let aw2: ptr<AudAW> = aud_aw_new(fs)
+    let mut e2: f64 = 0.0
+    for i in 0 to n {
+        let y: f64 = aud_aw_tick(aw2, wind_raw(m))
+        if i > 2000 {
+            e2 = e2 + y * y
+        }
+    }
+    let rms_w: f64 = sqrt(e2 / ((n - 2001) as f64))
+    m.g_tire = 2.0e-5 * pow(10.0, 85.5 / 20.0) / rms_t
+    m.g_wind = 2.0e-5 * pow(10.0, 70.0 / 20.0) / rms_w
+    # reset the noise state so that the render starts from the same state as a fresh instance
+    m.rng[0] = 20240607.0
+    for q in 0 to 4 {
+        m.tire_bank.st[q] = 0.0
+    }
+    m.tire_lp[0] = 0.0
+    m.wind_lp[0] = 0.0
+    m.wind_lp[1] = 0.0
+}

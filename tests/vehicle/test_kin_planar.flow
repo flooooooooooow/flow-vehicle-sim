@@ -1,0 +1,194 @@
+import vehicle.vmath { Vec3d, vec, absd }
+import vehicle.numeric { NmDual, nmdVar, nmdConst, nmdAdd, nmdSub, nmdMul, nmdScale, nmdDiv, nmdSin, nmdCos, nmdSqrt, nmdAtan }
+import vehicle.kinematics { KinSpec, KinPose, KinMetrics, kinMakeSpec, kinSolveFromDesign, kinMetricsAt, kinCamber, kinContact }
+
+# Planar front-view test mechanism (topology 2). Coordinates (z, y), left side, x = 0 everywhere.
+# Reference solution written here from circle intersection, independent of the Newton solver.
+
+struct PlOut {
+    camber: NmDual,
+    q: NmDual,
+    wcz: NmDual,
+    lbjz: NmDual,
+    lbjy: NmDual,
+    ubjz: NmDual,
+    ubjy: NmDual
+}
+
+# Lower pivot (plLpZ, plLpY), lower arm length plLl. Upper pivot and length from the arguments.
+function plSolve(phi: NmDual, upZ: f64, upY: f64, lu: f64) -> PlOut {
+    let lpz: f64 = -0.30
+    let lpy: f64 = -0.10
+    let ll: f64 = 0.40
+    let d: f64 = 0.30
+    let lbjz: NmDual = nmdAdd(nmdConst(lpz), nmdScale(nmdCos(phi), -ll))
+    let lbjy: NmDual = nmdAdd(nmdConst(lpy), nmdScale(nmdSin(phi), ll))
+    # Circle A: centre upper pivot, radius lu. Circle B: centre LBJ, radius d. Take the upper intersection.
+    let dx: NmDual = nmdSub(lbjz, nmdConst(upZ))
+    let dy: NmDual = nmdSub(lbjy, nmdConst(upY))
+    let dd: NmDual = nmdSqrt(nmdAdd(nmdMul(dx, dx), nmdMul(dy, dy)))
+    let a: NmDual = nmdDiv(nmdAdd(nmdConst(lu * lu - d * d), nmdMul(dd, dd)), nmdScale(dd, 2.0))
+    let h: NmDual = nmdSqrt(nmdSub(nmdConst(lu * lu), nmdMul(a, a)))
+    let ex: NmDual = nmdDiv(dx, dd)
+    let ey: NmDual = nmdDiv(dy, dd)
+    # Point = A + a e + h perp, perp chosen so the upper ball joint lies above the lower one.
+    let ubjz: NmDual = nmdAdd(nmdAdd(nmdConst(upZ), nmdMul(a, ex)), nmdMul(h, ey))
+    let ubjy: NmDual = nmdSub(nmdAdd(nmdConst(upY), nmdMul(a, ey)), nmdMul(h, ex))
+    # Upright direction t = (UBJ - LBJ) / d, perp = (ty, -tz). Camber (left, top outward = -z).
+    let tz: NmDual = nmdScale(nmdSub(ubjz, lbjz), 1.0 / d)
+    let ty: NmDual = nmdScale(nmdSub(ubjy, lbjy), 1.0 / d)
+    let cam: NmDual = nmdAtan(nmdDiv(nmdScale(tz, -1.0), ty))
+    # Wheel centre local coordinates from the design pose: offset (-0.10 in z, +0.15 in y) from LBJ0.
+    let wz: NmDual = nmdAdd(lbjz, nmdAdd(nmdScale(tz, 0.15), nmdScale(ty, -0.10)))
+    let wy: NmDual = nmdAdd(lbjy, nmdAdd(nmdScale(ty, 0.15), nmdScale(tz, 0.10)))
+    return PlOut { camber: cam, q: nmdSub(wy, nmdConst(0.05)), wcz: wz, lbjz: lbjz, lbjy: lbjy, ubjz: ubjz, ubjy: ubjy }
+}
+
+# Find phi giving wheel centre travel q by bisection on the f64 values.
+function plPhiFor(q: f64, upZ: f64, upY: f64, lu: f64) -> f64 {
+    let mut lo: f64 = -0.6
+    let mut hi: f64 = 0.6
+    for i in 0 to 80 {
+        let mid: f64 = 0.5 * (lo + hi)
+        let o: PlOut = plSolve(nmdConst(mid), upZ, upY, lu)
+        if o.q.v < q {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return 0.5 * (lo + hi)
+}
+
+function plSpec(upZ: f64, upY: f64, ubjZ: f64, ubjY: f64) -> KinSpec {
+    return kinMakeSpec(2, -1.0,
+        vec(0.2, upY, upZ), vec(-0.2, upY, upZ), vec(0.0, ubjY, ubjZ),
+        vec(0.2, -0.10, -0.30), vec(-0.2, -0.10, -0.30), vec(0.0, -0.10, -0.70),
+        vec(0.5, 0.0, 0.0), vec(0.4, 0.0, -0.70), vec(0.0, 0.05, -0.80),
+        0.0, 0.0,
+        vec(0.0, 0.5, -0.6), vec(0.0, 0.0, -0.7),
+        vec(0.0, 0.3, -0.4), vec(0.0, -0.1, -0.6), vec(0.0, -0.1, -0.5),
+        0.0, 0.30, 0.5, 2.6, 0.5, 0.0)
+}
+
+# Intersection of two lines (z, y) given by point and point; returns z, y in out.
+function plIntersect(az: f64, ay: f64, bz: f64, by: f64, cz: f64, cy: f64, dz: f64, dy: f64) -> Vec3d {
+    let s1: f64 = (by - ay) / (bz - az)
+    let s2: f64 = (dy - cy) / (dz - cz)
+    let z: f64 = (cy - ay + s1 * az - s2 * cz) / (s1 - s2)
+    return vec(z, ay + s1 * (z - az), 0.0)
+}
+
+function main() -> i32 {
+    let rad: f64 = 57.29577951308232
+    # 1. Parallelogram: equal parallel arms. Camber change is zero, wheel centre follows the arc of
+    # the lower arm, and the roll centre is at ground level (IC at infinity).
+    let par: KinSpec = plSpec(-0.30, 0.20, -0.70, 0.20)
+    let qs: array<f64, 4> = [-0.10, -0.05, 0.05, 0.10]
+    let mut worstCam: f64 = 0.0
+    let mut worstArc: f64 = 0.0
+    for k in 0 to 4 {
+        let q: f64 = qs[k]
+        let p: KinPose = kinSolveFromDesign(par, q, 0.0)
+        let cam: f64 = kinCamber(par, p) * rad
+        if absd(cam) > worstCam {
+            worstCam = absd(cam)
+        }
+        # Closed form: wc.z = -0.80 - Ll (cos(asin(q / Ll)) - 1).
+        let zRef: f64 = -0.80 - 0.40 * (sqrt(1.0 - q * q / 0.16) - 1.0)
+        if absd(p.wc.z - zRef) > worstArc {
+            worstArc = absd(p.wc.z - zRef)
+        }
+    }
+    let m0: KinMetrics = kinMetricsAt(par, kinSolveFromDesign(par, 0.0, 0.0))
+    println("parallelogram: max |camber| (deg) x1e9, wheel centre arc error (m) x1e12, RC height (mm):")
+    println(worstCam * 1.0e9)
+    println(worstArc * 1.0e12)
+    println(m0.rcHeight * 1000.0)
+    if worstCam > 1.0e-7 or worstArc > 1.0e-10 or absd(m0.rcHeight) > 1.0e-9 {
+        println("FAIL parallelogram")
+        return 1
+    }
+    # 2. Unequal arms: camber against the circle-intersection reference, IC and RC against the line
+    # construction (Milliken and Milliken, 17.1), RC migration against differences of the
+    # construction at +-5 mm.
+    let upZ: f64 = -0.40
+    let upY: f64 = 0.25
+    let lu: f64 = sqrt(0.30 * 0.30 + 0.05 * 0.05)
+    let sp: KinSpec = plSpec(upZ, upY, -0.70, 0.20)
+    let mut camErr: f64 = 0.0
+    for k in 0 to 4 {
+        let q: f64 = qs[k]
+        let p: KinPose = kinSolveFromDesign(sp, q, 0.0)
+        let phi: f64 = plPhiFor(q, upZ, upY, lu)
+        let o: PlOut = plSolve(nmdConst(phi), upZ, upY, lu)
+        let e: f64 = absd(kinCamber(sp, p) * rad - o.camber.v * rad)
+        if e > camErr {
+            camErr = e
+        }
+    }
+    println("unequal arms: camber error vs four-bar reference (deg) x1e9:")
+    println(camErr * 1.0e9)
+    if camErr > 1.0e-6 {
+        println("FAIL four-bar camber")
+        return 2
+    }
+    let ms: KinMetrics = kinMetricsAt(sp, kinSolveFromDesign(sp, 0.0, 0.0))
+    let ic: Vec3d = plIntersect(upZ, upY, -0.70, 0.20, -0.30, -0.10, -0.70, -0.10)
+    # Contact patch at design: (-0.80, 0.05 - 0.30). Line to IC meets z = 0.
+    let cpz: f64 = -0.80
+    let cpy: f64 = -0.25
+    let rcY: f64 = cpy + (ic.y - cpy) * (0.0 - cpz) / (ic.x - cpz)
+    let rcRef: f64 = rcY - cpy
+    println("IC z, y model then construction (m):")
+    println(ms.icFrontZ)
+    println(ic.x)
+    println(ms.icFrontY)
+    println(ic.y)
+    println("RC height model, construction (mm), error (um):")
+    println(ms.rcHeight * 1000.0)
+    println(rcRef * 1000.0)
+    println(absd(ms.rcHeight - rcRef) * 1.0e6)
+    if absd(ms.icFrontZ - ic.x) > 1.0e-6 or absd(ms.icFrontY - ic.y) > 1.0e-6 or absd(ms.rcHeight - rcRef) > 1.0e-6 {
+        println("FAIL instant centre")
+        return 3
+    }
+    # RC migration: construction at q = +-5 mm from the reference solution.
+    let h: f64 = 0.005
+    let pa: f64 = plPhiFor(h, upZ, upY, lu)
+    let pb: f64 = plPhiFor(-h, upZ, upY, lu)
+    let oa: PlOut = plSolve(nmdConst(pa), upZ, upY, lu)
+    let ob: PlOut = plSolve(nmdConst(pb), upZ, upY, lu)
+    let ica: Vec3d = plIntersect(upZ, upY, oa.ubjz.v, oa.ubjy.v, -0.30, -0.10, oa.lbjz.v, oa.lbjy.v)
+    let icb: Vec3d = plIntersect(upZ, upY, ob.ubjz.v, ob.ubjy.v, -0.30, -0.10, ob.lbjz.v, ob.lbjy.v)
+    let tga: f64 = tan(oa.camber.v)
+    let tgb: f64 = tan(ob.camber.v)
+    let cpza: f64 = oa.wcz.v + 0.30 * tga
+    let cpya: f64 = oa.q.v + 0.05 - 0.30
+    let cpzb: f64 = ob.wcz.v + 0.30 * tgb
+    let cpyb: f64 = ob.q.v + 0.05 - 0.30
+    let rca: f64 = (cpya + (ica.y - cpya) * (0.0 - cpza) / (ica.x - cpza)) - cpya
+    let rcb: f64 = (cpyb + (icb.y - cpyb) * (0.0 - cpzb) / (icb.x - cpzb)) - cpyb
+    let migRef: f64 = (rca - rcb) / (oa.q.v - ob.q.v)
+    println("RC migration model, construction (m per m):")
+    println(ms.rcMigration)
+    println(migRef)
+    if absd(ms.rcMigration - migRef) > 2.0e-3 * absd(migRef) + 1.0e-4 {
+        println("FAIL RC migration")
+        return 4
+    }
+    # 3. Dual autodiff: camber gain d camber / d travel of the four-bar from one Dual pass
+    # (seed on the arm angle), against the 3D Newton solver's finite difference value.
+    let phi0: f64 = plPhiFor(0.0, upZ, upY, lu)
+    let od: PlOut = plSolve(nmdVar(phi0), upZ, upY, lu)
+    let gainDual: f64 = od.camber.d / od.q.d * rad
+    println("camber gain deg/m: Dual four-bar, 3D solver finite difference:")
+    println(gainDual)
+    println(ms.camberGain)
+    if absd(gainDual - ms.camberGain) > 1.0e-3 * absd(gainDual) {
+        println("FAIL dual camber gain")
+        return 5
+    }
+    println("PASS kin planar")
+    return 0
+}

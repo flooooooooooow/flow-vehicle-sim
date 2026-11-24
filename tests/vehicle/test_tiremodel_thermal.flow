@@ -1,0 +1,157 @@
+import vehicle.tiremodel { TmParams, TmState, TmInput, TmStepOut, tmPassenger205, tmInit, tmStep, tmEffectiveRadius, tmGasPressure, tmThermalEnergy }
+import vehicle.numeric { nmAlloc, nmSolve }
+import vehicle.vmath { absd }
+
+function check(name: i32, err: f64, band: f64) -> i32 {
+    if err > band {
+        println("FAIL check number, error, band:")
+        println(name)
+        println(err)
+        println(band)
+        return 1
+    }
+    return 0
+}
+
+# Cornering at 25 m/s with a time-varying slip: wheel speed and lateral speed follow sine waves.
+function driveInput(p: TmParams, t: f64) -> TmInput {
+    let vx: f64 = 25.0
+    let re: f64 = tmEffectiveRadius(p, 4500.0, vx / 0.304)
+    let kappa: f64 = 0.04 * sin(2.0 * 3.14159265 * 0.5 * t)
+    let vy: f64 = 25.0 * tan(0.06 * sin(2.0 * 3.14159265 * 0.3 * t + 1.0))
+    return TmInput { omega: vx * (1.0 + kappa) / re, vx: vx, vy: vy, gamma: 0.02, fz: 4500.0 + 500.0 * sin(2.0 * 3.14159265 * 1.1 * t), ambient: 20.0, roadTemperature: 30.0, windSpeed: 25.0 }
+}
+
+# Run T seconds with step dt, returning the state, the integral of (heatIn - heatOut) and the
+# force and temperature at the end.
+struct Run {
+    state: TmState,
+    netHeat: f64,
+    fy: f64,
+    fx: f64
+}
+
+function run(p: TmParams, total: f64, dt: f64) -> Run {
+    let mut s: TmState = tmInit(p, 20.0, 220000.0)
+    let n: i32 = (total / dt + 0.5) as i32
+    let mut net: f64 = 0.0
+    let mut fy: f64 = 0.0
+    let mut fx: f64 = 0.0
+    for k in 0 to n {
+        let t: f64 = dt * (k as f64)
+        let o: TmStepOut = tmStep(p, s, driveInput(p, t), dt)
+        net = net + (o.heatIn - o.heatOut) * dt
+        s = o.state
+        fy = o.fy
+        fx = o.fx
+    }
+    return Run { state: s, netHeat: net, fy: fy, fx: fx }
+}
+
+function main() -> i32 {
+    let p: TmParams = tmPassenger205()
+    let mut bad: i32 = 0
+    # 1. Heat ledger. 60 s of combined slip. The change in stored thermal energy equals the
+    #    time integral of heat in minus heat out.
+    let r: Run = run(p, 60.0, 0.002)
+    let e0: f64 = tmThermalEnergy(p, tmInit(p, 20.0, 220000.0))
+    let e1: f64 = tmThermalEnergy(p, r.state)
+    println("thermal energy gained (J), integral of heat in minus heat out (J):")
+    println(e1 - e0)
+    println(r.netHeat)
+    println("ledger relative error x1e12:")
+    println(absd(e1 - e0 - r.netHeat) / absd(r.netHeat) * 1.0e12)
+    bad = bad + check(1, absd(e1 - e0 - r.netHeat) / absd(r.netHeat), 1.0e-9)
+    println("temperatures after 60 s: surface, carcass, gas (C), pressure (Pa):")
+    println(r.state.surface)
+    println(r.state.carcass)
+    println(r.state.gas)
+    println(r.state.pressure)
+    # Pressure follows the gas law exactly at the gas temperature.
+    let pg: f64 = tmGasPressure(p, r.state, r.state.gas)
+    bad = bad + check(2, absd(pg - r.state.pressure), 1.0e-6)
+    # 2. Steady state against the linear solve. Straight rolling with no slip: constant speed.
+    #    Run to steady state, take the heating powers of the last step, solve the 3 by 3 system of
+    #    the nodal balance and compare the temperatures.
+    let mut s: TmState = tmInit(p, 20.0, 220000.0)
+    let vx: f64 = 27.0
+    let re: f64 = tmEffectiveRadius(p, 4000.0, vx / 0.304)
+    let inp: TmInput = TmInput { omega: vx / re, vx: vx, vy: 0.0, gamma: 0.0, fz: 4000.0, ambient: 20.0, roadTemperature: 20.0, windSpeed: vx }
+    let mut last: TmStepOut = tmStep(p, s, inp, 0.1)
+    for k in 0 to 80000 {
+        last = tmStep(p, s, inp, 0.1)
+        s = last.state
+    }
+    let wind: f64 = pow(vx, 0.8)
+    let ksa: f64 = p.kSurfaceAir0 + p.kSurfaceAir1 * wind
+    let kca: f64 = p.kCarcassAir0 + p.kCarcassAir1 * wind
+    # Unknowns Ts, Tc, Tg. Ambient and road at 20 C, shift to excess temperatures.
+    let a: ptr<f64> = nmAlloc(9)
+    let b: ptr<f64> = nmAlloc(3)
+    a[0] = p.kSurfaceCarcass + p.kSurfaceRoad + ksa
+    a[1] = -p.kSurfaceCarcass
+    a[2] = 0.0
+    a[3] = -p.kSurfaceCarcass
+    a[4] = p.kSurfaceCarcass + p.kCarcassGas + kca
+    a[5] = -p.kCarcassGas
+    a[6] = 0.0
+    a[7] = -p.kCarcassGas
+    a[8] = p.kCarcassGas + p.kGasAir
+    b[0] = p.slipHeatShare * last.slipPower
+    b[1] = last.rollingPower
+    b[2] = 0.0
+    nmSolve(a, b, 3)
+    println("steady state surface, carcass, gas: simulated then closed form (C):")
+    println(s.surface)
+    println(20.0 + b[0])
+    println(s.carcass)
+    println(20.0 + b[1])
+    println(s.gas)
+    println(20.0 + b[2])
+    bad = bad + check(3, absd(s.surface - 20.0 - b[0]), 0.01)
+    bad = bad + check(4, absd(s.carcass - 20.0 - b[1]), 0.01)
+    bad = bad + check(5, absd(s.gas - 20.0 - b[2]), 0.01)
+    println("rolling power at steady state (W):")
+    println(last.rollingPower)
+    # 3. Convergence in dt for the transient and thermal states over 10 s of the drive input.
+    #    The reference uses 0.25 ms. The inputs change inside a step, so the scheme is first order.
+    let ref: Run = run(p, 10.0, 0.00025)
+    let r4: Run = run(p, 10.0, 0.004)
+    let r2: Run = run(p, 10.0, 0.002)
+    let r1: Run = run(p, 10.0, 0.001)
+    let e4: f64 = absd(r4.state.u - ref.state.u) + absd(r4.state.v - ref.state.v)
+    let e2: f64 = absd(r2.state.u - ref.state.u) + absd(r2.state.v - ref.state.v)
+    let e1s: f64 = absd(r1.state.u - ref.state.u) + absd(r1.state.v - ref.state.v)
+    println("deflection state error against the 0.25 ms run at dt = 4, 2, 1 ms (m x1e9):")
+    println(e4 * 1.0e9)
+    println(e2 * 1.0e9)
+    println(e1s * 1.0e9)
+    let t4: f64 = absd(r4.state.surface - ref.state.surface)
+    let t1: f64 = absd(r1.state.surface - ref.state.surface)
+    println("surface temperature error at dt = 4 ms and 1 ms (K x1e9):")
+    println(t4 * 1.0e9)
+    println(t1 * 1.0e9)
+    println("Fy at the end of the run, dt = 4, 1, 0.25 ms (N):")
+    println(r4.fy)
+    println(r1.fy)
+    println(ref.fy)
+    if e2 >= e4 or e1s >= e2 {
+        println("FAIL deflection error does not fall with dt")
+        bad = bad + 1
+    }
+    bad = bad + check(6, absd(r1.fy - ref.fy) / absd(ref.fy), 0.01)
+    bad = bad + check(7, e1s, 1.0e-4)
+    # 4. Determinism.
+    let again: Run = run(p, 10.0, 0.002)
+    if again.state.surface != r2.state.surface or again.fy != r2.fy {
+        println("FAIL runs differ")
+        bad = bad + 1
+    }
+    if bad > 0 {
+        println("FAIL tiremodel thermal checks failed:")
+        println(bad)
+        return 1
+    }
+    println("PASS tiremodel thermal")
+    return 0
+}

@@ -1,0 +1,164 @@
+# Writes the data behind the aerodynamics figures to examples/aero/data/aero_fig_*.csv.
+# examples/aero/plot_figures.py turns them into PNG files under docs/media.
+# Run from the repository root:  flow run examples/aero/aero_figdata.flow
+import aero.aero_solvers { aero_pi, aero_f64s, aero_csv_open, aero_csv_text, aero_csv_num, aero_csv_close, aero_line, aero_num, aero_abs, AeroLoads, AeroLattice, aero_lat_new, aero_lat_add_trapezoid, aero_lat_add_ellipse, aero_lat_pose, aero_lat_solve, aero_lat_loads, AeroMesh, aero_mesh_new, aero_mesh_finalize, aero_mesh_pose, aero_pan_solve, aero_pan_loads, aero_mesh_sphere, aero_mesh_cylinder, aero_mesh_wing, aero_llt, aero_wieselsberger, aero_elliptic_ground_ratio }
+import aero.aero_vehicle { AeroState, AeroForce, aero_forces }
+
+function row(f: ptr<void>, a: f64, b: f64, c: f64, d: f64, e: f64) -> void {
+    aero_csv_num(f, a)
+    aero_csv_text(f, ",")
+    aero_csv_num(f, b)
+    aero_csv_text(f, ",")
+    aero_csv_num(f, c)
+    aero_csv_text(f, ",")
+    aero_csv_num(f, d)
+    aero_csv_text(f, ",")
+    aero_csv_num(f, e)
+    aero_csv_text(f, "\n")
+}
+
+function rect_loads(ar: f64, alpha: f64, nc: i32, ns: i32, ground: i32, h: f64) -> AeroLoads {
+    let l: AeroLattice = aero_lat_new(nc * ns + 4, 2)
+    aero_lat_add_trapezoid(l, ar, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.4, 0.0, h, nc, ns)
+    aero_lat_pose(l, 0.25, 0.0, h, 0.0, alpha, 0.0, 0.0, 0.0, 0.0)
+    aero_lat_solve(l, ground)
+    return aero_lat_loads(l, ground, 1.225, 30.0, ar, 1.0, 0.25, 0.0, h)
+}
+
+function ell_loads(ar: f64, alpha: f64, h: f64, ground: i32) -> AeroLoads {
+    let l: AeroLattice = aero_lat_new(8 * 60 + 4, 2)
+    let c0: f64 = 4.0 / (aero_pi() * ar)
+    aero_lat_add_ellipse(l, 1.0, c0, 0.0, 0.0, h, 8, 60)
+    aero_lat_pose(l, 0.25 * c0, 0.0, h, 0.0, alpha, 0.0, 0.0, 0.0, 0.0)
+    aero_lat_solve(l, ground)
+    return aero_lat_loads(l, ground, 1.225, 30.0, 0.25 * aero_pi() * c0, 1.0, 0.0, 0.0, 0.0)
+}
+
+function wing_mesh(ar: f64, alpha: f64, t: f64, cm: f64, h: f64, nsec: i32, nhalf: i32) -> AeroMesh {
+    let n: i32 = nsec * (2 * nhalf) + 2 * (2 * nhalf) + 8
+    let m: AeroMesh = aero_mesh_new(n * 2, n, nsec + 2)
+    aero_mesh_wing(m, ar, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, t, cm, 0.4, 0.0, h, nsec, nhalf, 60.0)
+    aero_mesh_pose(m, 0.25, 0.0, h, 0.0, alpha, 0.0, 0.0, 0.0, 0.0)
+    aero_mesh_finalize(m)
+    return m
+}
+
+function main() -> i32 {
+    # lift curve and drag polar
+    let f: ptr<void> = aero_csv_open("examples/aero/data/aero_fig_liftcurve.csv")
+    aero_csv_text(f, "alpha_deg,ar,cl_vlm,cl_llt,cdi_vlm_trefftz\n")
+    let ars: ptr<f64> = aero_f64s(3)
+    ars[0] = 4.0
+    ars[1] = 8.0
+    ars[2] = 12.0
+    for k in 0 to 3 {
+        for i in 0 to 9 {
+            let a: f64 = (-4.0 + 2.0 * (i as f64)) * aero_pi() / 180.0
+            let r: AeroLoads = rect_loads(ars[k], a, 8, 40, 0, 50.0)
+            let t = aero_llt(ars[k], 1.0, 1.0, a, 0.0, 40)
+            row(f, a * 180.0 / aero_pi(), ars[k], r.cl, t.cl, r.cdi)
+        }
+    }
+    aero_csv_close(f)
+    let g: ptr<void> = aero_csv_open("examples/aero/data/aero_fig_polar.csv")
+    aero_csv_text(g, "cl,cdi_rect_vlm,cdi_rect_theory,cdi_ellipse_vlm,cdi_ellipse_theory\n")
+    for i in 0 to 9 {
+        let a: f64 = (0.5 * (i as f64)) * aero_pi() / 180.0
+        let r: AeroLoads = rect_loads(8.0, a, 8, 40, 0, 50.0)
+        let t = aero_llt(8.0, 1.0, 1.0, a, 0.0, 40)
+        let e: AeroLoads = ell_loads(8.0, a, 50.0, 0)
+        row(g, r.cl, r.cdi, r.cl * r.cl / (aero_pi() * t.e * 8.0), e.cdi, e.cl * e.cl / (aero_pi() * 8.0))
+    }
+    aero_csv_close(g)
+    # ground effect
+    let h: ptr<void> = aero_csv_open("examples/aero/data/aero_fig_ground.csv")
+    aero_csv_text(h, "h_over_b,cdi_ratio_vlm,cdi_ratio_quadrature,wieselsberger,cl_gain_vlm\n")
+    let fr: AeroLoads = ell_loads(6.0, 5.0 * aero_pi() / 180.0, 50.0, 0)
+    let k0: f64 = fr.cdi / (fr.cl * fr.cl)
+    for i in 0 to 12 {
+        let hb: f64 = 0.06 + 0.04 * (i as f64)
+        let g2: AeroLoads = ell_loads(6.0, 5.0 * aero_pi() / 180.0, hb, 1)
+        row(h, hb, (g2.cdi / (g2.cl * g2.cl)) / k0, aero_elliptic_ground_ratio(hb, 2000), aero_wieselsberger(hb, 1.0), g2.cl / fr.cl)
+    }
+    aero_csv_close(h)
+    # inverted wing downforce against height (panel method)
+    let w: ptr<void> = aero_csv_open("examples/aero/data/aero_fig_invwing.csv")
+    aero_csv_text(w, "h_over_c,downforce_cl,cdi,a,b\n")
+    for i in 0 to 9 {
+        let hc: f64 = 0.1 + 0.2 * (i as f64)
+        let m: AeroMesh = wing_mesh(4.0, -3.0 * aero_pi() / 180.0, 0.12, -0.04, hc + 0.5, 16, 10)
+        aero_pan_solve(m, 1)
+        let l: AeroLoads = aero_pan_loads(m, 1, 1.225, 30.0, 4.0, 1.0, 0.25, 0.0, hc + 0.5)
+        row(w, hc, -l.cl, l.cdi, 0.0, 0.0)
+    }
+    aero_csv_close(w)
+    # Cp distributions
+    let s: ptr<void> = aero_csv_open("examples/aero/data/aero_fig_cp_sphere.csv")
+    aero_csv_text(s, "cos_theta,cp_panel,cp_exact,y,z\n")
+    let sm: AeroMesh = aero_mesh_new(2100, 2100, 1)
+    aero_mesh_sphere(sm, 0.0, 0.0, 0.0, 1.0, 32, 64)
+    aero_mesh_finalize(sm)
+    aero_pan_solve(sm, 0)
+    for p in 0 to sm.cnt[1] {
+        if aero_abs(sm.pc[3 * p + 1]) < 0.1 {
+            let rr: f64 = sqrt(sm.pc[3 * p] * sm.pc[3 * p] + sm.pc[3 * p + 1] * sm.pc[3 * p + 1] + sm.pc[3 * p + 2] * sm.pc[3 * p + 2])
+            let c: f64 = sm.pc[3 * p] / rr
+            row(s, c, sm.cp[p], 1.0 - 2.25 * (1.0 - c * c), sm.pc[3 * p + 1], sm.pc[3 * p + 2])
+        }
+    }
+    aero_csv_close(s)
+    let cy: ptr<void> = aero_csv_open("examples/aero/data/aero_fig_cp_cylinder.csv")
+    aero_csv_text(cy, "angle_deg,cp_panel,cp_exact,a,b\n")
+    let cm: AeroMesh = aero_mesh_new(2600, 2600, 1)
+    aero_mesh_cylinder(cm, 0.0, 0.0, 0.0, 1.0, 32.0, 36, 48)
+    aero_mesh_finalize(cm)
+    aero_pan_solve(cm, 0)
+    for p in 0 to cm.cnt[1] {
+        if aero_abs(cm.pc[3 * p + 1]) < 0.5 and aero_abs(cm.pn[3 * p + 1]) < 0.01 {
+            let x: f64 = cm.pc[3 * p]
+            let z: f64 = cm.pc[3 * p + 2]
+            let ang: f64 = atan2(z, -x) * 180.0 / aero_pi()
+            row(cy, ang, cm.cp[p], 1.0 - 4.0 * (z * z) / (x * x + z * z), 0.0, 0.0)
+        }
+    }
+    aero_csv_close(cy)
+    let wc: ptr<void> = aero_csv_open("examples/aero/data/aero_fig_cp_wing.csv")
+    aero_csv_text(wc, "x_over_c,cp,upper,a,b\n")
+    let wm: AeroMesh = wing_mesh(6.0, 5.0 * aero_pi() / 180.0, 0.12, 0.0, 50.0, 24, 12)
+    aero_pan_solve(wm, 0)
+    for p in 0 to wm.cnt[1] {
+        if aero_abs(wm.pc[3 * p + 1]) < 0.13 and aero_abs(wm.pn[3 * p + 1]) < 0.3 {
+            let up: f64 = if wm.pn[3 * p + 2] > 0.0 { 1.0 } else { 0.0 }
+            row(wc, wm.pc[3 * p] - 0.0, wm.cp[p], up, 0.0, 0.0)
+        }
+    }
+    aero_csv_close(wc)
+    # vehicle tables
+    let v: ptr<void> = aero_csv_open("examples/aero/data/aero_fig_vehicle.csv")
+    aero_csv_text(v, "car,h_m,cda_m2,cla_m2,balance_front\n")
+    for car in 0 to 3 {
+        let h0: f64 = if car == 0 { 0.12 } else { if car == 1 { 0.11 } else { 0.05 } }
+        for i in 0 to 9 {
+            let hh: f64 = h0 * (0.75 + 0.0625 * (i as f64))
+            let st: AeroState = AeroState { speed: 40.0, yaw: 0.0, rho: 1.225, h_front: hh, h_rear: hh, roll: 0.0 }
+            let af: AeroForce = aero_forces(car, st, 0.0, 0.0, 0.0)
+            row(v, car as f64, hh, af.cda, af.cla, af.balance_front)
+        }
+    }
+    aero_csv_close(v)
+    let y: ptr<void> = aero_csv_open("examples/aero/data/aero_fig_yaw.csv")
+    aero_csv_text(y, "car,yaw_deg,cya_m2,cda_m2,mz_over_q\n")
+    for car in 0 to 3 {
+        let h0: f64 = if car == 0 { 0.12 } else { if car == 1 { 0.11 } else { 0.05 } }
+        let ymax: f64 = if car == 2 { 0.15 } else { 0.25 }
+        for i in 0 to 11 {
+            let yw: f64 = -ymax + 2.0 * ymax * (i as f64) / 10.0
+            let st: AeroState = AeroState { speed: 40.0, yaw: yw, rho: 1.225, h_front: h0, h_rear: h0, roll: 0.0 }
+            let af: AeroForce = aero_forces(car, st, 0.0, 0.0, 0.0)
+            row(y, car as f64, yw * 180.0 / aero_pi(), af.cya, af.cda, af.mz / (0.5 * 1.225 * 1600.0))
+        }
+    }
+    aero_csv_close(y)
+    aero_line("figure data written")
+    return 0
+}

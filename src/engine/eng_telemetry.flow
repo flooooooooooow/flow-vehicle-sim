@@ -1,0 +1,83 @@
+# @module engine.eng_telemetry
+# CSV telemetry: crank-angle resolved channels for one cycle, and per-cycle summary rows.
+#
+# Crank-angle file columns: theta_deg (reference crank angle, 0 at firing TDC of cylinder 1),
+# vol_cm3, p_bar, t_unburned_K, t_burned_K, t_mean_K (cylinder 1), xb (mass fraction burned),
+# hrr_J_per_deg (apparent heat release rate from the burned mass), lift_i_mm, lift_e_mm,
+# torque_gas_Nm (all cylinders), torque_net_Nm, rpm, p_im_bar, p_em_bar, spark_deg.
+
+import engine.eng_util { eng_open, eng_close, eng_rads_to_rpm }
+import engine.eng_thermo { eng_lhv }
+import engine.eng_engine { EngSys, EngCycle, eng_step, eng_finish_cycle }
+import engine.eng_cyl { EngCyl, eng_eta_c }
+import engine.eng_geom { eng_vol, eng_cyl_angle }
+import engine.eng_valve { eng_lift_i, eng_lift_e }
+
+extern {
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fprintf(f: ptr<void>, fmt: string, ...) -> i32
+    function fclose(f: ptr<void>) -> i32
+}
+
+# Run one cycle from the current state (the engine must be at the start of a cycle, as it is
+# after eng_run_steady) and write one row every stride steps. The cycle is finished.
+export function eng_log_crank(s: ptr<EngSys>, path: string, stride: i32) -> bool {
+    let f: ptr<void> = fopen(path, "wb")
+    if f == null {
+        return false
+    }
+    fprintf(f, "theta_deg,vol_cm3,p_bar,t_unburned_K,t_burned_K,t_mean_K,xb,hrr_J_per_deg,lift_i_mm,lift_e_mm,torque_gas_Nm,torque_net_Nm,rpm,p_im_bar,p_em_bar,spark_deg\n")
+    let n: i32 = (720.0 / s.pr.dtheta + 0.5) as i32
+    let e: ptr<EngCyl> = s.cyl
+    let lhv: f64 = eng_lhv(s.th)
+    let q_per_kg: f64 = s.fl.fr.yf * lhv * eng_eta_c(s.pr, s.phi)
+    for i in 0 to n {
+        let th_ref: f64 = s.theta
+        let mb0: f64 = e.mbd.v
+        let mode0: i32 = e.mode
+        eng_step(s)
+        let th_c: f64 = eng_cyl_angle(s.g, 0, th_ref + s.pr.dtheta)
+        if i % stride == 0 {
+            let v: f64 = eng_vol(s.g, th_c)
+            let mut tu: f64 = e.T
+            let mut tb: f64 = e.T
+            let mut tm: f64 = e.T
+            let mut xb: f64 = 0.0
+            let mut hrr: f64 = 0.0
+            if e.mode == 1 {
+                tu = e.tud.v
+                tb = e.tbd.v
+                xb = e.mbd.v / e.mtot
+                tm = (e.tud.v * (e.mtot - e.mbd.v) + e.tbd.v * e.mbd.v) / e.mtot
+                if mode0 == 1 {
+                    hrr = (e.mbd.v - mb0) * e.yfu * q_per_kg / s.pr.dtheta
+                }
+                if e.mtot - e.mbd.v < 1.0e-9 * e.mtot {
+                    tu = e.tbd.v
+                }
+            }
+            fprintf(f, "%.3f,%.4f,%.5f,%.2f,%.2f,%.2f,%.6f,%.5f,%.4f,%.4f,%.4f,%.4f,%.2f,%.5f,%.5f,%.3f\n", th_ref + s.pr.dtheta, v * 1.0e6, e.p / 1.0e5, tu, tb, tm, xb, hrr, eng_lift_i(s.pr, th_c) * 1000.0, eng_lift_e(s.pr, th_c) * 1000.0, s.tgas_inst, s.tnet_inst, eng_rads_to_rpm(s.omega), s.pim.p / 1.0e5, s.pex.p / 1.0e5, s.adv)
+        }
+    }
+    eng_finish_cycle(s)
+    fclose(f)
+    return true
+}
+
+# Mass per cycle (kg, all cylinders) as g per brake kWh; zero when the brake work is not positive.
+export function eng_per_kwh(c: EngCycle, kg: f64) -> f64 {
+    let wb: f64 = c.bmep * 0.0 + c.torque * 4.0 * 3.141592653589793
+    if wb <= 0.0 {
+        return 0.0
+    }
+    return kg * 1000.0 / (wb / 3.6e6)
+}
+
+# Header and row writers for per-cycle channels.
+export function eng_cycle_header(f: ptr<void>) -> void {
+    fprintf(f, "rpm,throttle,spark_deg,lambda,imep_g_bar,imep_n_bar,pmep_bar,fmep_bar,amep_bar,bmep_bar,torque_ind_Nm,torque_Nm,power_kW,ve,ve_trapped,residual_fraction,m_air_g,m_fuel_mg,bsfc_gpkWh,eta_ind,eta_brake,t_exh_K,p_im_bar,p_em_bar,p_max_bar,t_max_K,knock_integral,q_ht_J,energy_closure,nox_g_per_kWh_brake,co_equilibrium_x,hc_g_per_kWh_brake\n")
+}
+
+export function eng_cycle_row(f: ptr<void>, c: EngCycle) -> void {
+    fprintf(f, "%.2f,%.4f,%.3f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.4f,%.4f,%.4f,%.5f,%.5f,%.5f,%.5f,%.5f,%.3f,%.5f,%.5f,%.2f,%.5f,%.5f,%.4f,%.2f,%.4f,%.3f,%.3e,%.4f,%.5f,%.4f\n", c.rpm, c.throttle, c.spark, c.lambda, c.imep_g / 1.0e5, c.imep_n / 1.0e5, c.pmep / 1.0e5, c.fmep / 1.0e5, c.amep / 1.0e5, c.bmep / 1.0e5, c.torque_ind, c.torque, c.power / 1000.0, c.ve, c.ve_trap, c.x_res, c.m_air * 1000.0, c.m_fuel * 1.0e6, c.bsfc, c.eta_ind, c.eta_brake, c.t_exh, c.p_im / 1.0e5, c.p_em / 1.0e5, c.p_max / 1.0e5, c.t_max, c.knock, c.q_ht, c.e_close, eng_per_kwh(c, c.nox), c.co_x, eng_per_kwh(c, c.hc))
+}

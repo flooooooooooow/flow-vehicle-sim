@@ -1,0 +1,121 @@
+import vehicle.drivetrain { DtrParams, DtrState, DtrOut, dtrCombustionSaloon, dtrInit, dtrGearRatio, dtrWithEfficiency }
+import vehicle.drivetrainrig { DtrRig, DtrWheels, DtrRigOut, dtrRigStepTorque, dtrRigStep, dtrRigCar }
+import vehicle.torquemap { TqOut }
+import vehicle.vmath { absd }
+
+# 1. Static transfer. A heavy bench (wheel inertia 1e4 kg m^2 each) so the wheel acceleration is
+# negligible. With the clutch locked and a constant engine torque Te the sum of the rear wheel
+# torques is Te R eg ed, the product of the ratio and the two efficiencies. Averaged over 0.5 s to
+# remove the shaft vibration.
+function transfer(gear: i32) -> f64 {
+    let p: DtrParams = dtrCombustionSaloon()
+    let r: f64 = dtrGearRatio(p, gear)
+    let speed: f64 = 330.0 * 0.315 / r
+    let g: DtrRig = DtrRig { wheelInertia: 1.0e4, rollTorque: 0.0, linearLoad: 0.0, quadLoad: 0.0 }
+    let s0: DtrState = dtrInit(p, gear, speed, 0.315, 0.9)
+    let te: f64 = 150.0
+    # Start from the static wind-up of each rear half-shaft so no shuffle transient is excited.
+    let th: f64 = 0.5 * te * r * p.gearEfficiency * 0.97 / p.shaftStiffness
+    let mut s: DtrState = DtrState {
+        engineSpeed: s0.engineSpeed, motor: s0.motor, gear: s0.gear, pendingGear: s0.pendingGear, shiftTimer: 0.0,
+        locked: s0.locked, engage: s0.engage, lockEvents: 0, gearSign: 1.0, frontSign: 1.0, rearSign: 1.0,
+        wf: s0.wf, df: 0.0, wr: s0.wr, dr: 0.0, th0: 0.0, th1: 0.0, th2: th, th3: th,
+        battery: s0.battery, batteryTemperature: s0.batteryTemperature, fuelKg: 0.0
+    }
+    let wp: f64 = speed / 0.315
+    let mut w: DtrWheels = DtrWheels { w0: wp, w1: wp, w2: wp, w3: wp }
+    let tq: TqOut = TqOut { torque: te, grossTorque: te, frictionTorque: 0.0, inertia: 0.18, fuelRate: 0.0, fuelPower: 0.0, frictionPower: 0.0 }
+    let dt: f64 = 0.001
+    let mut sum: f64 = 0.0
+    let mut n: i32 = 0
+    for i in 0 to 1500 {
+        let o: DtrRigOut = dtrRigStepTorque(p, g, s, w, tq, 0.0, gear, dt)
+        s = o.out.state
+        w = o.wheels
+        if i >= 1000 {
+            sum = sum + o.out.t2 + o.out.t3
+            n = n + 1
+        }
+    }
+    let measured: f64 = sum / (n as f64)
+    let expected: f64 = te * r * p.gearEfficiency * 0.97
+    let err: f64 = 100.0 * (measured - expected) / expected
+    println("gear, wheel torque N m, Te R eg ed, error %:")
+    println(gear)
+    println(measured)
+    println(expected)
+    println(err)
+    return err
+}
+
+function main() -> i32 {
+    let mut worst: f64 = 0.0
+    for gear in 1 to 7 {
+        let e: f64 = transfer(gear)
+        if absd(e) > absd(worst) {
+            worst = e
+        }
+    }
+    println("worst transfer error %:")
+    println(worst)
+    if absd(worst) > 0.5 {
+        println("FAIL gear transfer")
+        return 1
+    }
+    # 2. Shift sequence on a car-sized bench at full throttle, automatic gears and clutch.
+    let p: DtrParams = dtrCombustionSaloon()
+    let g: DtrRig = dtrRigCar(1.2, 1500.0, 0.315)
+    let mut s: DtrState = dtrInit(p, 1, 0.0, 0.315, 0.9)
+    let mut w: DtrWheels = DtrWheels { w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
+    let dt: f64 = 0.001
+    let mut lastGear: i32 = 1
+    let mut shiftStart: f64 = 0.0
+    let mut shifts: i32 = 0
+    let mut worstDur: f64 = 0.0
+    let mut rpmAtShift: f64 = 0.0
+    let mut worstRpm: f64 = 0.0
+    let mut sequenceOk: bool = true
+    let mut prevRpm: f64 = 0.0
+    let mut fromGear: i32 = 1
+    for i in 0 to 20000 {
+        let t: f64 = (i as f64) * dt
+        let o: DtrRigOut = dtrRigStep(p, g, s, w, 1.0, -1.0, -1, 0.0, 0.0, dt)
+        s = o.out.state
+        w = o.wheels
+        if o.out.gear != lastGear {
+            if o.out.gear == 0 {
+                shiftStart = t
+                rpmAtShift = prevRpm
+                fromGear = lastGear
+            } else {
+                let dur: f64 = t - shiftStart
+                let e: f64 = absd(dur - p.shiftTime)
+                if e > worstDur {
+                    worstDur = e
+                }
+                let re: f64 = absd(rpmAtShift - p.upshiftRpm) / p.upshiftRpm
+                if re > worstRpm {
+                    worstRpm = re
+                }
+                if o.out.gear != fromGear + 1 {
+                    sequenceOk = false
+                }
+                shifts = shifts + 1
+            }
+            lastGear = o.out.gear
+        }
+        prevRpm = o.out.rpm
+    }
+    println("shifts in 20 s, worst shift-time error (s), worst shift rpm error:")
+    println(shifts)
+    println(worstDur)
+    println(worstRpm)
+    println("final gear:")
+    println(lastGear)
+    if shifts < 4 or worstDur > 0.0025 or worstRpm > 0.03 or not sequenceOk {
+        println("FAIL shift sequence")
+        return 2
+    }
+    println("PASS dtr gearbox")
+    return 0
+}

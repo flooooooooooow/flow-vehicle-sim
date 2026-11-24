@@ -1,0 +1,98 @@
+import vehicle.metrics.performance { PrfBrake, PrfBrakeReference, prfBrake, prfBrakeReference, prfBestPedal }
+import vehicle.brakesys { BksState }
+import vehicle.hifipreset { hpSaloon, hpAtRest }
+import vehicle.hifi { HvParams }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.vmath { absd }
+
+function main() -> i32 {
+    let p: HvParams = hpSaloon(dtrCombustionSaloon(), false)
+    let b0: BksState = hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1).brakes
+    let mut worst: f64 = -100.0
+    let mut best: f64 = 100.0
+    println("speed km/h, ABS distance m, closed form m, error %, mean decel, reference decel:")
+    for i in 0 to 5 {
+        let kmh: f64 = if i == 0 { 50.0 } else { if i == 1 { 80.0 } else { if i == 2 { 100.0 } else { if i == 3 { 130.0 } else { 160.0 } } } }
+        let v: f64 = kmh / 3.6
+        let r: PrfBrake = prfBrake(p, v, 1.0, 1, b0, 0.001)
+        let q: PrfBrakeReference = prfBrakeReference(p, v)
+        let e: f64 = (r.distance / q.distance - 1.0) * 100.0
+        println(kmh) println(r.distance) println(q.distance) println(e) println(r.meanDecel) println(q.decel)
+        if e > worst {
+            worst = e
+        }
+        if e < best {
+            best = e
+        }
+        if r.maxLock > 0.6 {
+            println("FAIL wheel lock with ABS")
+            return 1
+        }
+    }
+    println("ABS error range % (lowest, highest):")
+    println(best)
+    println(worst)
+    # The tire-limited closed form is a bound: the simulation may not beat it by more than 2 percent and
+    # ABS may not lose more than 25 percent to it.
+    if best < -2.0 {
+        println("FAIL simulation beats the tire-limited closed form")
+        return 2
+    }
+    if worst > 25.0 {
+        println("FAIL ABS stops more than 25 percent beyond the closed form")
+        return 3
+    }
+    # No ABS: the best constant pedal against ABS, and a locked-wheel stop.
+    let v100: f64 = 100.0 / 3.6
+    let pedal: f64 = prfBestPedal(p, v100, 0.001)
+    let nb: PrfBrake = prfBrake(p, v100, pedal, 0, b0, 0.001)
+    let ab: PrfBrake = prfBrake(p, v100, 1.0, 1, b0, 0.001)
+    let lk: PrfBrake = prfBrake(p, v100, 1.0, 0, b0, 0.001)
+    println("100 km/h: best constant pedal, its distance, ABS distance, full pedal without ABS distance, max slip magnitude of that stop:")
+    println(pedal) println(nb.distance) println(ab.distance) println(lk.distance) println(lk.maxLock)
+    if ab.distance > lk.distance {
+        println("FAIL ABS should beat the locked stop")
+        return 4
+    }
+    if lk.maxLock < 0.9 {
+        println("FAIL full pedal without ABS should lock a wheel")
+        return 5
+    }
+    # Fade: twelve consecutive stops from 100 km/h at a constant pedal of 0.4 without ABS (below the lock-up pedal of warm pads: the best pedal found on
+    # cold pads locks the warm brakes of later stops, and a locked wheel dumps its energy into the tire) with no cooling time between them. With ABS the same series gives equal
+    # distances to within 1 percent because the brakes have more torque than the tires can use even when faded.
+    # The first six give the temperature after six stops. The pad friction starts to fall at 350 C, so the later stops show fade.
+    let mut brakes: BksState = b0
+    let mut first: f64 = 0.0
+    let mut last: f64 = 0.0
+    let mut tPeak: f64 = 0.0
+    println("stop, distance m, hottest disc C:")
+    let mut sixth: f64 = 0.0
+    let mut tSix: f64 = 0.0
+    for k in 0 to 12 {
+        let r: PrfBrake = prfBrake(p, v100, 0.4, 0, brakes, 0.001)
+        brakes = r.brakes
+        println(k + 1) println(r.distance) println(r.peakDisc)
+        if k == 0 {
+            first = r.distance
+        }
+        last = r.distance
+        tPeak = r.peakDisc
+        if k == 5 {
+            sixth = r.distance
+            tSix = r.peakDisc
+        }
+    }
+    println("sixth stop distance and hottest disc, twelfth distance, ratio twelfth over first, final disc temperature:")
+    println(sixth) println(tSix) println(last) println(last / first) println(tPeak)
+    if tPeak < 150.0 {
+        println("FAIL discs did not heat")
+        return 6
+    }
+    if last < first * 1.02 {
+        println("FAIL twelve stops should show fade")
+        return 7
+    }
+    println("PASS prf_brake")
+    return 0
+}

@@ -1,0 +1,75 @@
+import vehicle.metrics.handling { HndRamp, HndCircle, HndGains, hndRamp, hndCircleAnalysis, hndSteadyGains }
+import vehicle.metrics.linear { LinBicycle, linBicycle, linYawGain, linSideslipGain }
+import vehicle.hifipreset { hpSaloon }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.roadsurface { rsfFlat }
+import vehicle.vmath { absd }
+
+function main() -> i32 {
+    let p = hpSaloon(dtrCombustionSaloon(), false)
+    let m: LinBicycle = linBicycle(p, 20.0)
+    let r: HndRamp = hndRamp(p, rsfFlat(), 50.0, 8.0, 0.15, 14.5, 0.001)
+    let c: HndCircle = hndCircleAnalysis(p, r, m.k)
+    println("understeer gradient deg/g: model (circle fit), bicycle with autodiff stiffness, difference:")
+    println(c.kFitDegPerG)
+    println(c.kBicycleDegPerG)
+    println(c.kFitDegPerG - c.kBicycleDegPerG)
+    println("roll gradient deg/g: model, closed form, error %:")
+    println(c.rollFitDegPerG)
+    println(c.rollClosedDegPerG)
+    println(100.0 * (c.rollFitDegPerG - c.rollClosedDegPerG) / c.rollClosedDegPerG)
+    println("front LLTD: model, closed form:")
+    println(c.lltdFit)
+    println(c.lltdClosed)
+    println("sideslip slope deg/g, characteristic speed m/s, run end reason:")
+    println(c.sideslipSlopeDegPerG)
+    println(c.characteristicSpeed)
+    println(c.reason)
+    if c.reason != 0 {
+        println("FAIL ramp did not complete")
+        return 1
+    }
+    if c.kFitDegPerG < 0.0 or absd(c.kFitDegPerG - c.kBicycleDegPerG) > 0.6 {
+        println("FAIL understeer gradient")
+        return 2
+    }
+    if absd(c.rollFitDegPerG - c.rollClosedDegPerG) > 0.15 * c.rollClosedDegPerG {
+        println("FAIL roll gradient")
+        return 3
+    }
+    if absd(c.lltdFit - c.lltdClosed) > 0.04 {
+        println("FAIL LLTD")
+        return 4
+    }
+    # Steady gains at 15, 25, 35 m/s.
+    let mut worstYaw: f64 = 0.0
+    let mut worstBeta: f64 = 0.0
+    for k in 0 to 3 {
+        let v: f64 = 15.0 + 10.0 * (k as f64)
+        let g: HndGains = hndSteadyGains(p, v, 1.5)
+        let yr: f64 = linYawGain(m, v)
+        let br: f64 = linSideslipGain(m, v)
+        let ey: f64 = absd(g.yawGain - yr) / yr
+        println(v)
+        println(g.yawGain)
+        println(yr)
+        println(g.sideslipGain)
+        println(br)
+        if ey > worstYaw {
+            worstYaw = ey
+        }
+        let eb: f64 = absd(g.sideslipGain - br) / (absd(br) + 0.25)
+        if eb > worstBeta {
+            worstBeta = eb
+        }
+    }
+    println("worst yaw gain relative error, worst sideslip gain error scaled by |ref| + 0.25:")
+    println(worstYaw)
+    println(worstBeta)
+    if worstYaw > 0.10 or worstBeta > 0.25 {
+        println("FAIL steady gains")
+        return 5
+    }
+    println("PASS hnd_circle")
+    return 0
+}

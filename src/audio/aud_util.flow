@@ -1,0 +1,240 @@
+# @module audio.aud_util
+# Scalar helpers, allocation, a deterministic noise generator, a table lookup and a 16 bit WAV
+# writer for the audio model. Every name carries the aud_ or Aud prefix because all Flow modules
+# share one C namespace (docs/compiler-notes.md, section 1).
+# Allocation happens only in prepare functions. Nothing here allocates in a render path.
+
+extern {
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fprintf(f: ptr<void>, fmt: string, ...) -> i32
+    function printf(fmt: string, ...) -> i32
+    function fclose(f: ptr<void>) -> i32
+    function fwrite(p: ptr<void>, size: i64, n: i64, f: ptr<void>) -> i64
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+    function clock() -> i64
+}
+
+export const AUD_PI: f64 = 3.141592653589793
+export const AUD_TWO_PI: f64 = 6.283185307179586
+
+export function aud_min(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+export function aud_max(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+export function aud_abs(a: f64) -> f64 {
+    if a < 0.0 {
+        return 0.0 - a
+    }
+    return a
+}
+
+export function aud_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+export function aud_mini(a: i32, b: i32) -> i32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+export function aud_maxi(a: i32, b: i32) -> i32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+export function aud_alloc(n: i32) -> ptr<f64> {
+    return calloc(n as i64, 8) as ptr<f64>
+}
+
+export function aud_alloc_i(n: i32) -> ptr<i32> {
+    return calloc(n as i64, 4) as ptr<i32>
+}
+
+export function aud_clock() -> f64 {
+    return (clock() as f64) / 1000000.0
+}
+
+# Wrap x into [0, period).
+export function aud_wrap(x: f64, period: f64) -> f64 {
+    let mut y: f64 = x
+    if y >= period or y < 0.0 {
+        y = y - period * floor(y / period)
+    }
+    if y >= period {
+        y = 0.0
+    }
+    return y
+}
+
+# Smoothing coefficient of a one-pole smoother with time constant tau seconds at rate fs.
+export function aud_smooth_coef(tau: f64, fs: f64) -> f64 {
+    return 1.0 - exp(-1.0 / (tau * fs))
+}
+
+# Denormal and non-finite guard used on recursive states. Returns 0 for values below 1e-30 in
+# magnitude and for NaN or infinity.
+export function aud_flush(x: f64) -> f64 {
+    if x != x {
+        return 0.0
+    }
+    if x > 1.0e30 or x < -1.0e30 {
+        return 0.0
+    }
+    if x < 1.0e-30 and x > -1.0e-30 {
+        return 0.0
+    }
+    return x
+}
+
+# ---- deterministic noise: Park-Miller minimal standard generator, state in a one element array.
+# x <- 16807 x mod (2^31 - 1), computed exactly in f64 (the product stays below 2^53).
+export function aud_rng_new(seed: i32) -> ptr<f64> {
+    let s: ptr<f64> = aud_alloc(1)
+    s[0] = (seed as f64)
+    if seed <= 0 {
+        s[0] = 1234567.0
+    }
+    return s
+}
+
+# White noise in [-1, 1).
+export function aud_rng_next(s: ptr<f64>) -> f64 {
+    let m: f64 = 2147483647.0
+    let x: f64 = s[0] * 16807.0
+    let y: f64 = x - m * floor(x / m)
+    s[0] = y
+    return 2.0 * y / m - 1.0
+}
+
+# ---- WAV output ----------------------------------------------------------------------------
+# 16 bit PCM. The header is written with the final length by aud_wav_write.
+function aud_put_le(buf: ptr<i32>, pos: i32, v: i32, n: i32) -> void {
+    let mut x: i32 = v
+    for i in 0 to n {
+        buf[pos + i] = x & 255
+        x = x >> 8
+    }
+}
+
+# Write interleaved samples (frames * channels values in [-1, 1]) as a WAV file.
+export function aud_wav_write(path: string, data: ptr<f64>, frames: i32, channels: i32, rate: i32) -> bool {
+    let f: ptr<void> = fopen(path, "wb")
+    if f == null {
+        return false
+    }
+    let nbytes: i32 = frames * channels * 2
+    let hdr: ptr<i32> = aud_alloc_i(44)
+    hdr[0] = 82
+    hdr[1] = 73
+    hdr[2] = 70
+    hdr[3] = 70
+    aud_put_le(hdr, 4, 36 + nbytes, 4)
+    hdr[8] = 87
+    hdr[9] = 65
+    hdr[10] = 86
+    hdr[11] = 69
+    hdr[12] = 102
+    hdr[13] = 109
+    hdr[14] = 116
+    hdr[15] = 32
+    aud_put_le(hdr, 16, 16, 4)
+    aud_put_le(hdr, 20, 1, 2)
+    aud_put_le(hdr, 22, channels, 2)
+    aud_put_le(hdr, 24, rate, 4)
+    aud_put_le(hdr, 28, rate * channels * 2, 4)
+    aud_put_le(hdr, 32, channels * 2, 2)
+    aud_put_le(hdr, 34, 16, 2)
+    hdr[36] = 100
+    hdr[37] = 97
+    hdr[38] = 116
+    hdr[39] = 97
+    aud_put_le(hdr, 40, nbytes, 4)
+    let bytes: ptr<u8> = calloc((nbytes + 44) as i64, 1) as ptr<u8>
+    for i in 0 to 44 {
+        bytes[i] = hdr[i] as u8
+    }
+    for i in 0 to frames * channels {
+        let mut x: f64 = data[i]
+        if x > 1.0 {
+            x = 1.0
+        }
+        if x < -1.0 {
+            x = -1.0
+        }
+        let v: i32 = (x * 32767.0) as i32
+        let u: i32 = v & 65535
+        bytes[44 + 2 * i] = (u & 255) as u8
+        bytes[44 + 2 * i + 1] = ((u >> 8) & 255) as u8
+    }
+    fwrite(bytes as ptr<void>, 1, (nbytes + 44) as i64, f)
+    fclose(f)
+    free(bytes as ptr<void>)
+    free(hdr as ptr<void>)
+    return true
+}
+
+# Check counters for the audio tests. A test is a program whose main returns aut_finish().
+let mut aut_checks: i32 = 0
+let mut aut_failures: i32 = 0
+
+export function aut_check(name: string, ok: bool) -> void {
+    aut_checks = aut_checks + 1
+    if !ok {
+        aut_failures = aut_failures + 1
+        printf("FAIL %s\n", name)
+    } else {
+        printf("ok   %s\n", name)
+    }
+}
+
+# Passes when |got - want| <= tol. The numbers are printed either way.
+export function aut_near(name: string, got: f64, want: f64, tol: f64) -> void {
+    aut_checks = aut_checks + 1
+    if aud_abs(got - want) > tol {
+        aut_failures = aut_failures + 1
+        printf("FAIL %s got %.8g want %.8g err %.3g tol %.3g\n", name, got, want, got - want, tol)
+    } else {
+        printf("ok   %s got %.8g want %.8g err %.3g tol %.3g\n", name, got, want, got - want, tol)
+    }
+}
+
+# Passes when |got - want| <= rtol |want|.
+export function aut_rel(name: string, got: f64, want: f64, rtol: f64) -> void {
+    aut_checks = aut_checks + 1
+    let e: f64 = aud_abs(got - want) / aud_abs(want)
+    if e > rtol {
+        aut_failures = aut_failures + 1
+        printf("FAIL %s got %.8g want %.8g rel %.3g tol %.3g\n", name, got, want, e, rtol)
+    } else {
+        printf("ok   %s got %.8g want %.8g rel %.3g tol %.3g\n", name, got, want, e, rtol)
+    }
+}
+
+export function aut_finish() -> i32 {
+    printf("checks %d failures %d\n", aut_checks, aut_failures)
+    if aut_failures > 0 {
+        return 1
+    }
+    return 0
+}

@@ -1,0 +1,151 @@
+# @module vehicle.hifienergy
+# Energy and power ledger for vehicle.hifi. The mechanical energy of the whole vehicle is
+#   E = T + V_g + V_spring + V_arb + V_stops + V_tire + sum over wheels of 1/2 I_w w^2
+#       + E_drive + E_steer
+# with T = 1/2 u^T M u the kinetic energy of the sprung body and the four unsprung masses, V_g the
+# gravity potential relative to y = 0, V_tire the vertical and carcass-stretch energy of the tires,
+# E_drive the rotating and elastic energy of the driveline (vehicle.drivetrain, dtrStoredEnergy)
+# and E_steer the column and rack energy. Heat is not in E.
+# The power balance is dE/dt = P_in - P_diss with
+#   P_in    net engine shaft power (combustion) or battery terminal power (electric)
+#   P_diss  tire slip and rolling loss, tire vertical damping, damper, brake, aerodynamic work,
+#           clutch, gear, differential, half-shaft and motor losses
+# The aerodynamic term is the work of the aerodynamic force and moment on the car, whatever its sign.
+# Names carry an he prefix.
+
+import vehicle.vmath { Vec3d, Mat3d, vec, vadd, vsub, vscale, vdot, vcross, mvec, mfromq, mmul, mtranspose, absd, maxd }
+import vehicle.kinematics { KinSpec }
+import vehicle.suspunit { SuspUnit }
+import vehicle.tiremodel { tmEnergy, tmThermalEnergy, tmVertical }
+import vehicle.roadsurface { RoadSurface }
+import vehicle.steersys { SteerState }
+import vehicle.drivetrain { DtrOut, dtrStoredEnergy }
+import vehicle.hifi { HvParams, HvState, HvDiag, HvWheel, HvCorner, HvKinState, HvContact, hvKinState, hvContact, hvGetCorner, hvGetWheel, hvUnit }
+import vehicle.steersys { stsRack }
+
+export struct HvEnergy {
+    kinetic: f64,
+    gravity: f64,
+    spring: f64,
+    arb: f64,
+    stops: f64,
+    tire: f64,
+    wheelSpin: f64,
+    drive: f64,
+    steering: f64,
+    total: f64,
+    tireThermal: f64
+}
+
+export struct HvPower {
+    input: f64,
+    tireSlip: f64,
+    tireRolling: f64,
+    tireDamping: f64,
+    damper: f64,
+    brake: f64,
+    aero: f64,
+    driveline: f64,
+    dissipated: f64
+}
+
+function heStops(u: SuspUnit, q: f64) -> f64 {
+    if q > u.bumpGap {
+        let x: f64 = q - u.bumpGap
+        return 0.5 * u.bumpStopRate * x * x + 0.25 * u.bumpStopCubic * x * x * x * x
+    }
+    if q < -u.reboundGap {
+        let x: f64 = -u.reboundGap - q
+        return 0.5 * u.reboundStopRate * x * x + 0.25 * u.reboundStopCubic * x * x * x * x
+    }
+    return 0.0
+}
+
+export function heEnergy(s: HvState, p: HvParams, road: RoadSurface) -> HvEnergy {
+    let rack: f64 = stsRack(p.steer, s.steer)
+    let rot: Mat3d = mfromq(s.orientation)
+    let iw: Mat3d = mmul(mmul(rot, p.inertia), mtranspose(rot))
+    let mut kin: f64 = 0.5 * p.sprungMass * vdot(s.velocity, s.velocity) + 0.5 * vdot(s.angularVelocity, mvec(iw, s.angularVelocity))
+    let mut grav: f64 = p.sprungMass * p.gravity * s.position.y
+    let mut spring: f64 = 0.0
+    let mut stops: f64 = 0.0
+    let mut tire: f64 = 0.0
+    let mut thermal: f64 = 0.0
+    let mut spin: f64 = 0.0
+    let zA: ptr<f64> = p.arbY0
+    let mut arbZ0: f64 = 0.0
+    let mut arbZ1: f64 = 0.0
+    let mut arbZ2: f64 = 0.0
+    let mut arbZ3: f64 = 0.0
+    for i in 0 to 4 {
+        let c: HvCorner = hvGetCorner(s, i)
+        let k: HvKinState = hvKinState(p, s, i, rack)
+        let u: SuspUnit = hvUnit(p, i)
+        kin = kin + 0.5 * p.unsprungMass * vdot(k.vWc, k.vWc)
+        grav = grav + p.unsprungMass * p.gravity * k.wcWorld.y
+        let dl: f64 = u.freeLength - k.springLength
+        spring = spring + 0.5 * u.springRate * dl * dl
+        stops = stops + heStops(u, c.travel)
+        spin = spin + 0.5 * p.wheelInertia * c.spin * c.spin
+        let ct: HvContact = hvContact(p, k, i, road)
+        tire = tire + tmEnergy(p.tire, c.tire, maxd(ct.deflection, 0.0)) - tmThermalEnergy(p.tire, c.tire)
+        thermal = thermal + tmThermalEnergy(p.tire, c.tire)
+        if i == 0 {
+            arbZ0 = k.arbZ
+        }
+        if i == 1 {
+            arbZ1 = k.arbZ
+        }
+        if i == 2 {
+            arbZ2 = k.arbZ
+        }
+        if i == 3 {
+            arbZ3 = k.arbZ
+        }
+    }
+    let arbF: f64 = 0.5 * p.unitFront.arbStiffness * (arbZ0 - arbZ1) * (arbZ0 - arbZ1) / (p.unitFront.arbArm * p.unitFront.arbArm)
+    let arbR: f64 = 0.5 * p.unitRear.arbStiffness * (arbZ2 - arbZ3) * (arbZ2 - arbZ3) / (p.unitRear.arbArm * p.unitRear.arbArm)
+    let st: SteerState = s.steer
+    let jt: f64 = p.steer.inertia + p.steer.rackMass * p.steer.rackRatio * p.steer.rackRatio
+    let steer: f64 = 0.5 * p.steer.columnStiffness * (st.wheel - st.pinion) * (st.wheel - st.pinion) + 0.5 * jt * st.rate * st.rate
+    let drive: f64 = dtrStoredEnergy(p.drive, s.drive)
+    return HvEnergy {
+        kinetic: kin, gravity: grav, spring: spring, arb: arbF + arbR, stops: stops, tire: tire, wheelSpin: spin,
+        drive: drive, steering: steer, tireThermal: thermal,
+        total: kin + grav + spring + arbF + arbR + stops + tire + spin + drive + steer
+    }
+}
+
+# Powers in watts from one step diagnostic and the state at the start of that step.
+export function hePower(d: HvDiag, s: HvState, p: HvParams, road: RoadSurface) -> HvPower {
+    let rack: f64 = stsRack(p.steer, s.steer)
+    let mut slip: f64 = 0.0
+    let mut roll: f64 = 0.0
+    let mut damp: f64 = 0.0
+    let mut brake: f64 = 0.0
+    let mut tdamp: f64 = 0.0
+    for i in 0 to 4 {
+        let w: HvWheel = hvGetWheel(d, i)
+        let c: HvCorner = hvGetCorner(s, i)
+        slip = slip + w.slipPower
+        roll = roll + w.rollingPower
+        damp = damp + w.damperPower
+        brake = brake + w.brakePower
+        let k: HvKinState = hvKinState(p, s, i, rack)
+        let ct: HvContact = hvContact(p, k, i, road)
+        let full: f64 = tmVertical(p.tire, c.tire, ct.deflection, -ct.rhoRate)
+        let stat: f64 = tmVertical(p.tire, c.tire, ct.deflection, 0.0)
+        tdamp = tdamp + (full - stat) * (-ct.rhoRate)
+    }
+    let dr: DtrOut = d.drive
+    let mut input: f64 = dr.enginePower
+    let mut dl: f64 = dr.clutchLoss + dr.gearLoss + dr.diffLoss + dr.shaftLoss + dr.shiftEnergy
+    if p.drive.kind == 1 {
+        input = dr.batteryPower
+        dl = dl + dr.motorLoss
+    }
+    return HvPower {
+        input: input, tireSlip: slip, tireRolling: roll, tireDamping: tdamp, damper: damp, brake: brake,
+        aero: d.dragPower, driveline: dl, dissipated: slip + roll + tdamp + damp + brake + d.dragPower + dl
+    }
+}

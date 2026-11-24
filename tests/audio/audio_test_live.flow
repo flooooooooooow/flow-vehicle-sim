@@ -1,0 +1,120 @@
+# Live mode against the precomputed table. The crank-resolved engine runs in lock step with the
+# audio (aud_live) and the same networks and listener are used, so the difference between the two
+# is the difference between the table (steady state, interpolated in speed and throttle) and the
+# engine state.
+#  - steady: at a table grid point (3500 rpm, throttle 0.55) the two sources and the radiated
+#    exhaust agree to within the stated tolerances;
+#  - transient: a throttle tip-in at 2500 rpm. The table follows the throttle instantly (quasi
+#    steady). The engine's manifold fills over many cycles. The level difference per 100 ms window
+#    is printed.
+import audio.aud_util { aud_alloc, aud_abs, aud_max, aut_check, aut_near, aut_rel, aut_finish }
+import audio.aud_render { AudState, AudParams, AUD_SB, aud_begin_sub, aud_fill_table, aud_finish_sub, aud_render_block }
+import audio.aud_live { AudLive, aud_live_new, aud_render_block_live, aud_fill_live }
+import audio.aud_harness { aud_load_state, aud_new_params, aud_solo, aud_rms, aud_spl, aud_laeq }
+import audio.aud_spec { AUD_ENG_I4 }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+const FS: f64 = 44100.0
+
+function steady() -> void {
+    let st_t: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let st_l: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let lv: ptr<AudLive> = aud_live_new(AUD_ENG_I4, 3500.0, 0.55)
+    aud_solo(st_t, 0)
+    aud_solo(st_l, 0)
+    let p: ptr<AudParams> = aud_new_params()
+    p.rpm = 3500.0
+    p.throttle = 0.55
+    p.lis_y = 7.5
+    p.lis_yaw = -1.5707963
+    let n: i32 = 44100 * 2
+    let a: ptr<f64> = aud_alloc(n)
+    let b: ptr<f64> = aud_alloc(n)
+    let jr: ptr<f64> = aud_alloc(n)
+    let mut done: i32 = 0
+    # per-sub-block comparison of the cylinder-1 exhaust source
+    let mut e2: f64 = 0.0
+    let mut r2: f64 = 0.0
+    let mut dpe: f64 = 0.0
+    let mut dpr: f64 = 0.0
+    st_t.pos_set = 1
+    st_l.pos_set = 1
+    while done + AUD_SB <= n {
+        aud_begin_sub(st_t, p, AUD_SB)
+        aud_fill_table(st_t, AUD_SB)
+        st_t.pos_set = 0
+        aud_begin_sub(st_l, p, AUD_SB)
+        aud_fill_live(st_l, lv, AUD_SB)
+        st_l.pos_set = 0
+        if done > 44100 {
+            for i in 0 to AUD_SB {
+                let q0: f64 = st_t.qe_blk[i]
+                let q1: f64 = st_l.qe_blk[i]
+                e2 = e2 + (q0 - q1) * (q0 - q1)
+                r2 = r2 + q0 * q0
+                dpe = dpe + (st_t.dp_blk[i] - st_l.dp_blk[i]) * (st_t.dp_blk[i] - st_l.dp_blk[i])
+                dpr = dpr + st_t.dp_blk[i] * st_t.dp_blk[i]
+            }
+        }
+        aud_finish_sub(st_t, AUD_SB, a + done, jr + done)
+        aud_finish_sub(st_l, AUD_SB, b + done, jr + done)
+        done = done + AUD_SB
+    }
+    let rel_q: f64 = sqrt(e2 / r2)
+    let rel_dp: f64 = sqrt(dpe / dpr)
+    aut_near("steady 3500 rpm, throttle 0.55: cylinder 1 exhaust volume velocity, relative rms difference table against live", rel_q, 0.0, 0.05)
+    aut_near("steady: summed dp/dt, relative rms difference", rel_dp, 0.0, 0.05)
+    let la_t: f64 = aud_spl(aud_rms(a, 44100, n))
+    let la_l: f64 = aud_spl(aud_rms(b, 44100, n))
+    printf("   radiated exhaust at 7.5 m: table %.2f dB, live %.2f dB (Z-weighted)\n", la_t, la_l)
+    aut_near("steady: radiated exhaust level, live minus table, dB", la_l - la_t, 0.0, 0.1)
+}
+
+function transient() -> void {
+    let st_t: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let st_l: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let lv: ptr<AudLive> = aud_live_new(AUD_ENG_I4, 2500.0, 0.15)
+    aud_solo(st_t, 0)
+    aud_solo(st_l, 0)
+    let p: ptr<AudParams> = aud_new_params()
+    p.rpm = 2500.0
+    p.throttle = 0.15
+    p.lis_y = 7.5
+    p.lis_yaw = -1.5707963
+    let nbl: i32 = 44100 * 3 / 441
+    let a: ptr<f64> = aud_alloc(nbl * 441)
+    let b: ptr<f64> = aud_alloc(nbl * 441)
+    let j: ptr<f64> = aud_alloc(441)
+    for k in 0 to nbl {
+        let t: f64 = (k as f64) * 0.01
+        p.throttle = 0.15
+        if t > 0.5 {
+            p.throttle = 1.0
+        }
+        aud_render_block(st_t, p, 441, a + k * 441, j)
+        aud_render_block_live(st_l, lv, p, 441, b + k * 441, j)
+    }
+    printf("   tip-in at 2500 rpm, throttle 0.15 to 1.0 at 0.5 s: exhaust level per 100 ms window (dB re 20 uPa, 7.5 m)\n")
+    printf("   window start  table    live   live - table\n")
+    let mut worst: f64 = 0.0
+    for w in 0 to 20 {
+        let i0: i32 = w * 4410 + 22050 * 0 + 8820
+        let i1: i32 = i0 + 4410
+        if i1 < nbl * 441 {
+            let lt: f64 = aud_spl(aud_rms(a, i0, i1))
+            let ll: f64 = aud_spl(aud_rms(b, i0, i1))
+            printf("   %.2f s      %.1f   %.1f   %+.2f\n", (i0 as f64) / FS, lt, ll, ll - lt)
+            worst = aud_max(worst, aud_abs(ll - lt))
+        }
+    }
+    aut_near("tip-in: largest per-window level difference between live and table, dB (sanity bound 8 dB)", worst, 0.0, 8.0)
+}
+
+function main() -> i32 {
+    steady()
+    transient()
+    return aut_finish()
+}

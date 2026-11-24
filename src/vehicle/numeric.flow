@@ -1,0 +1,390 @@
+# @module vehicle.numeric
+# Small dense linear algebra and an f64 forward-mode dual number for the vehicle model.
+# Matrices are row-major ptr<f64>. Names carry an nm prefix (one C namespace, see
+# docs/compiler-notes.md).
+#
+# nmSolve   Gaussian elimination with partial pivoting.
+# nmEigen   Eigenvalues of a general real matrix: reduction to Hessenberg form by stabilised
+#           elementary transformations, then the shifted QR algorithm (EISPACK elmhes and hqr,
+#           as given in Press et al., Numerical Recipes in C, 2nd ed., sections 11.5 and 11.6).
+# NmDual    f64 value and derivative. The standard library Dual holds f32 and is too coarse for
+#           a Jacobian that feeds an eigenvalue solve.
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+}
+
+export function nmAlloc(n: i32) -> ptr<f64> {
+    let p: ptr<f64> = malloc((n * 8) as i64) as ptr<f64>
+    for i in 0 to n {
+        p[i] = 0.0
+    }
+    return p
+}
+
+export function nmFree(p: ptr<f64>) -> void {
+    free(p as ptr<void>)
+}
+
+function nmAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+# Solve A x = b in place. a is n by n row-major and is destroyed. b holds x on return.
+# Returns 0, or 1 when a pivot is smaller than 1e-300.
+export function nmSolve(a: ptr<f64>, b: ptr<f64>, n: i32) -> i32 {
+    for c in 0 to n {
+        let mut piv: i32 = c
+        let mut best: f64 = nmAbs(a[c * n + c])
+        for r in (c + 1) to n {
+            let v: f64 = nmAbs(a[r * n + c])
+            if v > best {
+                best = v
+                piv = r
+            }
+        }
+        if best < 1.0e-300 {
+            return 1
+        }
+        if piv != c {
+            for j in 0 to n {
+                let t: f64 = a[c * n + j]
+                a[c * n + j] = a[piv * n + j]
+                a[piv * n + j] = t
+            }
+            let tb: f64 = b[c]
+            b[c] = b[piv]
+            b[piv] = tb
+        }
+        let d: f64 = a[c * n + c]
+        for r in (c + 1) to n {
+            let f: f64 = a[r * n + c] / d
+            if f != 0.0 {
+                for j in c to n {
+                    a[r * n + j] = a[r * n + j] - f * a[c * n + j]
+                }
+                b[r] = b[r] - f * b[c]
+            }
+        }
+    }
+    let mut i: i32 = n - 1
+    while i >= 0 {
+        let mut s: f64 = b[i]
+        for j in (i + 1) to n {
+            s = s - a[i * n + j] * b[j]
+        }
+        b[i] = s / a[i * n + i]
+        i = i - 1
+    }
+    return 0
+}
+
+# 1-based element access for the translated EISPACK routines.
+function at(a: ptr<f64>, n: i32, i: i32, j: i32) -> f64 {
+    return a[(i - 1) * n + (j - 1)]
+}
+
+function put(a: ptr<f64>, n: i32, i: i32, j: i32, v: f64) -> void {
+    a[(i - 1) * n + (j - 1)] = v
+}
+
+function signOf(a: f64, b: f64) -> f64 {
+    if b >= 0.0 {
+        return nmAbs(a)
+    }
+    return -nmAbs(a)
+}
+
+# Reduce to upper Hessenberg form in place (elmhes), then clear the multipliers below the
+# subdiagonal.
+function nmHessenberg(a: ptr<f64>, n: i32) -> void {
+    for m in 2 to n {
+        let mut x: f64 = 0.0
+        let mut i: i32 = m
+        for j in m to (n + 1) {
+            if nmAbs(at(a, n, j, m - 1)) > nmAbs(x) {
+                x = at(a, n, j, m - 1)
+                i = j
+            }
+        }
+        if i != m {
+            for j in (m - 1) to (n + 1) {
+                let t: f64 = at(a, n, i, j)
+                put(a, n, i, j, at(a, n, m, j))
+                put(a, n, m, j, t)
+            }
+            for j in 1 to (n + 1) {
+                let t: f64 = at(a, n, j, i)
+                put(a, n, j, i, at(a, n, j, m))
+                put(a, n, j, m, t)
+            }
+        }
+        if x != 0.0 {
+            for r in (m + 1) to (n + 1) {
+                let mut y: f64 = at(a, n, r, m - 1)
+                if y != 0.0 {
+                    y = y / x
+                    put(a, n, r, m - 1, y)
+                    for j in m to (n + 1) {
+                        put(a, n, r, j, at(a, n, r, j) - y * at(a, n, m, j))
+                    }
+                    for j in 1 to (n + 1) {
+                        put(a, n, j, m, at(a, n, j, m) + y * at(a, n, j, r))
+                    }
+                }
+            }
+        }
+    }
+    for r in 3 to (n + 1) {
+        for c in 1 to (r - 1) {
+            put(a, n, r, c, 0.0)
+        }
+    }
+}
+
+# Eigenvalues of the n by n row-major matrix a (destroyed). re and im receive n values each.
+# Returns 0 on success, or the 1-based index of an eigenvalue that did not converge in 60 sweeps.
+export function nmEigen(a: ptr<f64>, n: i32, re: ptr<f64>, im: ptr<f64>) -> i32 {
+    nmHessenberg(a, n)
+    let mut anorm: f64 = 0.0
+    for i in 1 to (n + 1) {
+        let j0: i32 = if i - 1 > 1 { i - 1 } else { 1 }
+        for j in j0 to (n + 1) {
+            anorm = anorm + nmAbs(at(a, n, i, j))
+        }
+    }
+    let mut nn: i32 = n
+    let mut t: f64 = 0.0
+    let mut p: f64 = 0.0
+    let mut q: f64 = 0.0
+    let mut r: f64 = 0.0
+    let mut s: f64 = 0.0
+    let mut x: f64 = 0.0
+    let mut y: f64 = 0.0
+    let mut z: f64 = 0.0
+    let mut w: f64 = 0.0
+    let mut u: f64 = 0.0
+    let mut v: f64 = 0.0
+    while nn >= 1 {
+        let mut its: i32 = 0
+        let mut l: i32 = 0
+        let mut again: bool = true
+        while again {
+            # Look for a single small subdiagonal element.
+            l = nn
+            let mut found: bool = false
+            while l >= 2 and not found {
+                s = nmAbs(at(a, n, l - 1, l - 1)) + nmAbs(at(a, n, l, l))
+                if s == 0.0 {
+                    s = anorm
+                }
+                if nmAbs(at(a, n, l, l - 1)) + s == s {
+                    put(a, n, l, l - 1, 0.0)
+                    found = true
+                } else {
+                    l = l - 1
+                }
+            }
+            if not found {
+                l = 1
+            }
+            x = at(a, n, nn, nn)
+            if l == nn {
+                re[nn - 1] = x + t
+                im[nn - 1] = 0.0
+                nn = nn - 1
+                again = false
+            } else {
+                y = at(a, n, nn - 1, nn - 1)
+                w = at(a, n, nn, nn - 1) * at(a, n, nn - 1, nn)
+                if l == nn - 1 {
+                    p = 0.5 * (y - x)
+                    q = p * p + w
+                    z = sqrt(nmAbs(q))
+                    x = x + t
+                    if q >= 0.0 {
+                        z = p + signOf(z, p)
+                        re[nn - 2] = x + z
+                        re[nn - 1] = x + z
+                        if z != 0.0 {
+                            re[nn - 1] = x - w / z
+                        }
+                        im[nn - 2] = 0.0
+                        im[nn - 1] = 0.0
+                    } else {
+                        re[nn - 2] = x + p
+                        re[nn - 1] = x + p
+                        im[nn - 2] = z
+                        im[nn - 1] = -z
+                    }
+                    nn = nn - 2
+                    again = false
+                } else {
+                    if its >= 60 {
+                        return nn
+                    }
+                    if its == 10 or its == 20 {
+                        t = t + x
+                        for i in 1 to (nn + 1) {
+                            put(a, n, i, i, at(a, n, i, i) - x)
+                        }
+                        s = nmAbs(at(a, n, nn, nn - 1)) + nmAbs(at(a, n, nn - 1, nn - 2))
+                        x = 0.75 * s
+                        y = x
+                        w = -0.4375 * s * s
+                    }
+                    its = its + 1
+                    let mut m: i32 = nn - 2
+                    let mut stop: bool = false
+                    while m >= l and not stop {
+                        z = at(a, n, m, m)
+                        r = x - z
+                        s = y - z
+                        p = (r * s - w) / at(a, n, m + 1, m) + at(a, n, m, m + 1)
+                        q = at(a, n, m + 1, m + 1) - z - r - s
+                        r = at(a, n, m + 2, m + 1)
+                        s = nmAbs(p) + nmAbs(q) + nmAbs(r)
+                        p = p / s
+                        q = q / s
+                        r = r / s
+                        if m == l {
+                            stop = true
+                        } else {
+                            u = nmAbs(at(a, n, m, m - 1)) * (nmAbs(q) + nmAbs(r))
+                            v = nmAbs(p) * (nmAbs(at(a, n, m - 1, m - 1)) + nmAbs(z) + nmAbs(at(a, n, m + 1, m + 1)))
+                            if u + v == v {
+                                stop = true
+                            } else {
+                                m = m - 1
+                            }
+                        }
+                    }
+                    for i in (m + 2) to (nn + 1) {
+                        put(a, n, i, i - 2, 0.0)
+                        if i != m + 2 {
+                            put(a, n, i, i - 3, 0.0)
+                        }
+                    }
+                    for k in m to nn {
+                        if k != m {
+                            p = at(a, n, k, k - 1)
+                            q = at(a, n, k + 1, k - 1)
+                            r = 0.0
+                            if k != nn - 1 {
+                                r = at(a, n, k + 2, k - 1)
+                            }
+                            x = nmAbs(p) + nmAbs(q) + nmAbs(r)
+                            if x != 0.0 {
+                                p = p / x
+                                q = q / x
+                                r = r / x
+                            }
+                        }
+                        s = signOf(sqrt(p * p + q * q + r * r), p)
+                        if s != 0.0 {
+                            if k == m {
+                                if l != m {
+                                    put(a, n, k, k - 1, -at(a, n, k, k - 1))
+                                }
+                            } else {
+                                put(a, n, k, k - 1, -s * x)
+                            }
+                            p = p + s
+                            x = p / s
+                            y = q / s
+                            z = r / s
+                            q = q / p
+                            r = r / p
+                            for j in k to (nn + 1) {
+                                p = at(a, n, k, j) + q * at(a, n, k + 1, j)
+                                if k != nn - 1 {
+                                    p = p + r * at(a, n, k + 2, j)
+                                    put(a, n, k + 2, j, at(a, n, k + 2, j) - p * z)
+                                }
+                                put(a, n, k + 1, j, at(a, n, k + 1, j) - p * y)
+                                put(a, n, k, j, at(a, n, k, j) - p * x)
+                            }
+                            let mmin: i32 = if nn < k + 3 { nn } else { k + 3 }
+                            for i in l to (mmin + 1) {
+                                p = x * at(a, n, i, k) + y * at(a, n, i, k + 1)
+                                if k != nn - 1 {
+                                    p = p + z * at(a, n, i, k + 2)
+                                    put(a, n, i, k + 2, at(a, n, i, k + 2) - p * r)
+                                }
+                                put(a, n, i, k + 1, at(a, n, i, k + 1) - p * q)
+                                put(a, n, i, k, at(a, n, i, k) - p)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return 0
+}
+
+# ---- Dual numbers ----------------------------------------------------------------------
+
+export struct NmDual {
+    v: f64,
+    d: f64
+}
+
+export function nmdVar(x: f64) -> NmDual {
+    return NmDual { v: x, d: 1.0 }
+}
+
+export function nmdConst(x: f64) -> NmDual {
+    return NmDual { v: x, d: 0.0 }
+}
+
+export function nmdAdd(a: NmDual, b: NmDual) -> NmDual {
+    return NmDual { v: a.v + b.v, d: a.d + b.d }
+}
+
+export function nmdSub(a: NmDual, b: NmDual) -> NmDual {
+    return NmDual { v: a.v - b.v, d: a.d - b.d }
+}
+
+export function nmdMul(a: NmDual, b: NmDual) -> NmDual {
+    return NmDual { v: a.v * b.v, d: a.d * b.v + a.v * b.d }
+}
+
+export function nmdScale(a: NmDual, k: f64) -> NmDual {
+    return NmDual { v: a.v * k, d: a.d * k }
+}
+
+export function nmdDiv(a: NmDual, b: NmDual) -> NmDual {
+    return NmDual { v: a.v / b.v, d: (a.d * b.v - a.v * b.d) / (b.v * b.v) }
+}
+
+export function nmdSin(a: NmDual) -> NmDual {
+    return NmDual { v: sin(a.v), d: cos(a.v) * a.d }
+}
+
+export function nmdCos(a: NmDual) -> NmDual {
+    return NmDual { v: cos(a.v), d: -sin(a.v) * a.d }
+}
+
+export function nmdTan(a: NmDual) -> NmDual {
+    let c: f64 = cos(a.v)
+    return NmDual { v: tan(a.v), d: a.d / (c * c) }
+}
+
+export function nmdAtan(a: NmDual) -> NmDual {
+    return NmDual { v: atan(a.v), d: a.d / (1.0 + a.v * a.v) }
+}
+
+export function nmdSqrt(a: NmDual) -> NmDual {
+    let s: f64 = sqrt(a.v)
+    return NmDual { v: s, d: 0.5 * a.d / s }
+}
+
+export function nmdExp(a: NmDual) -> NmDual {
+    let e: f64 = exp(a.v)
+    return NmDual { v: e, d: e * a.d }
+}

@@ -1,0 +1,102 @@
+# @module audio.aud_fft
+# Radix-2 complex FFT and spectral peak helpers for the audio tests. Not used in a render path.
+# Cooley and Tukey (1965); the Hann window; parabolic interpolation of the log magnitude peak
+# (Smith, Spectral Audio Signal Processing, quadratic interpolation of spectral peaks).
+
+import audio.aud_util { AUD_PI, aud_alloc, aud_abs }
+
+# In-place FFT of n points (n a power of two). re and im hold the data.
+export function aud_fft(re: ptr<f64>, im: ptr<f64>, n: i32) -> void {
+    let mut j: i32 = 0
+    for i in 0 to n - 1 {
+        if i < j {
+            let tr: f64 = re[i]
+            let ti: f64 = im[i]
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = tr
+            im[j] = ti
+        }
+        let mut m: i32 = n >> 1
+        while m >= 1 and j >= m {
+            j = j - m
+            m = m >> 1
+        }
+        j = j + m
+    }
+    let mut len: i32 = 2
+    while len <= n {
+        let ang: f64 = -2.0 * AUD_PI / (len as f64)
+        let wr: f64 = cos(ang)
+        let wi: f64 = sin(ang)
+        let mut i: i32 = 0
+        while i < n {
+            let mut cr: f64 = 1.0
+            let mut ci: f64 = 0.0
+            for k in 0 to len / 2 {
+                let a: i32 = i + k
+                let b: i32 = i + k + len / 2
+                let xr: f64 = re[b] * cr - im[b] * ci
+                let xi: f64 = re[b] * ci + im[b] * cr
+                re[b] = re[a] - xr
+                im[b] = im[a] - xi
+                re[a] = re[a] + xr
+                im[a] = im[a] + xi
+                let nr: f64 = cr * wr - ci * wi
+                ci = cr * wi + ci * wr
+                cr = nr
+            }
+            i = i + len
+        }
+        len = len * 2
+    }
+}
+
+# Magnitude spectrum (bins 0 to nfft/2) of x[0..n) with a Hann window, zero padded to nfft.
+# Result is allocated by the caller with nfft/2 + 1 entries.
+export function aud_spectrum(x: ptr<f64>, n: i32, nfft: i32, mag: ptr<f64>) -> void {
+    let re: ptr<f64> = aud_alloc(nfft)
+    let im: ptr<f64> = aud_alloc(nfft)
+    for i in 0 to n {
+        let w: f64 = 0.5 - 0.5 * cos(2.0 * AUD_PI * (i as f64) / ((n - 1) as f64))
+        re[i] = x[i] * w
+    }
+    aud_fft(re, im, nfft)
+    for k in 0 to nfft / 2 + 1 {
+        mag[k] = sqrt(re[k] * re[k] + im[k] * im[k])
+    }
+}
+
+# Frequency in Hz of the largest spectral peak between flo and fhi, refined by parabolic
+# interpolation on log magnitude.
+export function aud_peak_freq(mag: ptr<f64>, nfft: i32, fs: f64, flo: f64, fhi: f64) -> f64 {
+    let df: f64 = fs / (nfft as f64)
+    let mut k0: i32 = (flo / df) as i32
+    let mut k1: i32 = (fhi / df) as i32
+    if k0 < 1 {
+        k0 = 1
+    }
+    let mut best: i32 = k0
+    for k in k0 to k1 + 1 {
+        if mag[k] > mag[best] {
+            best = k
+        }
+    }
+    let a: f64 = log(mag[best - 1] + 1.0e-30)
+    let b: f64 = log(mag[best] + 1.0e-30)
+    let c: f64 = log(mag[best + 1] + 1.0e-30)
+    let den: f64 = a - 2.0 * b + c
+    let mut d: f64 = 0.0
+    if aud_abs(den) > 1.0e-30 {
+        d = 0.5 * (a - c) / den
+    }
+    return ((best as f64) + d) * df
+}
+
+# Linear magnitude at frequency f by interpolation between bins.
+export function aud_mag_at(mag: ptr<f64>, nfft: i32, fs: f64, f: f64) -> f64 {
+    let x: f64 = f * (nfft as f64) / fs
+    let k: i32 = x as i32
+    let fr: f64 = x - (k as f64)
+    return mag[k] * (1.0 - fr) + mag[k + 1] * fr
+}

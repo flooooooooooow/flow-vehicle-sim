@@ -1,0 +1,491 @@
+# @module vehicle.vehicle
+# Full-vehicle step: a 6-DOF chassis, four corners and a drive unit, over a
+# heightfield. Every subsystem is a pure function of state, parameters,
+# inputs and dt. vehicleStep composes them with a fixed-step semi-implicit
+# integrator and returns the new state plus per-step diagnostics.
+#
+# Frames. World: +Y up. Body: +X forward, +Y up, +Z right. Corner order:
+# 0 front left, 1 front right, 2 rear left, 3 rear right.
+#
+# Mass model. The chassis rigid body has mass Ms (sprung). The hubs move
+# vertically on their own (herbie.vehicle.quarterCarStep) and follow the chassis
+# horizontally, so the horizontal inertia is Ms plus the four hub masses and the
+# vertical inertia of the chassis is Ms.
+
+import herbie.thermal { ThermalParameters, ThermalState, thermalStep }
+import vehicle.vmath { Vec3d, Quatd, Mat3d, vec, vzero, vadd, vsub, vscale, vdot, vcross, vlen, vnorm, qident, qaxis, qmul, qrotate, qintegrate, mfromq, mmul, mtranspose, mvec, minverse, clampd, absd, signd, maxd, mind }
+import vehicle.terrain { Terrain, terrainHeight, terrainNormal, terrainSlope }
+import vehicle.tire { TireParams, TireForce, tireForces, tireSlipRatio, tireSlipAngle }
+import vehicle.suspension { CornerSpec, CornerState, CornerForces, cornerForces, hubStep, restHubHeight, suspensionExtension, staticTireLoad, stopForce }
+import vehicle.aero { AeroParams, aeroDrag, aeroFrontDownforce, aeroRearDownforce }
+import vehicle.steering { SteerAngles, ackermannAngles, steerActuator }
+import vehicle.brakes { BrakeParams, brakeTorque, brakeAbsScale }
+import vehicle.wheelspin { WheelSpin, spinSolve }
+import vehicle.driveline { DrivelineParams, DrivelineState, DrivelineOutput, drivelineStep }
+
+export struct VehicleParams {
+    sprungMass: f64,
+    inertia: Mat3d,
+    inertiaInverse: Mat3d,
+    frontAxle: f64,
+    rearAxle: f64,
+    frontTrack: f64,
+    rearTrack: f64,
+    attachHeight: f64,
+    front: CornerSpec,
+    rear: CornerSpec,
+    tire: TireParams,
+    wheelInertia: f64,
+    aero: AeroParams,
+    brake: BrakeParams,
+    brakeThermal: ThermalParameters,
+    maxSteer: f64,
+    steerRate: f64,
+    drive: DrivelineParams
+}
+
+export struct VehicleState {
+    position: Vec3d,
+    orientation: Quatd,
+    velocity: Vec3d,
+    angularVelocity: Vec3d,
+    acceleration: Vec3d,
+    steer: f64,
+    c0: CornerState,
+    c1: CornerState,
+    c2: CornerState,
+    c3: CornerState,
+    drive: DrivelineState,
+    brake0: ThermalState,
+    brake1: ThermalState,
+    brake2: ThermalState,
+    brake3: ThermalState
+}
+
+export struct VehicleInputs {
+    steer: f64,
+    throttle: f64,
+    brake: f64,
+    regen: f64,
+    ambient: f64
+}
+
+export struct WheelDiag {
+    normal: f64,
+    fx: f64,
+    fy: f64,
+    slipRatio: f64,
+    slipAngle: f64,
+    tireLoss: f64,
+    rollingLoss: f64,
+    brakePower: f64,
+    damperLoss: f64,
+    stopForce: f64,
+    contact: bool
+}
+
+export struct StepDiag {
+    w0: WheelDiag,
+    w1: WheelDiag,
+    w2: WheelDiag,
+    w3: WheelDiag,
+    drive: DrivelineOutput,
+    dragPower: f64
+}
+
+export struct StepResult {
+    state: VehicleState,
+    diag: StepDiag
+}
+
+export function cornerX(p: VehicleParams, i: i32) -> f64 {
+    if i < 2 {
+        return p.frontAxle
+    }
+    return -p.rearAxle
+}
+
+export function cornerZ(p: VehicleParams, i: i32) -> f64 {
+    let mut t: f64 = p.rearTrack
+    if i < 2 {
+        t = p.frontTrack
+    }
+    if i % 2 == 0 {
+        return -0.5 * t
+    }
+    return 0.5 * t
+}
+
+export function cornerSpec(p: VehicleParams, i: i32) -> CornerSpec {
+    if i < 2 {
+        return p.front
+    }
+    return p.rear
+}
+
+export function getCorner(s: VehicleState, i: i32) -> CornerState {
+    if i == 0 {
+        return s.c0
+    }
+    if i == 1 {
+        return s.c1
+    }
+    if i == 2 {
+        return s.c2
+    }
+    return s.c3
+}
+
+export function getWheelDiag(d: StepDiag, i: i32) -> WheelDiag {
+    if i == 0 {
+        return d.w0
+    }
+    if i == 1 {
+        return d.w1
+    }
+    if i == 2 {
+        return d.w2
+    }
+    return d.w3
+}
+
+function getBrake(s: VehicleState, i: i32) -> ThermalState {
+    if i == 0 {
+        return s.brake0
+    }
+    if i == 1 {
+        return s.brake1
+    }
+    if i == 2 {
+        return s.brake2
+    }
+    return s.brake3
+}
+
+export function horizontalMass(p: VehicleParams) -> f64 {
+    return p.sprungMass + 2.0 * p.front.unsprungMass + 2.0 * p.rear.unsprungMass
+}
+
+# Total vehicle mass: sprung mass plus the four hubs.
+export function totalMass(p: VehicleParams) -> f64 {
+    return horizontalMass(p)
+}
+
+# Body-frame attachment point of corner i relative to the centre of mass.
+function attachBody(p: VehicleParams, i: i32) -> Vec3d {
+    return vec(cornerX(p, i), p.attachHeight, cornerZ(p, i))
+}
+
+# Centre of mass height above flat ground when the car sits at rest.
+export function restCgHeight(p: VehicleParams) -> f64 {
+    return restHubHeight(p.front) + p.front.hubToAttachment - p.attachHeight
+}
+
+export function vehicleAtRest(p: VehicleParams, x: f64, z: f64, yaw: f64, t: Terrain, drive: DrivelineState, ambient: f64) -> VehicleState {
+    let q: Quatd = qaxis(vec(0.0, 1.0, 0.0), yaw)
+    let ground: f64 = terrainHeight(t, x, z)
+    let brakeStart: ThermalState = ThermalState { temperature: ambient }
+    let mut cs: CornerState = CornerState { hubHeight: 0.0, hubVelocity: 0.0, spin: 0.0, spinAngle: 0.0, inContact: true }
+    let hub: f64 = restHubHeight(p.front)
+    return VehicleState {
+        position: vec(x, ground + restCgHeight(p), z),
+        orientation: q,
+        velocity: vzero(),
+        angularVelocity: vzero(),
+        acceleration: vzero(),
+        steer: 0.0,
+        c0: CornerState { hubHeight: ground + hub, hubVelocity: 0.0, spin: 0.0, spinAngle: 0.0, inContact: true },
+        c1: CornerState { hubHeight: ground + hub, hubVelocity: 0.0, spin: 0.0, spinAngle: 0.0, inContact: true },
+        c2: CornerState { hubHeight: ground + restHubHeight(p.rear), hubVelocity: 0.0, spin: 0.0, spinAngle: 0.0, inContact: true },
+        c3: CornerState { hubHeight: ground + restHubHeight(p.rear), hubVelocity: 0.0, spin: 0.0, spinAngle: 0.0, inContact: true },
+        drive: drive,
+        brake0: brakeStart, brake1: brakeStart, brake2: brakeStart, brake3: brakeStart
+    }
+}
+
+# Share of the drive torque that goes to corner i.
+function driveWeight(p: VehicleParams, i: i32) -> f64 {
+    if i < 2 {
+        return 0.5 * p.drive.frontShare
+    }
+    return 0.5 * (1.0 - p.drive.frontShare)
+}
+
+struct CornerPhaseA {
+    forward: Vec3d,
+    wheelTorque: f64,
+    brakeLimit: f64,
+    fxSlope: f64,
+    fx0: f64,
+    stiffness: f64,
+    force: Vec3d,
+    point: Vec3d,
+    suspension: f64,
+    attach: Vec3d,
+    stop: f64,
+    diag: WheelDiag
+}
+
+function wheelForward(s: VehicleState, steerAngle: f64, n: Vec3d) -> Vec3d {
+    let heading: Vec3d = qrotate(s.orientation, qrotate(qaxis(vec(0.0, 1.0, 0.0), steerAngle), vec(1.0, 0.0, 0.0)))
+    return vnorm(vsub(heading, vscale(n, vdot(heading, n))))
+}
+
+function cornerPhaseA(s: VehicleState, p: VehicleParams, i: i32, steerAngle: f64, driveTorque: f64, driveDamping: f64,
+                      brakePedal: f64, t: Terrain, dt: f64) -> CornerPhaseA {
+    let c: CornerState = getCorner(s, i)
+    let spec: CornerSpec = cornerSpec(p, i)
+    let rWorld: Vec3d = qrotate(s.orientation, attachBody(p, i))
+    let attach: Vec3d = vadd(s.position, rWorld)
+    let vAttach: Vec3d = vadd(s.velocity, vcross(s.angularVelocity, rWorld))
+    let ground: f64 = terrainHeight(t, attach.x, attach.z)
+    let slope: Vec3d = terrainSlope(t, attach.x, attach.z)
+    let groundRate: f64 = slope.x * vAttach.x + slope.z * vAttach.z
+    let n: Vec3d = terrainNormal(t, attach.x, attach.z)
+    let cf: CornerForces = cornerForces(spec, attach.y, vAttach.y, c.hubHeight, c.hubVelocity, ground, groundRate)
+    # Tire contact point and its velocity.
+    let contact: Vec3d = vec(attach.x, ground, attach.z)
+    let rc: Vec3d = vsub(contact, s.position)
+    let vc: Vec3d = vadd(s.velocity, vcross(s.angularVelocity, rc))
+    let mut delta: f64 = 0.0
+    if i < 2 {
+        delta = steerAngle
+    }
+    let f: Vec3d = wheelForward(s, delta, n)
+    let l: Vec3d = vcross(n, f)
+    let vx: f64 = vdot(vc, f)
+    let vy: f64 = vdot(vc, l)
+    let kappa: f64 = tireSlipRatio(p.tire, c.spin, vx)
+    let alpha: f64 = tireSlipAngle(p.tire, vx, vy)
+    let tf: TireForce = tireForces(p.tire, kappa, alpha, cf.normal)
+    # Rolling resistance acts on the chassis along the wheel direction.
+    let rolling: f64 = -p.tire.rollingResistance * cf.normal * tanh(vx / 0.5)
+    # Slope of Fx with respect to slip ratio, for the implicit spin update in phase B.
+    let eps: f64 = 1.0e-4
+    let tf2: TireForce = tireForces(p.tire, kappa + eps, alpha, cf.normal)
+    let fxSlope: f64 = (tf2.fx - tf.fx) / eps
+    let vden: f64 = sqrt(vx * vx + p.tire.lowSpeed * p.tire.lowSpeed)
+    let w: f64 = driveWeight(p, i)
+    let tb: f64 = brakeTorque(p.brake, brakePedal, i < 2, getBrake(s, i).temperature) * brakeAbsScale(p.brake, kappa, absd(vx))
+    # Ground reaction on the chassis: tangential tire force, rolling force, and the
+    # horizontal part of the normal force (the normal force acts along the surface normal).
+    let tangential: Vec3d = vadd(vscale(f, tf.fx + rolling), vscale(l, tf.fy))
+    let normalHoriz: Vec3d = vscale(vec(n.x, 0.0, n.z), cf.normal / maxd(n.y, 0.2))
+    let tireLoss: f64 = tf.fx * (c.spin * p.tire.radius - vx) - tf.fy * vy
+    let dev: f64 = vAttach.y - c.hubVelocity
+    let extRate: f64 = dev
+    return CornerPhaseA {
+        forward: f,
+        wheelTorque: w * driveTorque,
+        brakeLimit: tb,
+        fxSlope: fxSlope,
+        fx0: tf.fx,
+        stiffness: w * w * driveDamping,
+        force: vadd(tangential, normalHoriz),
+        point: contact,
+        suspension: cf.suspension,
+        attach: attach,
+        stop: cf.stop,
+        diag: WheelDiag {
+            normal: cf.normal, fx: tf.fx, fy: tf.fy, slipRatio: kappa, slipAngle: alpha,
+            tireLoss: tireLoss, rollingLoss: -rolling * vx, brakePower: 0.0,
+            damperLoss: spec.damperRate * extRate * extRate, stopForce: cf.stop, contact: cf.normal > 0.0
+        }
+    }
+}
+
+function withBrake(d: WheelDiag, brakePower: f64) -> WheelDiag {
+    return WheelDiag {
+        normal: d.normal, fx: d.fx, fy: d.fy, slipRatio: d.slipRatio, slipAngle: d.slipAngle,
+        tireLoss: d.tireLoss, rollingLoss: d.rollingLoss, brakePower: brakePower,
+        damperLoss: d.damperLoss, stopForce: d.stopForce, contact: d.contact
+    }
+}
+
+function axleSpinAverage(s: VehicleState, p: VehicleParams) -> f64 {
+    let f: f64 = p.drive.frontShare
+    return f * 0.5 * (s.c0.spin + s.c1.spin) + (1.0 - f) * 0.5 * (s.c2.spin + s.c3.spin)
+}
+
+# Largest slip ratio among driven wheels, estimated from current spins, for traction control.
+function drivenSlip(s: VehicleState, p: VehicleParams) -> f64 {
+    let fwd: Vec3d = qrotate(s.orientation, vec(1.0, 0.0, 0.0))
+    let v: f64 = vdot(s.velocity, fwd)
+    let spin: f64 = axleSpinAverage(s, p)
+    return (spin * p.tire.radius - v) / maxd(absd(v), 2.0)
+}
+
+# Wheel spin update, after the chassis has moved (see vehicle.wheelspin).
+struct SpinResult {
+    spin: f64,
+    angle: f64,
+    brakePower: f64
+}
+
+function spinStep(s: VehicleState, p: VehicleParams, i: i32, a: CornerPhaseA, vNew: Vec3d, dt: f64) -> SpinResult {
+    let c: CornerState = getCorner(s, i)
+    let dv: f64 = vdot(vsub(vNew, s.velocity), a.forward)
+    let vx: f64 = vdot(s.velocity, a.forward)
+    let r: WheelSpin = spinSolve(c.spin, p.wheelInertia, p.tire.radius, a.wheelTorque, a.stiffness, a.fx0, a.fxSlope,
+                                vx, p.tire.lowSpeed, dv, a.brakeLimit, dt)
+    return SpinResult { spin: r.spin, angle: c.spinAngle + 0.5 * (c.spin + r.spin) * dt, brakePower: r.brakePower }
+}
+
+function nextHub(s: VehicleState, p: VehicleParams, i: i32, a: CornerPhaseA, sp: SpinResult, t: Terrain, dt: f64) -> CornerState {
+    let c: CornerState = getCorner(s, i)
+    let spec: CornerSpec = cornerSpec(p, i)
+    let rWorld: Vec3d = qrotate(s.orientation, attachBody(p, i))
+    let attach: Vec3d = vadd(s.position, rWorld)
+    let vAttach: Vec3d = vadd(s.velocity, vcross(s.angularVelocity, rWorld))
+    let slope: Vec3d = terrainSlope(t, attach.x, attach.z)
+    let ground: f64 = terrainHeight(t, attach.x, attach.z)
+    let rate: f64 = slope.x * vAttach.x + slope.z * vAttach.z
+    let h: CornerState = hubStep(spec, c.hubHeight, c.hubVelocity, attach.y, vAttach.y, ground, rate, a.stop, dt)
+    return CornerState { hubHeight: h.hubHeight, hubVelocity: h.hubVelocity, spin: sp.spin, spinAngle: sp.angle, inContact: h.inContact }
+}
+
+function nextBrake(s: VehicleState, p: VehicleParams, i: i32, heat: f64, ambient: f64, dt: f64) -> ThermalState {
+    return thermalStep(getBrake(s, i), p.brakeThermal, ambient, heat, dt)
+}
+
+export function vehicleStep(s: VehicleState, p: VehicleParams, u: VehicleInputs, t: Terrain, dt: f64) -> StepResult {
+    let steer: f64 = steerActuator(s.steer, u.steer, p.maxSteer, p.steerRate, dt)
+    let wb: f64 = p.frontAxle + p.rearAxle
+    let ack: SteerAngles = steer |> ackermannAngles(wb, p.frontTrack, _)
+    # Drive unit.
+    let slip: f64 = drivenSlip(s, p)
+    let tcs: f64 = clampd(1.0 - (slip - p.drive.tractionSlip) / 0.08, 0.15, 1.0)
+    let dr: DrivelineOutput = drivelineStep(s.drive, p.drive, u.throttle, u.regen, tcs, axleSpinAverage(s, p), u.ambient, dt)
+    # Corners, phase A.
+    let a0: CornerPhaseA = cornerPhaseA(s, p, 0, ack.left, dr.wheelTorque, dr.wheelDamping, u.brake, t, dt)
+    let a1: CornerPhaseA = cornerPhaseA(s, p, 1, ack.right, dr.wheelTorque, dr.wheelDamping, u.brake, t, dt)
+    let a2: CornerPhaseA = cornerPhaseA(s, p, 2, 0.0, dr.wheelTorque, dr.wheelDamping, u.brake, t, dt)
+    let a3: CornerPhaseA = cornerPhaseA(s, p, 3, 0.0, dr.wheelTorque, dr.wheelDamping, u.brake, t, dt)
+    # Chassis forces and torques about the centre of mass.
+    let up: Vec3d = vec(0.0, 1.0, 0.0)
+    let mut force: Vec3d = vec(0.0, -p.sprungMass * 9.80665, 0.0)
+    let mut torque: Vec3d = vzero()
+    force = vadd(force, a0.force)
+    torque = vadd(torque, vcross(vsub(a0.point, s.position), a0.force))
+    force = vadd(force, a1.force)
+    torque = vadd(torque, vcross(vsub(a1.point, s.position), a1.force))
+    force = vadd(force, a2.force)
+    torque = vadd(torque, vcross(vsub(a2.point, s.position), a2.force))
+    force = vadd(force, a3.force)
+    torque = vadd(torque, vcross(vsub(a3.point, s.position), a3.force))
+    let fs0: Vec3d = vscale(up, a0.suspension)
+    let fs1: Vec3d = vscale(up, a1.suspension)
+    let fs2: Vec3d = vscale(up, a2.suspension)
+    let fs3: Vec3d = vscale(up, a3.suspension)
+    force = vadd(vadd(force, fs0), fs1)
+    force = vadd(vadd(force, fs2), fs3)
+    torque = vadd(torque, vcross(vsub(a0.attach, s.position), fs0))
+    torque = vadd(torque, vcross(vsub(a1.attach, s.position), fs1))
+    torque = vadd(torque, vcross(vsub(a2.attach, s.position), fs2))
+    torque = vadd(torque, vcross(vsub(a3.attach, s.position), fs3))
+    # Aerodynamics: drag at the centre of mass, downforce at the axles.
+    let drag: Vec3d = aeroDrag(p.aero, s.velocity)
+    force = vadd(force, drag)
+    let speed: f64 = vlen(s.velocity)
+    let bodyDown: Vec3d = vscale(qrotate(s.orientation, vec(0.0, -1.0, 0.0)), 1.0)
+    let dfFront: Vec3d = vscale(bodyDown, aeroFrontDownforce(p.aero, speed))
+    let dfRear: Vec3d = vscale(bodyDown, aeroRearDownforce(p.aero, speed))
+    force = vadd(vadd(force, dfFront), dfRear)
+    torque = vadd(torque, vcross(qrotate(s.orientation, vec(p.frontAxle, 0.0, 0.0)), dfFront))
+    torque = vadd(torque, vcross(qrotate(s.orientation, vec(-p.rearAxle, 0.0, 0.0)), dfRear))
+    # Integrate the chassis (semi-implicit Euler, exact rotation update).
+    let mh: f64 = horizontalMass(p)
+    let acc: Vec3d = vec(force.x / mh, force.y / p.sprungMass, force.z / mh)
+    let v1: Vec3d = vadd(s.velocity, vscale(acc, dt))
+    let rot: Mat3d = mfromq(s.orientation)
+    let iw: Mat3d = mmul(mmul(rot, p.inertia), mtranspose(rot))
+    let iwInv: Mat3d = mmul(mmul(rot, p.inertiaInverse), mtranspose(rot))
+    let gyro: Vec3d = vcross(s.angularVelocity, mvec(iw, s.angularVelocity))
+    let alphaV: Vec3d = mvec(iwInv, vsub(torque, gyro))
+    let w1: Vec3d = vadd(s.angularVelocity, vscale(alphaV, dt))
+    let pos1: Vec3d = vadd(s.position, vscale(v1, dt))
+    let q1: Quatd = qintegrate(s.orientation, w1, dt)
+    let mid: VehicleState = VehicleState {
+        position: pos1, orientation: q1, velocity: v1, angularVelocity: w1, acceleration: acc, steer: steer,
+        c0: s.c0, c1: s.c1, c2: s.c2, c3: s.c3, drive: dr.state,
+        brake0: s.brake0, brake1: s.brake1, brake2: s.brake2, brake3: s.brake3
+    }
+    # Hubs, phase B, from the new chassis pose.
+    let sp0: SpinResult = spinStep(s, p, 0, a0, v1, dt)
+    let sp1: SpinResult = spinStep(s, p, 1, a1, v1, dt)
+    let sp2: SpinResult = spinStep(s, p, 2, a2, v1, dt)
+    let sp3: SpinResult = spinStep(s, p, 3, a3, v1, dt)
+    let c0: CornerState = nextHub(mid, p, 0, a0, sp0, t, dt)
+    let c1: CornerState = nextHub(mid, p, 1, a1, sp1, t, dt)
+    let c2: CornerState = nextHub(mid, p, 2, a2, sp2, t, dt)
+    let c3: CornerState = nextHub(mid, p, 3, a3, sp3, t, dt)
+    let next: VehicleState = VehicleState {
+        position: pos1, orientation: q1, velocity: v1, angularVelocity: w1, acceleration: acc, steer: steer,
+        c0: c0, c1: c1, c2: c2, c3: c3, drive: dr.state,
+        brake0: nextBrake(s, p, 0, sp0.brakePower, u.ambient, dt),
+        brake1: nextBrake(s, p, 1, sp1.brakePower, u.ambient, dt),
+        brake2: nextBrake(s, p, 2, sp2.brakePower, u.ambient, dt),
+        brake3: nextBrake(s, p, 3, sp3.brakePower, u.ambient, dt)
+    }
+    let diag: StepDiag = StepDiag {
+        w0: withBrake(a0.diag, sp0.brakePower), w1: withBrake(a1.diag, sp1.brakePower), w2: withBrake(a2.diag, sp2.brakePower), w3: withBrake(a3.diag, sp3.brakePower), drive: dr,
+        dragPower: -vdot(drag, s.velocity)
+    }
+    return StepResult { state: next, diag: diag }
+}
+
+# Mechanical energy of the vehicle bodies in joules, relative to flat ground at height 0.
+# Includes translation (anisotropic mass), rotation, wheel spin, hub motion, gravity,
+# suspension springs (with preload) and tire springs. Drive-unit rotor energy is separate.
+export function vehicleEnergy(s: VehicleState, p: VehicleParams) -> f64 {
+    let mh: f64 = horizontalMass(p)
+    let v: Vec3d = s.velocity
+    let mut e: f64 = 0.5 * mh * (v.x * v.x + v.z * v.z) + 0.5 * p.sprungMass * v.y * v.y
+    let rot: Mat3d = mfromq(s.orientation)
+    let iw: Mat3d = mmul(mmul(rot, p.inertia), mtranspose(rot))
+    e = e + 0.5 * vdot(s.angularVelocity, mvec(iw, s.angularVelocity))
+    e = e + p.sprungMass * 9.80665 * s.position.y
+    for i in 0 to 4 {
+        let c: CornerState = getCorner(s, i)
+        let spec: CornerSpec = cornerSpec(p, i)
+        let rWorld: Vec3d = qrotate(s.orientation, attachBody(p, i))
+        let attachY: f64 = s.position.y + rWorld.y
+        let ext: f64 = suspensionExtension(spec, attachY, c.hubHeight)
+        e = e + 0.5 * p.wheelInertia * c.spin * c.spin
+        e = e + 0.5 * spec.unsprungMass * c.hubVelocity * c.hubVelocity
+        e = e + spec.unsprungMass * 9.80665 * c.hubHeight
+        e = e + 0.5 * spec.springRate * ext * ext - spec.sprungMass * 9.80665 * ext
+        # Tire spring over flat ground at 0 while in contact.
+        let dev: f64 = c.hubHeight - restHubHeight(spec)
+        e = e + 0.5 * spec.tireStiffness * dev * dev - staticTireLoad(spec) * dev
+    }
+    return e
+}
+
+# Speed of the centre of mass along the body forward axis.
+export function forwardSpeed(s: VehicleState) -> f64 {
+    return vdot(s.velocity, qrotate(s.orientation, vec(1.0, 0.0, 0.0)))
+}
+
+# Copy of a state moving at the given world velocity.
+export function withVelocity(s: VehicleState, v: Vec3d) -> VehicleState {
+    return VehicleState {
+        position: s.position, orientation: s.orientation, velocity: v, angularVelocity: s.angularVelocity,
+        acceleration: s.acceleration, steer: s.steer, c0: s.c0, c1: s.c1, c2: s.c2, c3: s.c3,
+        drive: s.drive, brake0: s.brake0, brake1: s.brake1, brake2: s.brake2, brake3: s.brake3
+    }
+}
+
+function spinCorner(c: CornerState, spin: f64) -> CornerState {
+    return CornerState { hubHeight: c.hubHeight, hubVelocity: c.hubVelocity, spin: spin, spinAngle: c.spinAngle, inContact: c.inContact }
+}
+
+# Copy of a state with every wheel turning at the given angular speed.
+export function withWheelSpin(s: VehicleState, spin: f64) -> VehicleState {
+    return VehicleState {
+        position: s.position, orientation: s.orientation, velocity: s.velocity, angularVelocity: s.angularVelocity,
+        acceleration: s.acceleration, steer: s.steer,
+        c0: spinCorner(s.c0, spin), c1: spinCorner(s.c1, spin), c2: spinCorner(s.c2, spin), c3: spinCorner(s.c3, spin),
+        drive: s.drive, brake0: s.brake0, brake1: s.brake1, brake2: s.brake2, brake3: s.brake3
+    }
+}

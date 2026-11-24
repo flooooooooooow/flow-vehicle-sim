@@ -1,0 +1,548 @@
+# @module vehicle.mf62
+# Pacejka Magic Formula, version MF 6.2 (MF-Tyre 6.2 / MF-Swift 6.2 steady-state equations).
+# Pure slip, combined slip, camber, load and inflation pressure effects, and the scaling
+# factors of the TNO definition. Turn slip is not modelled (all turn-slip factors are 1).
+#
+# Equations: Pacejka, Tire and Vehicle Dynamics, 3rd ed. (2012), chapter 4 and appendix 3
+# (equations 4.E1 to 4.E78 in the MF 6.1 form); TNO MF-Tyre/MF-Swift 6.2 Help Manual.
+# The coefficient set is the 205/60 R15 example file TNO_car205_60R15.tir (Delft-Tyre,
+# MF-Tool 6.2, dated 7 Aug 2013, copyright TNO 2013). See docs/vehicle/tire.md for the source.
+#
+# Sign convention (TYDEX W, as ISO 8855 with the tire frame x forward, y to the left, z up):
+#   kappa = -Vsx / |Vcx|, positive in driving (Fx > 0).
+#   alpha = -atan(Vcy / |Vcx|), so a tire moving to the left (Vcy > 0) has alpha < 0 and
+#   the lateral force points to the right (Fy < 0). Positive alpha gives Fy < 0 (PKY1 < 0).
+#   gamma, the inclination angle, is positive when the top of the wheel leans to the right
+#   (toward -y). Camber thrust points toward the lean, so positive gamma gives Fy < 0.
+#   Mz = -t Fy' + Mzr + s Fx, My is the rolling resistance moment (negative for forward
+#   rolling), Mx is the overturning moment. SI units, radians.
+# Conversion to the SAE convention used by the old vehicle.tire: Fy_sae = -Fy, alpha_sae =
+# -alpha, gamma_sae = -gamma. The vehicle assembly converts at the call.
+#
+# All names carry the prefix mf. Parameters are one struct field per coefficient, named by the
+# lower-case coefficient symbol of the .tir file (pcx1 is PCX1).
+
+import vehicle.numeric { NmDual, nmdConst, nmdAdd, nmdSub, nmdMul, nmdScale, nmdAtan, nmdSin }
+
+export struct MfParams {
+    nomPressure: f64,
+    fnomin: f64,
+    r0: f64,
+    longVl: f64,
+    pcx1: f64,
+    pdx1: f64,
+    pdx2: f64,
+    pdx3: f64,
+    pex1: f64,
+    pex2: f64,
+    pex3: f64,
+    pex4: f64,
+    pkx1: f64,
+    pkx2: f64,
+    pkx3: f64,
+    phx1: f64,
+    phx2: f64,
+    pvx1: f64,
+    pvx2: f64,
+    ppx1: f64,
+    ppx2: f64,
+    ppx3: f64,
+    ppx4: f64,
+    rbx1: f64,
+    rbx2: f64,
+    rbx3: f64,
+    rcx1: f64,
+    rex1: f64,
+    rex2: f64,
+    rhx1: f64,
+    qsx1: f64,
+    qsx2: f64,
+    qsx3: f64,
+    qsx4: f64,
+    qsx5: f64,
+    qsx6: f64,
+    qsx7: f64,
+    qsx8: f64,
+    qsx9: f64,
+    qsx10: f64,
+    qsx11: f64,
+    qsx12: f64,
+    qsx13: f64,
+    qsx14: f64,
+    ppmx1: f64,
+    pcy1: f64,
+    pdy1: f64,
+    pdy2: f64,
+    pdy3: f64,
+    pey1: f64,
+    pey2: f64,
+    pey3: f64,
+    pey4: f64,
+    pey5: f64,
+    pky1: f64,
+    pky2: f64,
+    pky3: f64,
+    pky4: f64,
+    pky5: f64,
+    pky6: f64,
+    pky7: f64,
+    phy1: f64,
+    phy2: f64,
+    pvy1: f64,
+    pvy2: f64,
+    pvy3: f64,
+    pvy4: f64,
+    ppy1: f64,
+    ppy2: f64,
+    ppy3: f64,
+    ppy4: f64,
+    ppy5: f64,
+    rby1: f64,
+    rby2: f64,
+    rby3: f64,
+    rby4: f64,
+    rcy1: f64,
+    rey1: f64,
+    rey2: f64,
+    rhy1: f64,
+    rhy2: f64,
+    rvy1: f64,
+    rvy2: f64,
+    rvy3: f64,
+    rvy4: f64,
+    rvy5: f64,
+    rvy6: f64,
+    qsy1: f64,
+    qsy2: f64,
+    qsy3: f64,
+    qsy4: f64,
+    qsy5: f64,
+    qsy6: f64,
+    qsy7: f64,
+    qsy8: f64,
+    qbz1: f64,
+    qbz2: f64,
+    qbz3: f64,
+    qbz4: f64,
+    qbz5: f64,
+    qbz9: f64,
+    qbz10: f64,
+    qcz1: f64,
+    qdz1: f64,
+    qdz2: f64,
+    qdz3: f64,
+    qdz4: f64,
+    qdz6: f64,
+    qdz7: f64,
+    qdz8: f64,
+    qdz9: f64,
+    qdz10: f64,
+    qdz11: f64,
+    qez1: f64,
+    qez2: f64,
+    qez3: f64,
+    qez4: f64,
+    qez5: f64,
+    qhz1: f64,
+    qhz2: f64,
+    qhz3: f64,
+    qhz4: f64,
+    ppz1: f64,
+    ppz2: f64,
+    ssz1: f64,
+    ssz2: f64,
+    ssz3: f64,
+    ssz4: f64
+}
+
+export function mfPassenger205() -> MfParams {
+    return MfParams {
+        nomPressure: 220000.0,
+        fnomin: 4000.0,
+        r0: 0.3135,
+        longVl: 16.7,
+        pcx1: 1.579,
+        pdx1: 1.0422,
+        pdx2: -0.0827,
+        pdx3: 0.0,
+        pex1: 0.11185,
+        pex2: 0.3127,
+        pex3: 0.0,
+        pex4: 0.001603,
+        pkx1: 21.69,
+        pkx2: 13.774,
+        pkx3: -0.4119,
+        phx1: 0.00021585,
+        phx2: 0.0011538,
+        pvx1: 1.5973e-05,
+        pvx2: 0.0001043,
+        ppx1: -0.3489,
+        ppx2: 0.382,
+        ppx3: -0.09634,
+        ppx4: 0.06447,
+        rbx1: 12.531,
+        rbx2: 9.532,
+        rbx3: 0.0,
+        rcx1: 1.019,
+        rex1: -0.4487,
+        rex2: -0.4726,
+        rhx1: 0.0002374,
+        qsx1: -0.007773,
+        qsx2: 0.9557,
+        qsx3: 0.01587,
+        qsx4: 0.1244,
+        qsx5: 1.016,
+        qsx6: 20.0,
+        qsx7: 0.3059,
+        qsx8: -0.04331,
+        qsx9: 0.6269,
+        qsx10: 0.14217,
+        qsx11: 0.3477,
+        qsx12: 0.0,
+        qsx13: 0.0,
+        qsx14: 0.0,
+        ppmx1: 0.0,
+        pcy1: 1.3332,
+        pdy1: 0.8784,
+        pdy2: -0.06445,
+        pdy3: 0.0,
+        pey1: -0.8227,
+        pey2: -0.6062,
+        pey3: 0.09825,
+        pey4: -6.546,
+        pey5: 0.0,
+        pky1: -15.314,
+        pky2: 1.7044,
+        pky3: 0.36986,
+        pky4: 1.9896,
+        pky5: 0.0,
+        pky6: -0.9004,
+        pky7: -0.2328,
+        phy1: -0.0018043,
+        phy2: 0.003518,
+        pvy1: -0.006642,
+        pvy2: 0.03597,
+        pvy3: -0.1621,
+        pvy4: -0.4908,
+        ppy1: -0.6249,
+        ppy2: -0.06535,
+        ppy3: -0.1668,
+        ppy4: 0.2834,
+        ppy5: 0.0,
+        rby1: 10.615,
+        rby2: 7.705,
+        rby3: 3.433e-06,
+        rby4: 0.0,
+        rcy1: 1.0585,
+        rey1: 0.3132,
+        rey2: 7.63e-06,
+        rhy1: 0.011646,
+        rhy2: 7.63e-06,
+        rvy1: 0.05654,
+        rvy2: 7.63e-06,
+        rvy3: 0.0,
+        rvy4: 99.9,
+        rvy5: 2.0,
+        rvy6: 15.814,
+        qsy1: 0.00702,
+        qsy2: 0.0,
+        qsy3: 0.001515,
+        qsy4: 8.514e-05,
+        qsy5: 0.0,
+        qsy6: 0.0,
+        qsy7: 0.9008,
+        qsy8: -0.4089,
+        qbz1: 11.692,
+        qbz2: -1.3225,
+        qbz3: 0.0,
+        qbz4: 0.17595,
+        qbz5: -0.16048,
+        qbz9: 29.736,
+        qbz10: 0.0,
+        qcz1: 1.2793,
+        qdz1: 0.08993,
+        qdz2: -0.005979,
+        qdz3: 0.3787,
+        qdz4: 0.0,
+        qdz6: 0.0016198,
+        qdz7: -0.0021103,
+        qdz8: -0.1404,
+        qdz9: 0.008132,
+        qdz10: 0.0,
+        qdz11: 0.0,
+        qez1: -2.17,
+        qez2: 1.0036,
+        qez3: 0.0,
+        qez4: 0.2795,
+        qez5: -0.5441,
+        qhz1: 0.0015093,
+        qhz2: 0.0020433,
+        qhz3: 0.23785,
+        qhz4: -0.2069,
+        ppz1: -0.4402,
+        ppz2: 0.0,
+        ssz1: 0.00918,
+        ssz2: 0.03853,
+        ssz3: 0.0,
+        ssz4: 0.0
+    }
+}
+
+# Scaling factors, TNO names. All 1 is the measured tire. lmuv (speed dependence of the friction
+# coefficient, MF 6.2 4.E7) is not in the example file and is set to 0 as an assumption.
+export struct MfScale {
+    lfzo: f64, lcx: f64, lmux: f64, lex: f64, lkx: f64, lhx: f64, lvx: f64,
+    lcy: f64, lmuy: f64, ley: f64, lky: f64, lkyc: f64, lkzc: f64, lhy: f64, lvy: f64,
+    ltr: f64, lres: f64, lxal: f64, lyka: f64, lvyka: f64, ls: f64,
+    lmx: f64, lvmx: f64, lmy: f64, lmuv: f64
+}
+
+export function mfScaleOne() -> MfScale {
+    return MfScale {
+        lfzo: 1.0, lcx: 1.0, lmux: 1.0, lex: 1.0, lkx: 1.0, lhx: 1.0, lvx: 1.0,
+        lcy: 1.0, lmuy: 1.0, ley: 1.0, lky: 1.0, lkyc: 1.0, lkzc: 1.0, lhy: 1.0, lvy: 1.0,
+        ltr: 1.0, lres: 1.0, lxal: 1.0, lyka: 1.0, lvyka: 1.0, ls: 1.0,
+        lmx: 1.0, lvmx: 1.0, lmy: 1.0, lmuv: 0.0
+    }
+}
+
+# Copy of a scale set with the friction coefficients multiplied (used for temperature effects).
+export function mfScaleMu(s: MfScale, kx: f64, ky: f64) -> MfScale {
+    return MfScale {
+        lfzo: s.lfzo, lcx: s.lcx, lmux: s.lmux * kx, lex: s.lex, lkx: s.lkx, lhx: s.lhx, lvx: s.lvx,
+        lcy: s.lcy, lmuy: s.lmuy * ky, ley: s.ley, lky: s.lky, lkyc: s.lkyc, lkzc: s.lkzc, lhy: s.lhy, lvy: s.lvy,
+        ltr: s.ltr, lres: s.lres, lxal: s.lxal, lyka: s.lyka, lvyka: s.lvyka, ls: s.ls,
+        lmx: s.lmx, lvmx: s.lvmx, lmy: s.lmy, lmuv: s.lmuv
+    }
+}
+
+export struct MfForces {
+    fx: f64,
+    fy: f64,
+    mz: f64,
+    mx: f64,
+    my: f64,
+    muX: f64,
+    muY: f64,
+    kx: f64,
+    ky: f64,
+    trail: f64,
+    fx0: f64,
+    fy0: f64
+}
+
+# Pure-slip coefficients of the longitudinal force.
+export struct MfLong {
+    bx: f64, cx: f64, dx: f64, ex: f64, shx: f64, svx: f64, kx: f64, mux: f64
+}
+
+# Pure-slip coefficients of the lateral force (gamma and pressure already applied).
+export struct MfLat {
+    by: f64, cy: f64, dy: f64, ey: f64, shy: f64, svy: f64, ky: f64, muy: f64, svyg: f64, kyg0: f64
+}
+
+function mfAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+function mfSgn(x: f64) -> f64 {
+    if x < 0.0 {
+        return -1.0
+    }
+    return 1.0
+}
+
+function mfMin(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+function mfFz0(p: MfParams, sc: MfScale) -> f64 {
+    return p.fnomin * sc.lfzo
+}
+
+function mfDfz(p: MfParams, sc: MfScale, fz: f64) -> f64 {
+    let f0: f64 = mfFz0(p, sc)
+    return (fz - f0) / f0
+}
+
+function mfDpi(p: MfParams, pressure: f64) -> f64 {
+    return (pressure - p.nomPressure) / p.nomPressure
+}
+
+# lambda'mu: MF 6.2 equation 4.E7 with the amplification factor A_mu = 10.
+function mfLmuPrime(lmu: f64, lmuv: f64, vs: f64, v0: f64) -> f64 {
+    let star: f64 = lmu / (1.0 + lmuv * vs / v0)
+    return 10.0 * star / (1.0 + 9.0 * star)
+}
+
+function mfLmuStar(lmu: f64, lmuv: f64, vs: f64, v0: f64) -> f64 {
+    return lmu / (1.0 + lmuv * vs / v0)
+}
+
+# Longitudinal pure-slip coefficients (4.E11 to 4.E18).
+export function mfLongCoef(p: MfParams, gs: f64, fz: f64, pressure: f64, vs: f64, sc: MfScale, kappa: f64) -> MfLong {
+    let dfz: f64 = mfDfz(p, sc, fz)
+    let dpi: f64 = mfDpi(p, pressure)
+    let lmuS: f64 = mfLmuStar(sc.lmux, sc.lmuv, vs, p.longVl)
+    let lmuP: f64 = mfLmuPrime(sc.lmux, sc.lmuv, vs, p.longVl)
+    let shx: f64 = (p.phx1 + p.phx2 * dfz) * sc.lhx
+    let kx0: f64 = kappa + shx
+    let cx: f64 = p.pcx1 * sc.lcx
+    let mux: f64 = (p.pdx1 + p.pdx2 * dfz) * (1.0 + p.ppx3 * dpi + p.ppx4 * dpi * dpi) * (1.0 - p.pdx3 * gs * gs) * lmuS
+    let dx: f64 = mux * fz
+    let ex: f64 = mfMin(1.0, (p.pex1 + p.pex2 * dfz + p.pex3 * dfz * dfz) * (1.0 - p.pex4 * mfSgn(kx0)) * sc.lex)
+    let kx: f64 = fz * (p.pkx1 + p.pkx2 * dfz) * exp(p.pkx3 * dfz) * (1.0 + p.ppx1 * dpi + p.ppx2 * dpi * dpi) * sc.lkx
+    let bx: f64 = kx / (cx * dx + 1.0e-6)
+    let svx: f64 = fz * (p.pvx1 + p.pvx2 * dfz) * sc.lvx * lmuP
+    return MfLong { bx: bx, cx: cx, dx: dx, ex: ex, shx: shx, svx: svx, kx: kx, mux: mux }
+}
+
+# Lateral pure-slip coefficients (4.E19 to 4.E30). alphaStar is tan(alpha); it enters only
+# through sign(alpha_y) in the curvature factor.
+export function mfLatCoef(p: MfParams, gs: f64, fz: f64, pressure: f64, vs: f64, sc: MfScale, alphaStar: f64) -> MfLat {
+    let f0: f64 = mfFz0(p, sc)
+    let dfz: f64 = mfDfz(p, sc, fz)
+    let dpi: f64 = mfDpi(p, pressure)
+    let lmuS: f64 = mfLmuStar(sc.lmuy, sc.lmuv, vs, p.longVl)
+    let lmuP: f64 = mfLmuPrime(sc.lmuy, sc.lmuv, vs, p.longVl)
+    let cy: f64 = p.pcy1 * sc.lcy
+    let muy: f64 = (p.pdy1 + p.pdy2 * dfz) * (1.0 + p.ppy3 * dpi + p.ppy4 * dpi * dpi) * (1.0 - p.pdy3 * gs * gs) * lmuS
+    let dy: f64 = muy * fz
+    let ky: f64 = p.pky1 * f0 * (1.0 + p.ppy1 * dpi) * (1.0 - p.pky3 * mfAbs(gs)) * sin(p.pky4 * atan((fz / f0) / ((p.pky2 + p.pky5 * gs * gs) * (1.0 + p.ppy2 * dpi)))) * sc.lky
+    let kyg0: f64 = fz * (p.pky6 + p.pky7 * dfz) * (1.0 + p.ppy5 * dpi) * sc.lkyc
+    let svyg: f64 = fz * (p.pvy3 + p.pvy4 * dfz) * gs * sc.lkyc * lmuP
+    let svy: f64 = fz * (p.pvy1 + p.pvy2 * dfz) * sc.lvy * lmuP + svyg
+    let kyd: f64 = ky - 1.0e-6
+    let shy: f64 = (p.phy1 + p.phy2 * dfz) * sc.lhy + (kyg0 * gs - svyg) / kyd
+    let ay: f64 = alphaStar + shy
+    let ey: f64 = mfMin(1.0, (p.pey1 + p.pey2 * dfz) * (1.0 + p.pey5 * gs * gs - (p.pey3 + p.pey4 * gs) * mfSgn(ay)) * sc.ley)
+    let by: f64 = ky / (cy * dy + 1.0e-6)
+    return MfLat { by: by, cy: cy, dy: dy, ey: ey, shy: shy, svy: svy, ky: ky, muy: muy, svyg: svyg, kyg0: kyg0 }
+}
+
+# Basic sine-arctangent shape D sin(C atan(B x - E (B x - atan(B x)))).
+function mfSinAtan(b: f64, c: f64, e: f64, x: f64) -> f64 {
+    let bx: f64 = b * x
+    return sin(c * atan(bx - e * (bx - atan(bx))))
+}
+
+export function mfFx0(c: MfLong, kappa: f64) -> f64 {
+    return c.dx * mfSinAtan(c.bx, c.cx, c.ex, kappa + c.shx) + c.svx
+}
+
+export function mfFy0(c: MfLat, alphaStar: f64) -> f64 {
+    return c.dy * mfSinAtan(c.by, c.cy, c.ey, alphaStar + c.shy) + c.svy
+}
+
+# Same function with alpha* as a forward-mode dual number. The derivative is dFy0/dalpha*.
+export function mfFy0Dual(c: MfLat, a: NmDual) -> NmDual {
+    let ay: NmDual = nmdAdd(a, nmdConst(c.shy))
+    let bay: NmDual = nmdScale(ay, c.by)
+    let inner: NmDual = nmdSub(bay, nmdScale(nmdSub(bay, nmdAtan(bay)), c.ey))
+    let s: NmDual = nmdSin(nmdScale(nmdAtan(inner), c.cy))
+    return nmdAdd(nmdScale(s, c.dy), nmdConst(c.svy))
+}
+
+function mfClampAlpha(alpha: f64) -> f64 {
+    if alpha > 1.5 {
+        return 1.5
+    }
+    if alpha < -1.5 {
+        return -1.5
+    }
+    return alpha
+}
+
+# Slope of Fy0 with respect to the slip angle at alpha = 0, by forward-mode autodiff (N/rad).
+export function mfCorneringStiffnessAD(p: MfParams, gamma: f64, fz: f64, pressure: f64, sc: MfScale) -> f64 {
+    let gs: f64 = sin(gamma)
+    let c: MfLat = mfLatCoef(p, gs, fz, pressure, 0.0, sc, 0.0)
+    return mfFy0Dual(c, NmDual { v: 0.0, d: 1.0 }).d
+}
+
+# Slopes at zero slip: Kx (dFx/dkappa) and Ky (dFy/dalpha), from the closed form B C D.
+export function mfSlipStiffness(p: MfParams, gamma: f64, fz: f64, pressure: f64, sc: MfScale) -> MfStiff {
+    let gs: f64 = sin(gamma)
+    let c: MfLat = mfLatCoef(p, gs, fz, pressure, 0.0, sc, 0.0)
+    let l: MfLong = mfLongCoef(p, gs, fz, pressure, 0.0, sc, 0.0)
+    return MfStiff { kx: l.kx, ky: c.ky }
+}
+
+export struct MfStiff {
+    kx: f64,
+    ky: f64
+}
+
+# Full steady-state forces and moments. kappa and alpha as in the header. fz in N, pressure is
+# the inflation pressure in Pa (gauge as in the .tir file), vx the forward speed (for the rolling
+# resistance speed terms and the optional friction speed dependence). Valid for vx >= 0.
+export function mfSteady(p: MfParams, kappa: f64, alpha: f64, gamma: f64, fz: f64, pressure: f64, vx: f64, sc: MfScale) -> MfForces {
+    if fz <= 0.0 {
+        return MfForces { fx: 0.0, fy: 0.0, mz: 0.0, mx: 0.0, my: 0.0, muX: 0.0, muY: 0.0, kx: 0.0, ky: 0.0, trail: 0.0, fx0: 0.0, fy0: 0.0 }
+    }
+    let al: f64 = mfClampAlpha(alpha)
+    let as0: f64 = tan(al)
+    let gs: f64 = sin(gamma)
+    let f0: f64 = mfFz0(p, sc)
+    let dfz: f64 = mfDfz(p, sc, fz)
+    let dpi: f64 = mfDpi(p, pressure)
+    let vs: f64 = vx * sqrt(kappa * kappa + as0 * as0)
+    let lon: MfLong = mfLongCoef(p, gs, fz, pressure, vs, sc, kappa)
+    let lat: MfLat = mfLatCoef(p, gs, fz, pressure, vs, sc, as0)
+    let fx0: f64 = mfFx0(lon, kappa)
+    let fy0: f64 = mfFy0(lat, as0)
+    # Combined slip, longitudinal weight Gxa (4.E53 to 4.E57).
+    let shxa: f64 = p.rhx1
+    let exa: f64 = mfMin(1.0, p.rex1 + p.rex2 * dfz)
+    let cxa: f64 = p.rcx1
+    let bxa: f64 = (p.rbx1 + p.rbx3 * gs * gs) * cos(atan(p.rbx2 * kappa)) * sc.lxal
+    let asx: f64 = as0 + shxa
+    let gxa: f64 = cos(cxa * atan(bxa * asx - exa * (bxa * asx - atan(bxa * asx)))) / cos(cxa * atan(bxa * shxa - exa * (bxa * shxa - atan(bxa * shxa))))
+    # Lateral weight Gyk and the kappa-induced side force (4.E58 to 4.E67).
+    let shyk: f64 = p.rhy1 + p.rhy2 * dfz
+    let eyk: f64 = mfMin(1.0, p.rey1 + p.rey2 * dfz)
+    let cyk: f64 = p.rcy1
+    let byk: f64 = (p.rby1 + p.rby4 * gs * gs) * cos(atan(p.rby2 * (as0 - p.rby3))) * sc.lyka
+    let ks: f64 = kappa + shyk
+    let gyk: f64 = cos(cyk * atan(byk * ks - eyk * (byk * ks - atan(byk * ks)))) / cos(cyk * atan(byk * shyk - eyk * (byk * shyk - atan(byk * shyk))))
+    let dvyk: f64 = lat.muy * fz * (p.rvy1 + p.rvy2 * dfz + p.rvy3 * gs) * cos(atan(p.rvy4 * as0))
+    let svyk: f64 = dvyk * sin(p.rvy5 * atan(p.rvy6 * kappa)) * sc.lvyka
+    let fx: f64 = gxa * fx0
+    let fy: f64 = gyk * fy0 + svyk
+    # Aligning moment (4.E31 to 4.E49 with the combined-slip equivalents).
+    let lmuYp: f64 = mfLmuPrime(sc.lmuy, sc.lmuv, vs, p.longVl)
+    let kyd: f64 = lat.ky - 1.0e-6
+    let ratio: f64 = lon.kx / kyd
+    let sht: f64 = p.qhz1 + p.qhz2 * dfz + (p.qhz3 + p.qhz4 * dfz) * gs
+    let alt: f64 = as0 + sht
+    let alteq: f64 = mfSgn(alt) * sqrt(alt * alt + ratio * ratio * kappa * kappa)
+    let bt: f64 = (p.qbz1 + p.qbz2 * dfz + p.qbz3 * dfz * dfz) * (1.0 + p.qbz4 * gs + p.qbz5 * mfAbs(gs)) * sc.lky / mfLmuStar(sc.lmuy, sc.lmuv, vs, p.longVl)
+    let ct: f64 = p.qcz1
+    let dt: f64 = fz * (p.r0 / f0) * (p.qdz1 + p.qdz2 * dfz) * (1.0 - p.ppz1 * dpi) * (1.0 + p.qdz3 * gs + p.qdz4 * gs * gs) * sc.ltr
+    let et: f64 = mfMin(1.0, (p.qez1 + p.qez2 * dfz + p.qez3 * dfz * dfz) * (1.0 + (p.qez4 + p.qez5 * gs) * (2.0 / 3.141592653589793) * atan(bt * ct * alt)))
+    let cosA: f64 = cos(al)
+    let trail: f64 = dt * cos(ct * atan(bt * alteq - et * (bt * alteq - atan(bt * alteq)))) * cosA
+    let shf: f64 = lat.shy + lat.svy / kyd
+    let alr: f64 = as0 + shf
+    let alreq: f64 = mfSgn(alr) * sqrt(alr * alr + ratio * ratio * kappa * kappa)
+    let br: f64 = p.qbz9 * sc.lky / mfLmuStar(sc.lmuy, sc.lmuv, vs, p.longVl) + p.qbz10 * lat.by * lat.cy
+    let dr: f64 = fz * p.r0 * ((p.qdz6 + p.qdz7 * dfz) * sc.lres + ((p.qdz8 + p.qdz9 * dfz) * (1.0 + p.ppz2 * dpi) + (p.qdz10 + p.qdz11 * dfz) * mfAbs(gs)) * gs * sc.lkzc) * lmuYp
+    let mzr: f64 = dr * cos(atan(br * alreq)) * cosA
+    let fyp: f64 = fy - svyk
+    let sarm: f64 = p.r0 * (p.ssz1 + p.ssz2 * fy / f0 + (p.ssz3 + p.ssz4 * dfz) * gs) * sc.ls
+    let mz: f64 = -trail * fyp + mzr + sarm * fx
+    # Overturning moment (4.E69) and rolling resistance (4.E70).
+    let fyn: f64 = fy / f0
+    let mx: f64 = p.r0 * fz * sc.lmx * (p.qsx1 * sc.lvmx - p.qsx2 * gs * (1.0 + p.ppmx1 * dpi) + p.qsx3 * fyn
+        + p.qsx4 * cos(p.qsx5 * atan((p.qsx6 * fz / f0) * (p.qsx6 * fz / f0))) * sin(p.qsx7 * gs + p.qsx8 * atan(p.qsx9 * fyn))
+        + p.qsx10 * atan(p.qsx11 * fyn) * gs)
+    let vr: f64 = vx / p.longVl
+    let my: f64 = -fz * p.r0 * (p.qsy1 + p.qsy2 * fx / f0 + p.qsy3 * mfAbs(vr) + p.qsy4 * vr * vr * vr * vr + (p.qsy5 + p.qsy6 * fz / f0) * gs * gs) * pow(fz / f0, p.qsy7) * pow(pressure / p.nomPressure, p.qsy8) * sc.lmy
+    return MfForces { fx: fx, fy: fy, mz: mz, mx: mx, my: my, muX: lon.mux, muY: lat.muy, kx: lon.kx, ky: lat.ky, trail: trail, fx0: fx0, fy0: fy0 }
+}

@@ -1,0 +1,409 @@
+# @module thermal.tnet
+# Generic lumped thermal network, integrated with backward Euler and Newton iteration.
+#
+# Model. Node i holds temperature T_i [K] and heat capacity C_i [J/K]. A node with fixed = 1
+# is a boundary node: its temperature is an input and it has no capacity. A link carries heat
+# from node a to node b:
+#   kind 0 (TN_LINEAR)    q = G (T_a - T_b)            G in W/K. Conduction and convection.
+#   kind 1 (TN_RADIATION) q = R (T_a^4 - T_b^4)        R = emissivity * sigma * area * view factor, W/K^4.
+#   kind 2 (TN_ADVECTION) q = G (T_a - T_b) into b only  G = mdot cp in W/K. Fluid streams a to b. The
+#                         upstream node a is not changed by the link, because its own inflow carries
+#                         the energy it sends on. A loop whose nodes each have equal inflow and
+#                         outflow conserves energy exactly. Mixed fluid nodes with a well mixed volume
+#                         are modelled as one tank per node, C dT/dt = sum of mdot cp (T_up - T).
+# A convective link is a linear link whose G = h A is refreshed by the caller before each step
+# (see thermal.tcorr for h correlations). q is in W.
+#
+# Equation. For each free node
+#   C_i (T_i - T_i0) / dt = S_i - sum over links leaving i of q + sum over links entering i of q
+# with every q evaluated at the new temperatures (backward Euler, Incropera 6th ed. section 5.9,
+# Bergman and Lavine 7th ed. section 5.9). The method is first order in dt and A-stable, so a
+# stiff network with time constants from milliseconds to hours takes one step of any size. The
+# radiation term is nonlinear and is solved by Newton iteration on the free nodes. A network with
+# only linear links converges in one iteration.
+#
+# Energy. Because every q is taken at the new state, the discrete balance
+#   sum C_i (T_i - T_i0) = dt (sum S_i - boundary heat flow)
+# holds to the solver tolerance for any dt. tn_boundary_out returns the boundary heat flow.
+#
+# Storage is allocated once by tn_new. A network is one value of type TnNet. Step functions
+# change it through a pointer. tn_clone makes an independent copy.
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+    function fabs(x: f64) -> f64
+}
+
+export struct TnNet {
+    n: i32,
+    nmax: i32,
+    nl: i32,
+    nlmax: i32,
+    nonlinear: i32,
+    iters: i32,
+    T: ptr<f64>,
+    C: ptr<f64>,
+    S: ptr<f64>,
+    fixed: ptr<i32>,
+    la: ptr<i32>,
+    lb: ptr<i32>,
+    lk: ptr<i32>,
+    lg: ptr<f64>,
+    lq: ptr<f64>,
+    J: ptr<f64>,
+    F: ptr<f64>,
+    map: ptr<i32>,
+    T0: ptr<f64>
+}
+
+export function tn_new(nmax: i32, nlmax: i32) -> TnNet {
+    return TnNet {
+        n: 0, nmax: nmax, nl: 0, nlmax: nlmax, nonlinear: 0, iters: 0,
+        T: calloc(nmax as i64, 8) as ptr<f64>,
+        C: calloc(nmax as i64, 8) as ptr<f64>,
+        S: calloc(nmax as i64, 8) as ptr<f64>,
+        fixed: calloc(nmax as i64, 4) as ptr<i32>,
+        la: calloc(nlmax as i64, 4) as ptr<i32>,
+        lb: calloc(nlmax as i64, 4) as ptr<i32>,
+        lk: calloc(nlmax as i64, 4) as ptr<i32>,
+        lg: calloc(nlmax as i64, 8) as ptr<f64>,
+        lq: calloc(nlmax as i64, 8) as ptr<f64>,
+        J: calloc((nmax * nmax) as i64, 8) as ptr<f64>,
+        F: calloc(nmax as i64, 8) as ptr<f64>,
+        map: calloc(nmax as i64, 4) as ptr<i32>,
+        T0: calloc(nmax as i64, 8) as ptr<f64>
+    }
+}
+
+export function tn_free(net: ptr<TnNet>) -> void {
+    free(net.T as ptr<void>)
+    free(net.C as ptr<void>)
+    free(net.S as ptr<void>)
+    free(net.fixed as ptr<void>)
+    free(net.la as ptr<void>)
+    free(net.lb as ptr<void>)
+    free(net.lk as ptr<void>)
+    free(net.lg as ptr<void>)
+    free(net.lq as ptr<void>)
+    free(net.J as ptr<void>)
+    free(net.F as ptr<void>)
+    free(net.map as ptr<void>)
+    free(net.T0 as ptr<void>)
+}
+
+# Free node with capacity c [J/K] and initial temperature t0 [K]. Returns its index.
+export function tn_node(net: ptr<TnNet>, t0: f64, c: f64) -> i32 {
+    let i: i32 = net.n
+    net.T[i] = t0
+    net.C[i] = c
+    net.S[i] = 0.0
+    net.fixed[i] = 0
+    net.n = i + 1
+    return i
+}
+
+# Boundary node held at temperature t [K].
+export function tn_boundary(net: ptr<TnNet>, t: f64) -> i32 {
+    let i: i32 = net.n
+    net.T[i] = t
+    net.C[i] = 0.0
+    net.S[i] = 0.0
+    net.fixed[i] = 1
+    net.n = i + 1
+    return i
+}
+
+# Linear link, g in W/K. Returns the link index.
+export function tn_link(net: ptr<TnNet>, a: i32, b: i32, g: f64) -> i32 {
+    let l: i32 = net.nl
+    net.la[l] = a
+    net.lb[l] = b
+    net.lk[l] = 0
+    net.lg[l] = g
+    net.nl = l + 1
+    return l
+}
+
+# Radiative link, r = emissivity * sigma * area * view factor in W/K^4.
+export function tn_radiation(net: ptr<TnNet>, a: i32, b: i32, r: f64) -> i32 {
+    let l: i32 = net.nl
+    net.la[l] = a
+    net.lb[l] = b
+    net.lk[l] = 1
+    net.lg[l] = r
+    net.nl = l + 1
+    net.nonlinear = 1
+    return l
+}
+
+# Advective link: fluid with capacity rate g = mdot cp [W/K] flows from a to b.
+export function tn_advection(net: ptr<TnNet>, a: i32, b: i32, g: f64) -> i32 {
+    let l: i32 = net.nl
+    net.la[l] = a
+    net.lb[l] = b
+    net.lk[l] = 2
+    net.lg[l] = g
+    net.nl = l + 1
+    return l
+}
+
+export function tn_set_g(net: ptr<TnNet>, l: i32, g: f64) -> void {
+    net.lg[l] = g
+}
+
+export function tn_set_source(net: ptr<TnNet>, i: i32, watts: f64) -> void {
+    net.S[i] = watts
+}
+
+export function tn_add_source(net: ptr<TnNet>, i: i32, watts: f64) -> void {
+    net.S[i] = net.S[i] + watts
+}
+
+export function tn_set_temp(net: ptr<TnNet>, i: i32, t: f64) -> void {
+    net.T[i] = t
+}
+
+export function tn_temp(net: ptr<TnNet>, i: i32) -> f64 {
+    return net.T[i]
+}
+
+export function tn_set_capacity(net: ptr<TnNet>, i: i32, c: f64) -> void {
+    net.C[i] = c
+}
+
+# Sum of C_i T_i over free nodes [J], measured from 0 K. Only differences are meaningful.
+export function tn_stored(net: ptr<TnNet>) -> f64 {
+    let mut e: f64 = 0.0
+    for i in 0 to net.n {
+        if net.fixed[i] == 0 {
+            e = e + net.C[i] * net.T[i]
+        }
+    }
+    return e
+}
+
+# Heat flow of link l from a to b [W] at the current temperatures.
+export function tn_link_flow(net: ptr<TnNet>, l: i32) -> f64 {
+    let ta: f64 = net.T[net.la[l]]
+    let tb: f64 = net.T[net.lb[l]]
+    if net.lk[l] == 1 {
+        let a2: f64 = ta * ta
+        let b2: f64 = tb * tb
+        return net.lg[l] * (a2 * a2 - b2 * b2)
+    }
+    return net.lg[l] * (ta - tb)
+}
+
+# Heat flow entering boundary nodes [W] at the current temperatures. Positive means the network
+# is losing heat to its boundaries.
+export function tn_boundary_out(net: ptr<TnNet>) -> f64 {
+    let mut out: f64 = 0.0
+    for l in 0 to net.nl {
+        let a: i32 = net.la[l]
+        let b: i32 = net.lb[l]
+        let q: f64 = tn_link_flow(net, l)
+        if net.lk[l] == 2 {
+            # only node b receives heat
+            if net.fixed[a] == 1 and net.fixed[b] == 0 {
+                out = out - q
+            }
+        } else {
+            if net.fixed[b] == 1 and net.fixed[a] == 0 {
+                out = out + q
+            }
+            if net.fixed[a] == 1 and net.fixed[b] == 0 {
+                out = out - q
+            }
+        }
+    }
+    return out
+}
+
+# Total source power into free nodes [W].
+export function tn_source_total(net: ptr<TnNet>) -> f64 {
+    let mut s: f64 = 0.0
+    for i in 0 to net.n {
+        if net.fixed[i] == 0 {
+            s = s + net.S[i]
+        }
+    }
+    return s
+}
+
+# Solve J x = rhs in place by Gaussian elimination with partial pivoting. J is m x m, row major.
+# On return rhs holds x.
+function tn_solve(J: ptr<f64>, rhs: ptr<f64>, m: i32) -> void {
+    for k in 0 to m {
+        let mut p: i32 = k
+        let mut best: f64 = fabs(J[k * m + k])
+        for i in (k + 1) to m {
+            let v: f64 = fabs(J[i * m + k])
+            if v > best {
+                best = v
+                p = i
+            }
+        }
+        if p != k {
+            for j in 0 to m {
+                let t: f64 = J[k * m + j]
+                J[k * m + j] = J[p * m + j]
+                J[p * m + j] = t
+            }
+            let tr: f64 = rhs[k]
+            rhs[k] = rhs[p]
+            rhs[p] = tr
+        }
+        let d: f64 = J[k * m + k]
+        for i in (k + 1) to m {
+            let f: f64 = J[i * m + k] / d
+            if f != 0.0 {
+                for j in k to m {
+                    J[i * m + j] = J[i * m + j] - f * J[k * m + j]
+                }
+                rhs[i] = rhs[i] - f * rhs[k]
+            }
+        }
+    }
+    let mut i: i32 = m - 1
+    while i >= 0 {
+        let mut s: f64 = rhs[i]
+        for j in (i + 1) to m {
+            s = s - J[i * m + j] * rhs[j]
+        }
+        rhs[i] = s / J[i * m + i]
+        i = i - 1
+    }
+}
+
+# One Newton solve. inv_dt = 1/dt for a transient step and 0 for the steady state.
+function tn_newton(net: ptr<TnNet>, inv_dt: f64) -> i32 {
+    let mut m: i32 = 0
+    for i in 0 to net.n {
+        net.T0[i] = net.T[i]
+        if net.fixed[i] == 0 {
+            net.map[i] = m
+            m = m + 1
+        } else {
+            net.map[i] = -1
+        }
+    }
+    if m == 0 {
+        return 0
+    }
+    let mut iter: i32 = 0
+    let mut done: bool = false
+    while not done and iter < 30 {
+        iter = iter + 1
+        for r in 0 to m * m {
+            net.J[r] = 0.0
+        }
+        for i in 0 to net.n {
+            let r: i32 = net.map[i]
+            if r >= 0 {
+                net.F[r] = net.C[i] * (net.T[i] - net.T0[i]) * inv_dt - net.S[i]
+                net.J[r * m + r] = net.C[i] * inv_dt
+            }
+        }
+        for l in 0 to net.nl {
+            let a: i32 = net.la[l]
+            let b: i32 = net.lb[l]
+            let ta: f64 = net.T[a]
+            let tb: f64 = net.T[b]
+            let mut q: f64 = 0.0
+            let mut ga: f64 = 0.0
+            let mut gb: f64 = 0.0
+            let kind: i32 = net.lk[l]
+            if kind == 1 {
+                let a2: f64 = ta * ta
+                let b2: f64 = tb * tb
+                q = net.lg[l] * (a2 * a2 - b2 * b2)
+                ga = 4.0 * net.lg[l] * a2 * ta
+                gb = 4.0 * net.lg[l] * b2 * tb
+            } else {
+                q = net.lg[l] * (ta - tb)
+                ga = net.lg[l]
+                gb = net.lg[l]
+            }
+            let ra: i32 = net.map[a]
+            let rb: i32 = net.map[b]
+            if kind == 2 {
+                # heat enters b only: F_b -= q, dq/dTa = G, dq/dTb = -G
+                if rb >= 0 {
+                    net.F[rb] = net.F[rb] - q
+                    net.J[rb * m + rb] = net.J[rb * m + rb] + gb
+                    if ra >= 0 {
+                        net.J[rb * m + ra] = net.J[rb * m + ra] - ga
+                    }
+                }
+            } else {
+                if ra >= 0 {
+                    net.F[ra] = net.F[ra] + q
+                    net.J[ra * m + ra] = net.J[ra * m + ra] + ga
+                    if rb >= 0 {
+                        net.J[ra * m + rb] = net.J[ra * m + rb] - gb
+                    }
+                }
+                if rb >= 0 {
+                    net.F[rb] = net.F[rb] - q
+                    net.J[rb * m + rb] = net.J[rb * m + rb] + gb
+                    if ra >= 0 {
+                        net.J[rb * m + ra] = net.J[rb * m + ra] - ga
+                    }
+                }
+            }
+        }
+        for r in 0 to m {
+            net.F[r] = -net.F[r]
+        }
+        tn_solve(net.J, net.F, m)
+        let mut worst: f64 = 0.0
+        for i in 0 to net.n {
+            let r: i32 = net.map[i]
+            if r >= 0 {
+                net.T[i] = net.T[i] + net.F[r]
+                if fabs(net.F[r]) > worst {
+                    worst = fabs(net.F[r])
+                }
+            }
+        }
+        if worst < 1.0e-10 or net.nonlinear == 0 {
+            done = true
+        }
+    }
+    net.iters = iter
+    return iter
+}
+
+# Advance the network by dt [s]. Returns the number of Newton iterations used.
+export function tn_step(net: ptr<TnNet>, dt: f64) -> i32 {
+    return tn_newton(net, 1.0 / dt)
+}
+
+# Replace the free node temperatures by the steady state for the present sources and boundaries.
+# The network needs a path from every free node to a boundary node. The start temperatures of a
+# network with radiation links should be positive and near the answer.
+export function tn_steady(net: ptr<TnNet>) -> i32 {
+    return tn_newton(net, 0.0)
+}
+
+# Independent copy with its own storage.
+export function tn_clone(net: ptr<TnNet>) -> TnNet {
+    let mut c: TnNet = tn_new(net.nmax, net.nlmax)
+    c.n = net.n
+    c.nl = net.nl
+    c.nonlinear = net.nonlinear
+    for i in 0 to net.n {
+        c.T[i] = net.T[i]
+        c.C[i] = net.C[i]
+        c.S[i] = net.S[i]
+        c.fixed[i] = net.fixed[i]
+    }
+    for l in 0 to net.nl {
+        c.la[l] = net.la[l]
+        c.lb[l] = net.lb[l]
+        c.lk[l] = net.lk[l]
+        c.lg[l] = net.lg[l]
+    }
+    return c
+}

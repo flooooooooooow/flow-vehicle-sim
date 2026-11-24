@@ -1,0 +1,40 @@
+import vehicle.hifi { HvParams, HvState, HvInput, HvResult, hvStep }
+import vehicle.hifipreset { hpSaloon, hpAtRest }
+import vehicle.hifienergy { HvEnergy, HvPower, heEnergy, hePower }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.roadsurface { RoadSurface, rsfFlat }
+import vehicle.vmath { absd }
+
+function main() -> i32 {
+    let p: HvParams = hpSaloon(dtrCombustionSaloon(), false)
+    let mut s: HvState = hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1)
+    let road: RoadSurface = rsfFlat()
+    let u: HvInput = HvInput { steerWheel: 0.0, steerWheelRate: 0.0, throttle: 1.0, brake: 0.0, clutch: -1.0, gearRequest: -1, regen: 0.0, torqueCut: 0.0, ambient: 20.0, roadTemperature: 25.0, absOn: 0, tcsOn: 0, escOn: 0, handbrake: 0.0 }
+    let dt: f64 = 0.001
+    let e0: HvEnergy = heEnergy(s, p, road)
+    let mut work: f64 = 0.0
+    let mut inEnergy: f64 = 0.0
+    for i in 0 to 6000 {
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        let pw: HvPower = hePower(r.diag, s, p, road)
+        work = work + (pw.input - pw.dissipated) * dt
+        inEnergy = inEnergy + pw.input * dt
+        s = r.state
+        if i % 1000 == 0 {
+            let e: HvEnergy = heEnergy(s, p, road)
+            println(i)
+            println(e.total - e0.total)
+            println(work)
+            println(pw.input)
+        }
+    }
+    let e1: HvEnergy = heEnergy(s, p, road)
+    let dE: f64 = e1.total - e0.total
+    println("dE, work, input (kJ):")
+    println(dE / 1000.0)
+    println(work / 1000.0)
+    println(inEnergy / 1000.0)
+    println("residual relative to input energy:")
+    println((dE - work) / inEnergy)
+    return 0
+}

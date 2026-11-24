@@ -1,0 +1,147 @@
+# @module vehicle.suspension
+# Per-corner suspension. The wheel hub (unsprung mass) is advanced by
+# herbie.vehicle.quarterCarStep with the chassis attachment point prescribed.
+# Gravity is not part of that kernel, so the kernel coordinates are measured
+# from static equilibrium: spring, damper and tire forces are deviations from
+# the static values. The static preload (ms g up on the chassis, down on the
+# hub) and the static tire load N0 = (ms + mu) g are added here.
+# Bump and rebound stops are not in the kernel. They are piecewise linear
+# springs added here, with the reaction applied to the hub as a velocity change.
+
+import herbie.vehicle { QuarterCarParameters, QuarterCarState, quarterCarStep }
+import vehicle.vmath { maxd, mind }
+
+export struct CornerSpec {
+    sprungMass: f64,
+    unsprungMass: f64,
+    springRate: f64,
+    damperRate: f64,
+    tireStiffness: f64,
+    tireDamping: f64,
+    bumpTravel: f64,
+    reboundTravel: f64,
+    stopRate: f64,
+    hubToAttachment: f64,
+    tireFreeRadius: f64
+}
+
+export struct CornerState {
+    hubHeight: f64,
+    hubVelocity: f64,
+    spin: f64,
+    spinAngle: f64,
+    inContact: bool
+}
+
+export struct CornerForces {
+    suspension: f64,
+    stop: f64,
+    normal: f64,
+    tireDeflection: f64
+}
+
+export function staticTireLoad(c: CornerSpec) -> f64 {
+    return (c.sprungMass + c.unsprungMass) * 9.80665
+}
+
+export function staticTireDeflection(c: CornerSpec) -> f64 {
+    return staticTireLoad(c) / c.tireStiffness
+}
+
+# Hub height at static equilibrium above flat ground at height 0.
+export function restHubHeight(c: CornerSpec) -> f64 {
+    return c.tireFreeRadius - staticTireDeflection(c)
+}
+
+export function springSag(c: CornerSpec) -> f64 {
+    return c.sprungMass * 9.80665 / c.springRate
+}
+
+# Extension of the spring beyond its static length (negative = compressed).
+export function suspensionExtension(c: CornerSpec, attachmentHeight: f64, hubHeight: f64) -> f64 {
+    return attachmentHeight - hubHeight - c.hubToAttachment
+}
+
+# Stop force on the chassis, positive up. extension is relative to static.
+export function stopForce(c: CornerSpec, extension: f64) -> f64 {
+    let mut f: f64 = 0.0
+    if extension < -c.bumpTravel {
+        f = c.stopRate * (-c.bumpTravel - extension)
+    }
+    if extension > c.reboundTravel {
+        f = -c.stopRate * (extension - c.reboundTravel)
+    }
+    return f
+}
+
+# Forces from the current state: vertical force on the chassis (spring, damper,
+# static preload, stop), and the tire normal load. extensionRate is d(extension)/dt.
+export function cornerForces(c: CornerSpec, attachmentHeight: f64, attachmentVelocity: f64,
+                             hubHeight: f64, hubVelocity: f64, groundHeight: f64, groundRate: f64) -> CornerForces {
+    let ext: f64 = suspensionExtension(c, attachmentHeight, hubHeight)
+    let extRate: f64 = attachmentVelocity - hubVelocity
+    let dev: f64 = c.springRate * ext + c.damperRate * extRate
+    let stop: f64 = stopForce(c, ext)
+    let preload: f64 = c.sprungMass * 9.80665
+    # Tire deviation from the static compression, measured upward from the rest hub height.
+    let tireDev: f64 = (hubHeight - (groundHeight + restHubHeight(c)))
+    let deflection: f64 = staticTireDeflection(c) - tireDev
+    let mut n: f64 = 0.0
+    if deflection > 0.0 {
+        n = staticTireLoad(c) - c.tireStiffness * tireDev - c.tireDamping * (hubVelocity - groundRate)
+    }
+    return CornerForces {
+        suspension: preload - dev + stop,
+        stop: stop,
+        normal: maxd(n, 0.0),
+        tireDeflection: deflection
+    }
+}
+
+# Advance the hub one step. The kernel's sprung coordinate is the prescribed
+# attachment point (shifted by the rest geometry), the road input is the rest
+# hub height over the ground. Contact is decided from the start-of-step state:
+# without contact the tire spring is removed and gravity on the hub is restored.
+export function hubStep(c: CornerSpec, hubHeight: f64, hubVelocity: f64, attachmentHeight: f64,
+                        attachmentVelocity: f64, groundHeight: f64, groundRate: f64,
+                        stopForceOnChassis: f64, dt: f64) -> CornerState {
+    let deflection: f64 = staticTireDeflection(c) - (hubHeight - (groundHeight + restHubHeight(c)))
+    let touching: bool = deflection > 0.0
+    let mut kt: f64 = 0.0
+    let mut ct: f64 = 0.0
+    if touching {
+        kt = c.tireStiffness
+        ct = c.tireDamping
+    }
+    let p: QuarterCarParameters = QuarterCarParameters {
+        sprungMass: c.sprungMass, unsprungMass: c.unsprungMass,
+        suspensionStiffness: c.springRate, suspensionDamping: c.damperRate,
+        tireStiffness: kt, tireDamping: ct
+    }
+    let s: QuarterCarState = QuarterCarState {
+        sprungPosition: attachmentHeight - c.hubToAttachment,
+        sprungVelocity: attachmentVelocity,
+        unsprungPosition: hubHeight,
+        unsprungVelocity: hubVelocity
+    }
+    # The kernel integrates the sprung mass too. Its output is discarded:
+    # the chassis is advanced by the 6-DOF body. A very heavy sprung mass keeps
+    # the attachment point nearly fixed during the sub-step.
+    let heavy: QuarterCarParameters = QuarterCarParameters {
+        sprungMass: 1.0e6, unsprungMass: p.unsprungMass,
+        suspensionStiffness: p.suspensionStiffness, suspensionDamping: p.suspensionDamping,
+        tireStiffness: p.tireStiffness, tireDamping: p.tireDamping
+    }
+    let n: QuarterCarState = quarterCarStep(s, heavy, groundHeight + restHubHeight(c), groundRate, dt)
+    let mut vel: f64 = n.unsprungVelocity
+    # Stop reaction on the hub, and gravity on the hub when the tire has lost contact.
+    vel = vel - stopForceOnChassis * dt / c.unsprungMass
+    if not touching {
+        vel = vel - staticTireLoad(c) * dt / c.unsprungMass
+    }
+    return CornerState {
+        hubHeight: n.unsprungPosition + (vel - n.unsprungVelocity) * dt,
+        hubVelocity: vel,
+        spin: 0.0, spinAngle: 0.0, inContact: touching
+    }
+}

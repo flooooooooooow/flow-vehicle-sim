@@ -1,0 +1,58 @@
+import vehicle.metrics.csvout { CsvOut, csvOpen, csvRow, csvClose, csvFormat }
+import vehicle.numeric { nmAlloc }
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+    function strtod(s: ptr<u8>, end: ptr<void>) -> f64
+}
+
+# Format, then parse back with strtod, and return the relative round-trip error.
+function roundTrip(x: f64) -> f64 {
+    let buf: ptr<u8> = malloc(64) as ptr<u8>
+    let n: i32 = csvFormat(buf, 0, x)
+    buf[n] = 0 as u8
+    let y: f64 = strtod(buf, null)
+    let mut d: f64 = y - x
+    if d < 0.0 {
+        d = -d
+    }
+    let mut m: f64 = x
+    if m < 0.0 {
+        m = -m
+    }
+    if m == 0.0 {
+        return d
+    }
+    return d / m
+}
+
+function main() -> i32 {
+    let tests: array<f64, 14> = [0.0, 1.0, -1.0, 3.14159265358979, 0.000123456789, -0.5, 123456.789012, 1.0e9, 6.02e23, 1.5e-9, -2.5e-12, 99999.99999999, 0.99999999999, 12345678.9]
+    let mut worst: f64 = 0.0
+    for i in 0 to 14 {
+        let e: f64 = roundTrip(tests[i])
+        if e > worst {
+            worst = e
+        }
+    }
+    println("worst relative round-trip error x1e12:")
+    println(worst * 1.0e12)
+    if worst > 1.0e-8 {
+        println("FAIL csv round trip")
+        return 1
+    }
+    let row: ptr<f64> = nmAlloc(3)
+    row[0] = 1.5
+    row[1] = -0.001
+    row[2] = 100.0
+    let mut o: CsvOut = csvOpen("/tmp/vehicle_csvout_test.csv", "a,b,c", 3)
+    csvRow(&o, row)
+    csvRow(&o, row)
+    let rows: i32 = csvClose(&o)
+    if rows != 2 {
+        println("FAIL rows")
+        return 2
+    }
+    println("PASS csvout")
+    return 0
+}

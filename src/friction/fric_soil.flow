@@ -1,0 +1,74 @@
+# @module friction.fric_soil
+# Deformable ground: Bekker sinkage, compaction resistance and the Janosi-Hanamoto shear curve.
+#
+# Equations (Wong, Theory of Ground Vehicles, 4th ed. (2008), chapter 2; Bekker, Introduction to
+# Terrain-Vehicle Systems (1969)):
+#   pressure sinkage      p = (kc / b + kphi) z^n                                  (Bekker)
+#   rigid wheel sinkage   z = (3 W / (b (3 - n) (kc / b + kphi) sqrt(D)))^(2 / (2 n + 1))
+#   compaction drag       Rc = b (kc / b + kphi) z^(n + 1) / (n + 1)
+#   contact length        L = (D / 2) acos(1 - 2 z / D)
+#   shear strength        tau_max = c + p tan(phi),  F_max = b L c + W tan(phi)
+#   shear displacement    tau = tau_max (1 - exp(-j / K))          (Janosi and Hanamoto, 1961)
+#   thrust at slip i      F = F_max (1 - (K / (i L)) (1 - exp(-i L / K)))
+# b is the tire width, D the tire diameter, W the load. kc, kphi, n, c, phi, K come from the
+# surface table. The wheel is treated as rigid. A pneumatic tire flattens on firm soil, so the
+# real contact is longer and the sinkage and compaction drag are lower than computed here. This
+# is a documented limit (docs/tire-friction.md).
+
+export struct FricSoil {
+    sinkage: f64,
+    contactLength: f64,
+    compaction: f64,
+    fmax: f64,
+    muCeiling: f64
+}
+
+# Sinkage of a rigid wheel (m).
+export function fric_soil_sinkage(n: f64, kc: f64, kphi: f64, w: f64, b: f64, d: f64) -> f64 {
+    if w <= 0.0 {
+        return 0.0
+    }
+    let stiff: f64 = kc / b + kphi
+    let base: f64 = 3.0 * w / (b * (3.0 - n) * stiff * sqrt(d))
+    return pow(base, 2.0 / (2.0 * n + 1.0))
+}
+
+# Compaction resistance by the integral of the pressure, b (kc / b + kphi) z^(n + 1) / (n + 1) (N).
+export function fric_soil_compaction(n: f64, kc: f64, kphi: f64, b: f64, z: f64) -> f64 {
+    return b * (kc / b + kphi) * pow(z, n + 1.0) / (n + 1.0)
+}
+
+# The closed form of Wong for the same quantity as a function of the load only (N).
+export function fric_soil_compaction_closed(n: f64, kc: f64, kphi: f64, w: f64, b: f64, d: f64) -> f64 {
+    let e: f64 = (2.0 * n + 2.0) / (2.0 * n + 1.0)
+    return pow(3.0 * w / sqrt(d), e) / (pow(3.0 - n, e) * (n + 1.0) * pow(kc + b * kphi, 1.0 / (2.0 * n + 1.0)))
+}
+
+export function fric_soil_contact_length(d: f64, z: f64) -> f64 {
+    let mut a: f64 = 1.0 - 2.0 * z / d
+    if a < -1.0 {
+        a = -1.0
+    }
+    return 0.5 * d * acos(a)
+}
+
+export function fric_soil_state(n: f64, kc: f64, kphi: f64, c: f64, phi: f64, w: f64, b: f64, d: f64) -> FricSoil {
+    let z: f64 = fric_soil_sinkage(n, kc, kphi, w, b, d)
+    let l: f64 = fric_soil_contact_length(d, z)
+    let rc: f64 = fric_soil_compaction(n, kc, kphi, b, z)
+    let fmax: f64 = b * l * c + w * tan(phi)
+    let mut mu: f64 = 0.0
+    if w > 0.0 {
+        mu = fmax / w
+    }
+    return FricSoil { sinkage: z, contactLength: l, compaction: rc, fmax: fmax, muCeiling: mu }
+}
+
+# Thrust as a fraction of F_max at slip magnitude i, shear modulus K and contact length L.
+export function fric_soil_thrust_fraction(slip: f64, l: f64, k: f64) -> f64 {
+    let x: f64 = slip * l / k
+    if x < 1.0e-6 {
+        return 0.5 * x
+    }
+    return 1.0 - (1.0 - exp(-x)) / x
+}

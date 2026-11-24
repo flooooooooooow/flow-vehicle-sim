@@ -1,0 +1,67 @@
+# Dual-number sensitivity of indicated work to spark advance against finite differences, and the
+# MBT advance found by Newton's method on that gradient against a sweep.
+import engine.eng_util { eng_abs, eng_max }
+import engine.eng_testkit { etk_check, etk_near, etk_rel, etk_finish }
+import engine.eng_dual { EngD, eng_dc }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_engine { EngSys, eng_sys_new, eng_run_steady }
+import engine.eng_spark { EngReplay, eng_replay, eng_work_gradient, eng_mbt }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    let mut pr: EngParams = eng_params_skyactiv()
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    s.throttle = 1.0
+    s.adv = 20.0
+    eng_run_steady(s, 3000.0, 1.0e-4, 60)
+    # Sensitivity at several advances: dual against central differences with h = 0.5 and 1 degree.
+    let mut worst: f64 = 0.0
+    let mut a: f64 = 5.0
+    while a <= 40.0 {
+        let w: EngD = eng_work_gradient(s, 0, a)
+        let wp: f64 = eng_work_gradient(s, 0, a + 0.5).v
+        let wm: f64 = eng_work_gradient(s, 0, a - 0.5).v
+        let fd: f64 = (wp - wm) / 1.0
+        let wp1: f64 = eng_work_gradient(s, 0, a + 1.0).v
+        let wm1: f64 = eng_work_gradient(s, 0, a - 1.0).v
+        let fd1: f64 = (wp1 - wm1) / 2.0
+        let rich: f64 = (4.0 * fd - fd1) / 3.0
+        let err: f64 = eng_abs(w.d - rich)
+        printf("adv %5.1f  W %9.4f J  dual dW/da %9.5f  FD(0.5) %9.5f  FD(1.0) %9.5f  Richardson %9.5f  abs diff %.2e J/deg\n", a, w.v, w.d, fd, fd1, rich, err)
+        worst = eng_max(worst, err)
+        if eng_abs(w.d) > 1.0 {
+            etk_rel("dual vs Richardson FD", w.d, rich, 2.0e-3)
+        }
+        a = a + 5.0
+    }
+    etk_check("dual tangent within 2e-3 J/deg of the finite difference everywhere", worst < 2.0e-3)
+    # MBT: gradient Newton against a sweep with a parabola through the three best points.
+    let mbt: f64 = eng_mbt(s, 0, 12.0)
+    let mut best: f64 = -1.0e9
+    let mut best_a: f64 = 0.0
+    let mut x: f64 = 10.0
+    while x <= 40.0 {
+        let w: f64 = eng_work_gradient(s, 0, x).v
+        if w > best {
+            best = w
+            best_a = x
+        }
+        x = x + 0.5
+    }
+    # Parabolic refinement around the best grid point.
+    let w0: f64 = eng_work_gradient(s, 0, best_a).v
+    let wl: f64 = eng_work_gradient(s, 0, best_a - 0.5).v
+    let wr: f64 = eng_work_gradient(s, 0, best_a + 0.5).v
+    let refine: f64 = best_a + 0.5 * (wl - wr) / (2.0 * (wl - 2.0 * w0 + wr))
+    printf("MBT: gradient Newton %.4f deg, sweep (0.5 deg grid, parabola) %.4f deg\n", mbt, refine)
+    printf("gradient at the Newton solution %.2e J/deg\n", eng_work_gradient(s, 0, mbt).d)
+    etk_near("MBT gradient vs sweep (deg)", mbt, refine, 0.15)
+    etk_check("gradient at MBT near zero", eng_abs(eng_work_gradient(s, 0, mbt).d) < 5.0e-3)
+    # The work lost 5 degrees away from MBT is small and positive: the maximum is real.
+    let wm: f64 = eng_work_gradient(s, 0, mbt).v
+    etk_check("work at MBT exceeds work 5 degrees earlier and later", wm > eng_work_gradient(s, 0, mbt - 5.0).v and wm > eng_work_gradient(s, 0, mbt + 5.0).v)
+    return etk_finish()
+}

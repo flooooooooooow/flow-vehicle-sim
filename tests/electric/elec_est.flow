@@ -1,0 +1,139 @@
+# SOC and SOH estimation with injected sensor noise, and the empirical ageing model.
+# Estimation scenario. The true cell has capacity scale 0.92 and resistance scale 1.15 against the
+# nominal parameters the filter knows, temperature 25 C. Sensors: voltage noise sigma 5 mV, current noise
+# sigma 1 A and a current bias of +0.5 A (0.1 percent of a 500 A sensor span). The filter starts 20 percent
+# of SOC away from the truth. Compared with coulomb counting from the correct initial SOC and the same
+# biased current.
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import electric.cell { CellParams, CellState, CellOut, cell_params_nmc50, cell_state, cell_step }
+import electric.est { EkfState, EkfNoise, ekf_new, ekf_noise_default, ekf_step, ekf_sigma_z, soh_capacity }
+import electric.ageing { AgParams, AgState, ag_params_default, ag_state, ag_step, ag_closed_form, ag_capacity_factor, ag_resistance_factor }
+import electric.rng { rn_seed, rn_normal }
+
+extern {
+    function fabs(x: f64) -> f64
+    function pow(x: f64, y: f64) -> f64
+}
+
+function profile(t: f64) -> f64 {
+    return 12.0 + 50.0 * sin(6.283185307179586 * t / 180.0) + 30.0 * sin(6.283185307179586 * t / 47.0)
+}
+
+function test_ekf() -> void {
+    let mut p: CellParams = cell_params_nmc50()
+    let mut truth: CellState = cell_state(0.95, 298.15)
+    let cap_s: f64 = 0.92
+    let r_s: f64 = 1.15
+    rn_seed(777)
+    let mut f: EkfState = ekf_new(0.75, 0.25)
+    let noise: EkfNoise = ekf_noise_default()
+    let mut z_cc: f64 = 0.95
+    let dt: f64 = 1.0
+    let mut sq_ekf: f64 = 0.0
+    let mut sq_cc: f64 = 0.0
+    let mut count: i32 = 0
+    let mut err_600: f64 = 0.0
+    let mut final_ekf: f64 = 0.0
+    let mut final_cc: f64 = 0.0
+    let mut ah_passed: f64 = 0.0
+    let mut z_ekf_1500: f64 = 0.0
+    let mut ah_1500: f64 = 0.0
+    let mut z_ekf_end: f64 = 0.0
+    let n: i32 = 7200
+    for k in 0 to n {
+        let t: f64 = (k as f64) * dt
+        let i_true: f64 = profile(t)
+        let o: CellOut = cell_step(&p, &truth, i_true, dt, cap_s, r_s)
+        let v_meas: f64 = o.v + 0.005 * rn_normal()
+        let i_meas: f64 = i_true + 0.5 + 1.0 * rn_normal()
+        ekf_step(&f, &p, noise, i_meas, v_meas, 298.15, dt)
+        z_cc = z_cc - i_meas * dt / (3600.0 * p.q)
+        ah_passed = ah_passed + i_true * dt / 3600.0
+        if k == 1500 {
+            z_ekf_1500 = f.z
+            ah_1500 = ah_passed
+        }
+        if k == 600 {
+            err_600 = fabs(f.z - truth.soc)
+        }
+        if k >= 900 {
+            sq_ekf = sq_ekf + (f.z - truth.soc) * (f.z - truth.soc)
+            sq_cc = sq_cc + (z_cc - truth.soc) * (z_cc - truth.soc)
+            count = count + 1
+        }
+        final_ekf = f.z - truth.soc
+        final_cc = z_cc - truth.soc
+        z_ekf_end = f.z
+    }
+    let rmse_ekf: f64 = sqrt(sq_ekf / (count as f64))
+    let rmse_cc: f64 = sqrt(sq_cc / (count as f64))
+    tk_value("SOC truth at end", truth.soc)
+    tk_value("EKF error at 600 s (started 20 percent off)", err_600)
+    tk_value("EKF RMSE after 900 s", rmse_ekf)
+    tk_value("EKF final error", final_ekf)
+    tk_value("EKF sigma_z at end", ekf_sigma_z(&f))
+    tk_value("coulomb counting RMSE after 900 s", rmse_cc)
+    tk_value("coulomb counting final error", final_cc)
+    tk_check("EKF recovers from a 20 percent initial error: under 3 percent at 600 s", err_600 < 0.03)
+    tk_check("EKF RMSE under 2 percent after convergence", rmse_ekf < 0.02)
+    # The coulomb counter also uses the nominal capacity while the true cell has 0.92 of it, so its SOC
+    # change per amp hour is too small by 8 percent, and the bias adds on top.
+    tk_check("EKF RMSE is under half of the coulomb counting RMSE", rmse_ekf < 0.5 * rmse_cc)
+    # Closed form for the coulomb counter error: the true SOC falls by I dt / (3600 Q cap_s), the counter by
+    # (I + bias) dt / (3600 Q): error = -(1 - 1/cap_s) * (z0 - z) ... check at the end within the noise level.
+    let ah_total: f64 = ah_passed
+    let dz_true: f64 = 0.95 - truth.soc
+    let dz_cc: f64 = 0.95 - z_cc
+    let expect_cc: f64 = (ah_total + 0.5 * 7200.0 / 3600.0) / 50.0
+    tk_near("coulomb counter SOC change equals (Ah + bias Ah) / Q", dz_cc, expect_cc, 0.002)
+    tk_near("true SOC change equals Ah / (Q cap_s)", dz_true, ah_total / (50.0 * cap_s), 1.0e-9)
+    # SOH from two EKF SOC estimates 5000 s apart
+    let q_est: f64 = soh_capacity(ah_passed - ah_1500, z_ekf_1500, z_ekf_end, 50.0)
+    tk_value("SOH estimate (capacity ratio)", q_est)
+    tk_value("SOC span used", z_ekf_1500 - z_ekf_end)
+    tk_check("SOC span for SOH at least 0.3", z_ekf_1500 - z_ekf_end > 0.3)
+    tk_value("SOH error against the true 0.92", q_est - cap_s)
+    tk_check("SOH estimate within 0.04 of the truth", fabs(q_est - cap_s) < 0.04)
+}
+
+function test_ageing() -> void {
+    let mut p: AgParams = ag_params_default(1500.0, 50.0)
+    let mut s: AgState = ag_state()
+    let steps: i32 = 5000
+    let total: f64 = 30000.0
+    for k in 0 to steps {
+        ag_step(&p, &s, total / (steps as f64), 1.0, 298.15, 0.0)
+    }
+    let cf: f64 = ag_closed_form(&p, 298.15, 1.0, total)
+    tk_value("cycle loss after 30000 Ah at 25 C, 1 C", s.qCycle)
+    tk_value("closed form", cf)
+    tk_near("equivalent throughput integration equals closed form (constant condition)", s.qCycle, cf, 1.0e-9)
+    tk_near("life target: 20 percent at 1500 full cycles (75000 Ah)", ag_closed_form(&p, 298.15, 1.0, 75000.0), 0.2, 1.0e-12)
+    # temperature acceleration
+    let r45: f64 = ag_closed_form(&p, 318.15, 1.0, 30000.0) / ag_closed_form(&p, 298.15, 1.0, 30000.0)
+    let hand: f64 = exp((31700.0 - 370.3) / 8.314 * (1.0 / 298.15 - 1.0 / 318.15))
+    tk_near("45 C over 25 C loss ratio against the Arrhenius factor", r45, hand, 1.0e-9)
+    tk_value("loss ratio 45 C over 25 C", r45)
+    # changing conditions: 25 C then 45 C, no jump at the switch, between the two constant cases
+    let mut a: AgState = ag_state()
+    for k in 0 to 1000 {
+        ag_step(&p, &a, 15.0, 1.0, 298.15, 0.0)
+    }
+    let before: f64 = a.qCycle
+    ag_step(&p, &a, 1.0e-9, 1.0, 318.15, 0.0)
+    tk_near("no jump when the temperature changes", a.qCycle, before, 1.0e-7)
+    for k in 0 to 1000 {
+        ag_step(&p, &a, 15.0, 1.0, 318.15, 0.0)
+    }
+    let lo: f64 = ag_closed_form(&p, 298.15, 1.0, 30000.0)
+    let hi: f64 = ag_closed_form(&p, 318.15, 1.0, 30000.0)
+    tk_value("mixed 25 C then 45 C loss", a.qCycle)
+    tk_check("mixed history lies between the constant cases", a.qCycle > lo and a.qCycle < hi)
+    tk_check("capacity factor below 1 and resistance factor above 1", ag_capacity_factor(&a) < 1.0 and ag_resistance_factor(&p, &a) > 1.0)
+}
+
+function main() -> i32 {
+    test_ekf()
+    test_ageing()
+    return tk_finish()
+}

@@ -1,0 +1,209 @@
+# @module engine.eng_gas
+# Gas mixture properties used by the cylinder and the manifolds.
+#
+# The working fluid is two gases: fresh charge F (air and iso-octane vapour at the current
+# equivalence ratio, frozen composition from NASA polynomials) and burned gas B (equilibrium
+# products at the same equivalence ratio, from the table in eng_thermo). A volume of gas is
+# described by the masses mF and mB, the temperature T and the pressure p. Residual gas in a
+# cylinder or a manifold is B.
+#
+# Two sets of functions exist: f64 properties for the gas-exchange phase and manifolds, and
+# EngD (value and spark tangent) properties for the closed part of the cycle.
+
+import engine.eng_util { ENG_RU, eng_alloc, eng_abs, eng_max, eng_min, eng_uidx }
+import engine.eng_dual { EngD }
+import engine.eng_thermo { EngThermo, EngBurned, EngFresh, EngBtIdx, eng_th_new, eng_bt_new, eng_fresh_new, eng_fresh_h, eng_fresh_cp, eng_fresh_r, eng_fresh_u, eng_bt_h, eng_bt_u, eng_bt_r, eng_bt_locate, eng_bt_cp, eng_sp_cp, ENG_SP_FUEL, ENG_SP_O2, ENG_SP_N2, eng_afr_stoich }
+
+export struct EngFluid {
+    th: EngThermo,
+    bt: EngBurned,
+    fr: EngFresh,
+    phi: f64,
+    gm: i32,
+    gr: f64,
+    gcv: f64
+}
+
+export function eng_fluid_new(th: EngThermo, bt: EngBurned, phi: f64) -> EngFluid {
+    return EngFluid { th: th, bt: bt, fr: eng_fresh_new(th, phi), phi: phi, gm: 0, gr: 287.0, gcv: 718.0 }
+}
+
+# Ideal gas with constant specific heats for both gases (air-standard checks). gamma = cp/cv,
+# r in J/(kg K). Heat release is then added as heat (see eng_closed_step).
+export function eng_fluid_ideal(th: EngThermo, bt: EngBurned, phi: f64, gamma: f64, r: f64) -> EngFluid {
+    return EngFluid { th: th, bt: bt, fr: eng_fresh_new(th, phi), phi: phi, gm: 1, gr: r, gcv: r / (gamma - 1.0) }
+}
+
+# Same tables, new equivalence ratio.
+export function eng_fluid_with_phi(fl: EngFluid, phi: f64) -> EngFluid {
+    return EngFluid { th: fl.th, bt: fl.bt, fr: eng_fresh_new(fl.th, phi), phi: phi, gm: fl.gm, gr: fl.gr, gcv: fl.gcv }
+}
+
+function eng_ideal_bp(fl: EngFluid, T: EngD) -> EngBP {
+    let cv: f64 = fl.gcv
+    let cp: f64 = cv + fl.gr
+    return EngBP { h: EngD { v: cp * T.v, d: cp * T.d }, u: EngD { v: cv * T.v, d: cv * T.d }, r: EngD { v: fl.gr, d: 0.0 }, cp: cp }
+}
+
+# ---- Trilinear value and gradient ---------------------------------------------------------
+
+export struct EngTG {
+    v: f64,
+    dt: f64,
+    dlp: f64
+}
+
+# Value of a table field, with the derivatives with respect to T and ln p of the interpolant.
+export function eng_bt_tg(bt: EngBurned, a: ptr<f64>, q: EngBtIdx) -> EngTG {
+    let nP: i32 = bt.nP
+    let nT: i32 = bt.nT
+    let i0: i32 = (q.f * nP + q.ip) * nT + q.it
+    let sP: i32 = nT
+    let sF: i32 = nP * nT
+    let a000: f64 = a[i0]
+    let a001: f64 = a[i0 + 1]
+    let a010: f64 = a[i0 + sP]
+    let a011: f64 = a[i0 + sP + 1]
+    let a100: f64 = a[i0 + sF]
+    let a101: f64 = a[i0 + sF + 1]
+    let a110: f64 = a[i0 + sF + sP]
+    let a111: f64 = a[i0 + sF + sP + 1]
+    let wt: f64 = q.wt
+    let wp: f64 = q.wp
+    let wf: f64 = q.wf
+    let c00: f64 = a000 + (a001 - a000) * wt
+    let c01: f64 = a010 + (a011 - a010) * wt
+    let c10: f64 = a100 + (a101 - a100) * wt
+    let c11: f64 = a110 + (a111 - a110) * wt
+    let c0: f64 = c00 + (c01 - c00) * wp
+    let c1: f64 = c10 + (c11 - c10) * wp
+    let v: f64 = c0 + (c1 - c0) * wf
+    # d/dT
+    let t00: f64 = a001 - a000
+    let t01: f64 = a011 - a010
+    let t10: f64 = a101 - a100
+    let t11: f64 = a111 - a110
+    let t0: f64 = t00 + (t01 - t00) * wp
+    let t1: f64 = t10 + (t11 - t10) * wp
+    let dT: f64 = (t0 + (t1 - t0) * wf) / bt.dt
+    # d/dlnp
+    let p0: f64 = c01 - c00
+    let p1: f64 = c11 - c10
+    let dlp: f64 = (p0 + (p1 - p0) * wf) / bt.dlnp
+    return EngTG { v: v, dt: dT, dlp: dlp }
+}
+
+# Per-kg properties of a gas with derivative information in the temperature and pressure.
+export struct EngBP {
+    h: EngD,
+    u: EngD,
+    r: EngD,
+    cp: f64
+}
+
+# Burned gas at (T, p) with the tangent of both inputs carried through.
+export function eng_bt_d(fl: EngFluid, T: EngD, p: EngD, phi: f64) -> EngBP {
+    if fl.gm == 1 {
+        return eng_ideal_bp(fl, T)
+    }
+    let bt: EngBurned = fl.bt
+    let q: EngBtIdx = eng_bt_locate(bt, T.v, p.v, phi)
+    let hg: EngTG = eng_bt_tg(bt, bt.h, q)
+    let ng: EngTG = eng_bt_tg(bt, bt.n, q)
+    let dlnp: f64 = p.d / p.v
+    let hd: f64 = hg.dt * T.d + hg.dlp * dlnp
+    let nd: f64 = ng.dt * T.d + ng.dlp * dlnp
+    let r: f64 = ENG_RU * ng.v
+    let rd: f64 = ENG_RU * nd
+    let u: f64 = hg.v - r * T.v
+    let ud: f64 = hd - rd * T.v - r * T.d
+    return EngBP { h: EngD { v: hg.v, d: hd }, u: EngD { v: u, d: ud }, r: EngD { v: r, d: rd }, cp: hg.dt }
+}
+
+# Fresh charge at T.
+export function eng_fresh_d(fl: EngFluid, T: EngD) -> EngBP {
+    if fl.gm == 1 {
+        return eng_ideal_bp(fl, T)
+    }
+    let th: EngThermo = fl.th
+    let fr: EngFresh = fl.fr
+    let h: f64 = eng_fresh_h(th, fr, T.v)
+    let cp: f64 = eng_fresh_cp(th, fr, T.v)
+    let r: f64 = eng_fresh_r(fr)
+    return EngBP { h: EngD { v: h, d: cp * T.d }, u: EngD { v: h - r * T.v, d: (cp - r) * T.d }, r: EngD { v: r, d: 0.0 }, cp: cp }
+}
+
+# Mixture of F (mass fraction yF) and B at the same (T, p).
+export function eng_mix_d(fl: EngFluid, yF: f64, T: EngD, p: EngD) -> EngBP {
+    let f: EngBP = eng_fresh_d(fl, T)
+    let b: EngBP = eng_bt_d(fl, T, p, fl.phi)
+    let yb: f64 = 1.0 - yF
+    return EngBP {
+        h: EngD { v: yF * f.h.v + yb * b.h.v, d: yF * f.h.d + yb * b.h.d },
+        u: EngD { v: yF * f.u.v + yb * b.u.v, d: yF * f.u.d + yb * b.u.d },
+        r: EngD { v: yF * f.r.v + yb * b.r.v, d: yF * f.r.d + yb * b.r.d },
+        cp: yF * f.cp + yb * b.cp
+    }
+}
+
+# ---- f64 properties for gas exchange ------------------------------------------------------
+
+export struct EngGasP {
+    h: f64,
+    u: f64,
+    r: f64,
+    cp: f64
+}
+
+# Properties per kg of a gas holding mF of F and mB of B at (T, p).
+export function eng_gas_props(fl: EngFluid, mF: f64, mB: f64, T: f64, p: f64) -> EngGasP {
+    if fl.gm == 1 {
+        let cp: f64 = fl.gcv + fl.gr
+        return EngGasP { h: cp * T, u: fl.gcv * T, r: fl.gr, cp: cp }
+    }
+    let m: f64 = mF + mB
+    let yF: f64 = mF / m
+    let yb: f64 = 1.0 - yF
+    let hF: f64 = eng_fresh_h(fl.th, fl.fr, T)
+    let cpF: f64 = eng_fresh_cp(fl.th, fl.fr, T)
+    let rF: f64 = eng_fresh_r(fl.fr)
+    let q: EngBtIdx = eng_bt_locate(fl.bt, T, p, fl.phi)
+    let hg: EngTG = eng_bt_tg(fl.bt, fl.bt.h, q)
+    let ng: EngTG = eng_bt_tg(fl.bt, fl.bt.n, q)
+    let rB: f64 = ENG_RU * ng.v
+    let h: f64 = yF * hF + yb * hg.v
+    let r: f64 = yF * rF + yb * rB
+    let cp: f64 = yF * cpF + yb * hg.dt
+    return EngGasP { h: h, u: h - r * T, r: r, cp: cp }
+}
+
+# Temperature at which the mixture has specific internal energy u, by Newton iteration.
+export function eng_gas_temp_from_u(fl: EngFluid, mF: f64, mB: f64, u: f64, p: f64, T0: f64) -> f64 {
+    let mut T: f64 = T0
+    for k in 0 to 30 {
+        let g: EngGasP = eng_gas_props(fl, mF, mB, T, p)
+        let cv: f64 = g.cp - g.r
+        let dT: f64 = (u - g.u) / cv
+        let mut step: f64 = dT
+        if step > 400.0 {
+            step = 400.0
+        }
+        if step < -400.0 {
+            step = -400.0
+        }
+        T = T + step
+        if T < 200.0 {
+            T = 200.0
+        }
+        if eng_abs(dT) < 1.0e-9 * T {
+            return T
+        }
+    }
+    return T
+}
+
+# cp/cv of the mixture.
+export function eng_gas_gamma(fl: EngFluid, mF: f64, mB: f64, T: f64, p: f64) -> f64 {
+    let g: EngGasP = eng_gas_props(fl, mF, mB, T, p)
+    return g.cp / (g.cp - g.r)
+}

@@ -1,0 +1,135 @@
+# @module audio.aud_elements
+# Parameter calculators for the lumped and distributed muffler elements. Each function maps
+# geometry and gas state to the quantities the waveguide network (aud_wg) takes.
+#
+# Sources
+#  - Helmholtz resonator: acoustic mass M = rho L_eff / A and compliance C = V / (rho c^2);
+#    resonance f = (c / 2 pi) sqrt(A / (V L_eff)). End correction of a neck flanged on both
+#    ends L_eff = L + 1.7 a (Kinsler and Frey, Fundamentals of Acoustics, chapter 10; Munjal,
+#    Acoustics of Ducts and Mufflers, chapter on resonators).
+#  - Transmission loss of a side branch of impedance Zb on a duct of characteristic impedance
+#    Z0 = rho c / S: TL = 20 log10 |1 + Z0 / (2 Zb)| (Munjal, side-branch resonators).
+#  - Expansion chamber: TL = 10 log10 [1 + 0.25 (m - 1/m)^2 sin^2 (kL)], m = S2 / S1 (Munjal,
+#    simple expansion chamber; Kinsler and Frey chapter 10).
+#  - Perforated (concentric tube) resonator, lumped form: the holes act as the neck. Hole
+#    acoustic mass M = rho (t + 0.85 d) / (n pi d^2 / 4) (Sullivan and Crocker 1978 and Munjal,
+#    perforated elements; the 0.85 d end correction is Ingard's). The cavity is a compliance.
+#    Valid while the cavity is short against a wavelength. The resistance is an assumption.
+#  - Catalytic monolith: laminar flow in many small channels. Pressure drop per volume velocity
+#    R = k mu L / (d^2 phi S) with k = 32 for round channels (Hagen and Poiseuille) and 28.45
+#    for square channels (Shah and London 1978), d the channel hydraulic diameter, phi the open
+#    frontal area ratio. The monolith is a duct of area phi S and length L behind a series
+#    resistance R (assumption: no channel inertia, no end effects).
+#  - Packed absorber: Delany and Bazley (1970) empirical law for fibrous material of flow
+#    resistivity sigma, X = rho f / sigma:
+#        Zc / (rho c) = 1 + 0.0571 X^-0.754 - j 0.087 X^-0.732
+#        k = (omega / c) (1 + 0.0978 X^-0.700 - j 0.189 X^-0.595)
+#    valid for 0.01 < X < 1. The section is a duct filled with the material. Its attenuation
+#    exp(-Im(k) L) is realised with a gain and a one-pole low-pass fitted at two frequencies.
+
+import audio.aud_util { AUD_PI, aud_abs, aud_max, aud_min, aud_alloc }
+
+# ---- Helmholtz resonator and neck --------------------------------------------------------
+export function aud_neck_leff(len: f64, a: f64) -> f64 {
+    return len + 1.7 * a
+}
+
+export function aud_helm_mass(rho: f64, leff: f64, area: f64) -> f64 {
+    return rho * leff / area
+}
+
+export function aud_helm_compliance(vol: f64, rho: f64, c: f64) -> f64 {
+    return vol / (rho * c * c)
+}
+
+export function aud_helm_freq(c: f64, area: f64, vol: f64, leff: f64) -> f64 {
+    return c / (2.0 * AUD_PI) * sqrt(area / (vol * leff))
+}
+
+# Branch transmission loss in dB of a side branch with impedance (zr, zi) on a duct of area S.
+export function aud_branch_tl(f: f64, rho: f64, c: f64, s: f64, m: f64, comp: f64, r: f64) -> f64 {
+    let w: f64 = 2.0 * AUD_PI * f
+    let zi: f64 = w * m - 1.0 / (w * comp)
+    let z0: f64 = rho * c / s
+    # 1 + Z0 / (2 Zb), Zb = r + j zi
+    let den: f64 = r * r + zi * zi
+    let re: f64 = 1.0 + z0 * r / (2.0 * den)
+    let im: f64 = 0.0 - z0 * zi / (2.0 * den)
+    return 10.0 * log10(re * re + im * im)
+}
+
+# ---- Expansion chamber ---------------------------------------------------------------------
+export function aud_chamber_tl(f: f64, c: f64, area_ratio: f64, len: f64) -> f64 {
+    let k: f64 = 2.0 * AUD_PI * f / c
+    let m: f64 = area_ratio
+    let s: f64 = sin(k * len)
+    let q: f64 = m - 1.0 / m
+    return 10.0 * log10(1.0 + 0.25 * q * q * s * s)
+}
+
+# ---- Perforated cavity ---------------------------------------------------------------------
+# Acoustic mass of n holes of diameter dh in a wall of thickness tw.
+export function aud_perf_mass(rho: f64, tw: f64, dh: f64, n: f64) -> f64 {
+    return rho * (tw + 0.85 * dh) / (n * AUD_PI * dh * dh / 4.0)
+}
+
+# Resistance of n holes: theta (normalised resistance, rho c per hole area; assumption) over the
+# total hole area.
+export function aud_perf_resist(rho: f64, c: f64, dh: f64, n: f64, theta: f64) -> f64 {
+    return theta * rho * c / (n * AUD_PI * dh * dh / 4.0)
+}
+
+# ---- Catalyst monolith ---------------------------------------------------------------------
+# Series resistance of a monolith. k is 32 (round channel) or 28.45 (square channel).
+export function aud_cat_resist(mu: f64, len: f64, dh: f64, phi: f64, area: f64, k: f64) -> f64 {
+    return k * mu * len / (dh * dh * phi * area)
+}
+
+# ---- Packed absorber (Delany and Bazley) ---------------------------------------------------
+export function aud_db_x(rho: f64, f: f64, sigma: f64) -> f64 {
+    return rho * f / sigma
+}
+
+# Attenuation constant Im(k) in Np/m at frequency f.
+export function aud_db_alpha(rho: f64, c: f64, sigma: f64, f: f64) -> f64 {
+    let x: f64 = aud_db_x(rho, f, sigma)
+    return 2.0 * AUD_PI * f / c * 0.189 * pow(x, -0.595)
+}
+
+export function aud_db_zr(rho: f64, sigma: f64, f: f64) -> f64 {
+    return 1.0 + 0.0571 * pow(aud_db_x(rho, f, sigma), -0.754)
+}
+
+export function aud_db_cscale(rho: f64, sigma: f64, f: f64) -> f64 {
+    return 1.0 / (1.0 + 0.0978 * pow(aud_db_x(rho, f, sigma), -0.700))
+}
+
+# Magnitude of the one-pole (1 - b) / (1 - b z^-1) at f.
+export function aud_onepole_mag(b: f64, f: f64, fs: f64) -> f64 {
+    let w: f64 = 2.0 * AUD_PI * f / fs
+    return (1.0 - b) / sqrt(1.0 - 2.0 * b * cos(w) + b * b)
+}
+
+# Fit gain g and pole b so that g |H_b(f)| equals the absorber's attenuation exp(-psi alpha(f) L)
+# at f1 and f2. psi in (0, 1] is the fraction of the bulk material attenuation that a lined
+# duct with an open core reaches (assumption, 0.1 to 0.3 for a glass-packed straight-through
+# muffler). out[0] = g, out[1] = b.
+export function aud_absorber_fit(len: f64, rho: f64, c: f64, sigma: f64, psi: f64, f1: f64, f2: f64, fs: f64, out: ptr<f64>) -> void {
+    let g1: f64 = exp(0.0 - psi * aud_db_alpha(rho, c, sigma, f1) * len)
+    let g2: f64 = exp(0.0 - psi * aud_db_alpha(rho, c, sigma, f2) * len)
+    let target: f64 = g2 / g1
+    let mut lo: f64 = 0.0
+    let mut hi: f64 = 0.9995
+    for it in 0 to 60 {
+        let mid: f64 = 0.5 * (lo + hi)
+        let r: f64 = aud_onepole_mag(mid, f2, fs) / aud_onepole_mag(mid, f1, fs)
+        if r > target {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let b: f64 = 0.5 * (lo + hi)
+    out[0] = g1 / aud_onepole_mag(b, f1, fs)
+    out[1] = b
+}

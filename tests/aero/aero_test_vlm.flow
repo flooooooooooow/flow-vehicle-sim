@@ -1,0 +1,141 @@
+# Vortex lattice validation. Every reference is a closed form, a series or an independent
+# quadrature (libraries/vehicle-sim/src/aero/aero_theory.flow). Printed lines are PASS or FAIL with the measured error.
+import aero.aero_solvers { aero_pi, aero_check_rel, aero_check_range, aero_check, aero_finish, aero_line, aero_num, aero_f64s, aero_abs }
+import aero.aero_solvers { AeroLattice, AeroLoads, aero_lat_new, aero_lat_add_trapezoid, aero_lat_add_ellipse, aero_lat_pose, aero_lat_solve, aero_lat_loads }
+import aero.aero_solvers { aero_llt, aero_cla_elliptic, aero_cla_helmbold, aero_wieselsberger, aero_alpha_l0_naca, aero_elliptic_ground_ratio }
+
+function rect_lat(ar: f64, alpha: f64, nc: i32, ns: i32, h: f64, m: f64) -> AeroLattice {
+    let l: AeroLattice = aero_lat_new(nc * ns + 4, 2)
+    aero_lat_add_trapezoid(l, ar, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, m, 0.4, 0.0, h, nc, ns)
+    aero_lat_pose(l, 0.25, 0.0, h, 0.0, alpha, 0.0, 0.0, 0.0, 0.0)
+    return l
+}
+
+function rect_loads(ar: f64, alpha: f64, nc: i32, ns: i32, ground: i32, h: f64, m: f64) -> AeroLoads {
+    let l: AeroLattice = rect_lat(ar, alpha, nc, ns, h, m)
+    aero_lat_solve(l, ground)
+    return aero_lat_loads(l, ground, 1.225, 30.0, ar, 1.0, 0.25, 0.0, h)
+}
+
+function ell_loads(ar: f64, alpha: f64, nc: i32, ns: i32) -> AeroLoads {
+    let l: AeroLattice = aero_lat_new(nc * ns + 4, 2)
+    let c0: f64 = 4.0 / (aero_pi() * ar)
+    aero_lat_add_ellipse(l, 1.0, c0, 0.0, 0.0, 0.0, nc, ns)
+    aero_lat_pose(l, 0.25 * c0, 0.0, 0.0, 0.0, alpha, 0.0, 0.0, 0.0, 0.0)
+    aero_lat_solve(l, 0)
+    return aero_lat_loads(l, 0, 1.225, 30.0, 0.25 * aero_pi() * c0, 1.0, 0.0, 0.0, 0.0)
+}
+
+function main() -> i32 {
+    let alpha: f64 = 5.0 * aero_pi() / 180.0
+    aero_line("== Rectangular flat wings (nc 8, ns 40) against Prandtl lifting line (Glauert, 40 terms) and Helmbold")
+    let mut ar: f64 = 4.0
+    while ar < 12.5 {
+        let r: AeroLoads = rect_loads(ar, alpha, 8, 40, 0, 50.0, 0.0)
+        let t = aero_llt(ar, 1.0, 1.0, alpha, 0.0, 40)
+        aero_num("AR", ar)
+        aero_check_rel("rect CL vs lifting line", r.cl, t.cl, 5.0)
+        aero_check_rel("rect CL vs Helmbold", r.cl, aero_cla_helmbold(ar) * alpha, 5.0)
+        let e: f64 = r.cl * r.cl / (aero_pi() * ar * r.cdi)
+        aero_check_rel("rect Oswald e (Trefftz) vs lifting line", e, t.e, 8.0)
+        ar = ar + 4.0
+    }
+    aero_line("== Elliptic planform, AR 8: CL slope 2 pi AR/(AR+2) and e = 1")
+    let el: AeroLoads = ell_loads(8.0, alpha, 8, 60)
+    aero_check_rel("elliptic CL_alpha", el.cl / alpha, aero_cla_elliptic(8.0), 5.0)
+    aero_check_rel("elliptic Oswald e (Trefftz)", el.cl * el.cl / (aero_pi() * 8.0 * el.cdi), 1.0, 4.0)
+    aero_check_rel("elliptic CDi vs CL^2/(pi AR)", el.cdi, el.cl * el.cl / (aero_pi() * 8.0), 4.0)
+    aero_line("== Induced drag against CL^2/(pi e AR), VLM CL and lifting-line e")
+    let rr: AeroLoads = rect_loads(8.0, alpha, 8, 40, 0, 50.0, 0.0)
+    let tt = aero_llt(8.0, 1.0, 1.0, alpha, 0.0, 40)
+    aero_check_rel("CDi Trefftz vs CL^2/(pi e AR)", rr.cdi, rr.cl * rr.cl / (aero_pi() * tt.e * 8.0), 8.0)
+    aero_check_rel("CD near-field vs Trefftz", rr.cd_nf, rr.cdi, 6.0)
+    aero_line("== Mesh convergence, AR 8 rectangle")
+    let c1: AeroLoads = rect_loads(8.0, alpha, 4, 20, 0, 50.0, 0.0)
+    let c2: AeroLoads = rect_loads(8.0, alpha, 8, 40, 0, 50.0, 0.0)
+    let c3: AeroLoads = rect_loads(8.0, alpha, 16, 80, 0, 50.0, 0.0)
+    aero_num("CL 4x20", c1.cl)
+    aero_num("CL 8x40", c2.cl)
+    aero_num("CL 16x80", c3.cl)
+    aero_check("CL differences shrink with refinement", aero_abs(c3.cl - c2.cl) < aero_abs(c2.cl - c1.cl))
+    aero_check_range("CL change 8x40 to 16x80 in percent", aero_abs(c3.cl - c2.cl) / c3.cl * 100.0, 0.0, 0.5)
+    aero_line("== Camber: zero-lift angle of a NACA 2412 mean line, AR 40, against thin airfoil theory")
+    let a_l0_thy: f64 = aero_alpha_l0_naca(0.02, 0.4, 20000)
+    aero_num("alpha_L0 thin airfoil (deg)", a_l0_thy * 180.0 / aero_pi())
+    let mut nc: i32 = 8
+    let mut prev_err: f64 = 0.0
+    while nc <= 32 {
+        let c_a: AeroLoads = rect_loads(40.0, 0.0, nc, 40, 0, 50.0, 0.02)
+        let c_b: AeroLoads = rect_loads(40.0, 0.05, nc, 40, 0, 50.0, 0.02)
+        let slope: f64 = (c_b.cl - c_a.cl) / 0.05
+        let a_l0_vlm: f64 = -c_a.cl / slope
+        let err: f64 = aero_abs(a_l0_vlm - a_l0_thy) / aero_abs(a_l0_thy) * 100.0
+        aero_num("  nc", nc as f64)
+        aero_num("  alpha_L0 VLM (deg)", a_l0_vlm * 180.0 / aero_pi())
+        aero_num("  error percent", err)
+        if nc > 8 {
+            aero_check("  error falls by at least 1.8 for each doubling of nc", err * 1.8 < prev_err)
+        }
+        prev_err = err
+        nc = nc * 2
+    }
+    aero_check_range("  zero-lift angle error at nc 32 in percent", prev_err, 0.0, 3.0)
+    aero_line("== Ground effect: image method against an explicit mirrored lattice")
+    # Solve the wing plus an explicit mirror wing in free air. By symmetry the mirror circulations
+    # are the negatives of the real ones, and the real circulations must equal those found with
+    # the image shortcut (aero_hs_vel_ground).
+    let g1: AeroLattice = rect_lat(6.0, alpha, 6, 20, 0.6, 0.02)
+    aero_lat_solve(g1, 1)
+    let n: i32 = 6 * 20
+    let g2: AeroLattice = aero_lat_new(2 * n + 4, 4)
+    for i in 0 to n {
+        for k in 0 to 3 {
+            g2.pa[3 * i + k] = g1.pa[3 * i + k]
+            g2.pb[3 * i + k] = g1.pb[3 * i + k]
+            g2.pc[3 * i + k] = g1.pc[3 * i + k]
+            g2.pn[3 * i + k] = g1.pn[3 * i + k]
+            let s: f64 = if k == 2 { -1.0 } else { 1.0 }
+            g2.pa[3 * (n + i) + k] = s * g1.pa[3 * i + k]
+            g2.pb[3 * (n + i) + k] = s * g1.pb[3 * i + k]
+            g2.pc[3 * (n + i) + k] = s * g1.pc[3 * i + k]
+            g2.pn[3 * (n + i) + k] = s * g1.pn[3 * i + k]
+        }
+    }
+    g2.cnt[0] = 2 * n
+    aero_lat_solve(g2, 0)
+    let mut worst: f64 = 0.0
+    let mut worst_mirror: f64 = 0.0
+    let mut gmax: f64 = 0.0
+    for i in 0 to n {
+        gmax = if aero_abs(g1.gam[i]) > gmax { aero_abs(g1.gam[i]) } else { gmax }
+    }
+    for i in 0 to n {
+        let d: f64 = aero_abs(g2.gam[i] - g1.gam[i]) / gmax
+        worst = if d > worst { d } else { worst }
+        let dm: f64 = aero_abs(g2.gam[n + i] + g1.gam[i]) / gmax
+        worst_mirror = if dm > worst_mirror { dm } else { worst_mirror }
+    }
+    aero_num("max |Gamma_mirror_lattice - Gamma_image| / max Gamma", worst)
+    aero_num("max |Gamma_mirror + Gamma_real| / max Gamma", worst_mirror)
+    aero_check("image circulations equal explicit mirror lattice", worst < 1.0e-9)
+    aero_check("mirror circulations are the negatives", worst_mirror < 1.0e-9)
+    aero_line("== Induced drag at fixed CL, elliptic planform AR 6, against the elliptic-loading image quadrature")
+    let fr: AeroLoads = ell_loads(6.0, alpha, 8, 60)
+    let k0: f64 = fr.cdi / (fr.cl * fr.cl)
+    let mut hb: f64 = 0.1
+    while hb < 0.55 {
+        let c0: f64 = 4.0 / (aero_pi() * 6.0)
+        let l: AeroLattice = aero_lat_new(8 * 60 + 4, 2)
+        aero_lat_add_ellipse(l, 1.0, c0, 0.0, 0.0, hb, 8, 60)
+        aero_lat_pose(l, 0.25 * c0, 0.0, hb, 0.0, alpha, 0.0, 0.0, 0.0, 0.0)
+        aero_lat_solve(l, 1)
+        let g: AeroLoads = aero_lat_loads(l, 1, 1.225, 30.0, 0.25 * aero_pi() * c0, 1.0, 0.0, 0.0, 0.0)
+        let ratio: f64 = (g.cdi / (g.cl * g.cl)) / k0
+        aero_num("h/b", hb)
+        aero_num("  CL ground / CL free (same incidence)", g.cl / fr.cl)
+        aero_check_rel("  CDi ratio at equal CL vs elliptic image quadrature", ratio, aero_elliptic_ground_ratio(hb, 2000), 5.0)
+        aero_num("  Wieselsberger (16h/b)^2/(1+(16h/b)^2) for reference", aero_wieselsberger(hb, 1.0))
+        hb = hb + 0.1
+    }
+    return aero_finish()
+}

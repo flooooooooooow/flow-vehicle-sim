@@ -1,0 +1,148 @@
+# @module audio.aud_live
+# Live mode: the crank-resolved engine simulation (libraries/vehicle-sim/src/engine) runs in lock step with the audio
+# and supplies the valve flows and cylinder pressure derivative of every cylinder, instead of the
+# precomputed table. Everything downstream (ducts, structure, listener) is the same code as table
+# mode. This mode runs the thermodynamic model in the loop and costs several times more (see the
+# documentation for the measured real-time factors).
+#
+# Lock step. The engine advances in fixed crank steps of EngParams.dtheta (0.5 degree). Each audio
+# sample covers 1/fs seconds, and the engine steps whose time falls inside it contribute their
+# flows weighted by the overlap, so the source seen by the network is the mean over the sample (a
+# box filter, which avoids aliasing at high speed where a crank step is shorter than a sample).
+# The engine is run at the smoothed speed of the audio state (fixed speed mode) with the smoothed
+# throttle, and the spark advance is held at the value the dynamometer routine found at start.
+# The mean flows removed from the sources are the table's means at the same operating point.
+#
+# Live mode needs the engine's allocation and is a prepare-phase object. The step function
+# itself calls engine code that is not marked for the audio callback, so live mode is an offline
+# and development tool. Table mode is the real-time path.
+
+import audio.aud_util { aud_alloc }
+import audio.aud_spec { AudSpec }
+import audio.aud_engines { aud_engine_params }
+import audio.aud_render { AudState, AudParams, AUD_SB, aud_begin_sub, aud_finish_sub }
+import engine.eng_util { eng_rpm_to_rads }
+import engine.eng_params { EngParams }
+import engine.eng_engine { EngSys, eng_sys_new, eng_step, eng_run_steady }
+import engine.eng_cyl { EngCyl }
+import engine.eng_dyno { eng_dyno_point, ENG_SPARK_KNOCK }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export struct AudLive {
+    sys: ptr<EngSys>,
+    rem: f64,
+    dt_step: f64,
+    me: ptr<f64>,
+    mi: ptr<f64>,
+    dp: ptr<f64>,
+    pprev: ptr<f64>,
+    ae: ptr<f64>,
+    ai: ptr<f64>,
+    ne: i32
+}
+
+# Create the engine at the given operating point and settle it. The engine kind must match the
+# audio state's (same aud_spec kind).
+export function aud_live_new(kind: i32, rpm: f64, throttle: f64) -> ptr<AudLive> {
+    let pr: EngParams = aud_engine_params(kind)
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    s.fuel_on = 1
+    s.adv = 20.0
+    eng_dyno_point(s, rpm, throttle, ENG_SPARK_KNOCK)
+    let lv: ptr<AudLive> = calloc(1, sizeof<AudLive>()) as ptr<AudLive>
+    lv[0] = AudLive { sys: s, rem: 0.0, dt_step: 1.0, me: aud_alloc(8), mi: aud_alloc(8), dp: aud_alloc(8), pprev: aud_alloc(8), ae: aud_alloc(8), ai: aud_alloc(8), ne: pr.ncyl }
+    for k in 0 to pr.ncyl {
+        let e: ptr<EngCyl> = s.cyl + k
+        lv.pprev[k] = e.p
+    }
+    return lv
+}
+
+# Take one engine step at the present speed and read the per-cylinder flows.
+function take_step(lv: ptr<AudLive>, rpm: f64) -> void {
+    let s: ptr<EngSys> = lv.sys
+    s.omega = eng_rpm_to_rads(rpm)
+    eng_step(s)
+    let dth: f64 = s.pr.dtheta
+    let dt: f64 = (dth * 0.017453292519943295) / s.omega
+    lv.dt_step = dt
+    lv.rem = dt
+    for k in 0 to lv.ne {
+        let e: ptr<EngCyl> = s.cyl + k
+        lv.me[k] = (e.dmF_e + e.dmB_e) / dt
+        lv.mi[k] = 0.0 - (e.dmF_i + e.dmB_i) / dt
+        lv.dp[k] = (e.p - lv.pprev[k]) / dt
+        lv.pprev[k] = e.p
+    }
+}
+
+# Live-mode source fill for the sub-block: replaces aud_fill_table.
+export function aud_fill_live(st: ptr<AudState>, lv: ptr<AudLive>, n: i32) -> void {
+    let s: ptr<EngSys> = lv.sys
+    let dt: f64 = 1.0 / st.fs
+    let inv_e: f64 = 1.0 / st.rho_e
+    let inv_i: f64 = 1.0 / st.rho_i
+    s.throttle = st.thr_s
+    s.fuel_on = 1
+    if st.fuel_s < 0.5 {
+        s.fuel_on = 0
+    }
+    let ncyl: i32 = lv.ne
+    let ae: ptr<f64> = lv.ae
+    let ai: ptr<f64> = lv.ai
+    for i in 0 to n {
+        let rpm: f64 = st.rpm_blk[i]
+        for k in 0 to ncyl {
+            ae[k] = 0.0
+            ai[k] = 0.0
+        }
+        let mut adp: f64 = 0.0
+        let mut need: f64 = dt
+        while need > 1.0e-15 {
+            if lv.rem <= 1.0e-15 {
+                take_step(lv, rpm)
+            }
+            let mut take: f64 = lv.rem
+            if take > need {
+                take = need
+            }
+            for k in 0 to ncyl {
+                ae[k] = ae[k] + lv.me[k] * take
+                ai[k] = ai[k] + lv.mi[k] * take
+                adp = adp + lv.dp[k] * take
+            }
+            lv.rem = lv.rem - take
+            need = need - take
+        }
+        for k in 0 to ncyl {
+            st.qe_blk[k * AUD_SB + i] = (ae[k] / dt - st.me_mean) * inv_e
+            st.qi_blk[k * AUD_SB + i] = (ai[k] / dt - st.mi_mean) * inv_i
+        }
+        st.dp_blk[i] = adp / dt
+        # reference crank angle at the end of the sample: the engine angle minus the part of
+        # the current step not yet consumed
+        let mut ph: f64 = s.theta - s.pr.dtheta * (lv.rem / lv.dt_step)
+        if ph < -360.0 {
+            ph = ph + 720.0
+        }
+        st.phi_blk[i] = ph
+    }
+}
+
+export function aud_render_block_live(st: ptr<AudState>, lv: ptr<AudLive>, prm: ptr<AudParams>, n: i32, out_l: ptr<f64>, out_r: ptr<f64>) -> void {
+    st.pos_set = 1
+    let mut done: i32 = 0
+    while done < n {
+        let mut k: i32 = n - done
+        if k > AUD_SB {
+            k = AUD_SB
+        }
+        aud_begin_sub(st, prm, k)
+        aud_fill_live(st, lv, k)
+        aud_finish_sub(st, k, out_l + done, out_r + done)
+        done = done + k
+    }
+}

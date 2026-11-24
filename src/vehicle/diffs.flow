@@ -1,0 +1,153 @@
+# @module vehicle.diffs
+# Torque splitting between two output shafts. Pure functions of the carrier torque (after the
+# differential's own efficiency, applied by the caller) and the two output speeds.
+#
+# Kinds: 0 open, 1 clutch-pack limited slip, 2 Torsen style torque bias, 3 locked.
+#
+# Sign: outputs 1 and 2 are the left and right side gears. t1 + t2 equals the carrier torque.
+# The speed difference d = w1 - w2 moves torque from the faster side to the slower one.
+#
+# Clutch-pack LSD. Axial clamp force from the ramps, with the carrier torque T acting on two ramps
+# at ramp radius rp and ramp angle a (measured from the plane normal to the axis):
+#     Fa = |T| / (2 rp tan a)
+# The clutch pack has n friction surfaces of mean radius rm and friction coefficient mu:
+#     Tl = Tpre + n mu rm Fa = Tpre + K |T|,   K = n mu rm / (2 rp tan a)
+# a is the power ramp angle when T >= 0 and the coast ramp angle otherwise. The pack acts between
+# the two side gears, so the torque difference between the outputs reaches Tl at large d.
+# This relation is derived from the geometry here. Milliken and Milliken (Race Car Vehicle
+# Dynamics, ch. 7) and Wong (Theory of Ground Vehicles, ch. 3 on differentials) give the same
+# ramp and clutch-pack description without these symbols.
+# The bias torque is regularised as Tl tanh(d / s0) so that it does not chatter at d = 0.
+#
+# Torsen: the torque bias ratio TBR is the largest ratio of high-side to low-side torque
+# (Wong, Theory of Ground Vehicles, section on torque-sensing differentials). Here the split
+# between the two outputs is r : 1 with r = 1 + (TBR - 1) tanh(|d| / s0) in favour of the slower
+# side. This is the boundary case where the faster side has the lower traction.
+
+export struct DifParams {
+    kind: i32,
+    efficiency: f64,
+    preload: f64,
+    rampPower: f64,
+    rampCoast: f64,
+    surfaces: f64,
+    friction: f64,
+    frictionRadius: f64,
+    rampRadius: f64,
+    tbr: f64,
+    lockDamping: f64,
+    slipScale: f64
+}
+
+export struct DifOut {
+    t1: f64,
+    t2: f64,
+    slope: f64
+}
+
+export function difOpen() -> DifParams {
+    return DifParams {
+        kind: 0, efficiency: 0.97, preload: 0.0, rampPower: 0.7854, rampCoast: 0.7854,
+        surfaces: 6.0, friction: 0.12, frictionRadius: 0.06, rampRadius: 0.05,
+        tbr: 3.0, lockDamping: 300.0, slipScale: 0.5
+    }
+}
+
+export function difWithKind(p: DifParams, kind: i32) -> DifParams {
+    return DifParams {
+        kind: kind, efficiency: p.efficiency, preload: p.preload, rampPower: p.rampPower, rampCoast: p.rampCoast,
+        surfaces: p.surfaces, friction: p.friction, frictionRadius: p.frictionRadius, rampRadius: p.rampRadius,
+        tbr: p.tbr, lockDamping: p.lockDamping, slipScale: p.slipScale
+    }
+}
+
+export function difWithEfficiency(p: DifParams, eta: f64) -> DifParams {
+    return DifParams {
+        kind: p.kind, efficiency: eta, preload: p.preload, rampPower: p.rampPower, rampCoast: p.rampCoast,
+        surfaces: p.surfaces, friction: p.friction, frictionRadius: p.frictionRadius, rampRadius: p.rampRadius,
+        tbr: p.tbr, lockDamping: p.lockDamping, slipScale: p.slipScale
+    }
+}
+
+export function difLimitedSlip() -> DifParams {
+    return DifParams {
+        kind: 1, efficiency: 0.97, preload: 60.0, rampPower: 0.7854, rampCoast: 1.2217,
+        surfaces: 6.0, friction: 0.12, frictionRadius: 0.06, rampRadius: 0.05,
+        tbr: 3.0, lockDamping: 300.0, slipScale: 0.5
+    }
+}
+
+export function difTorsen() -> DifParams {
+    return DifParams {
+        kind: 2, efficiency: 0.95, preload: 0.0, rampPower: 0.7854, rampCoast: 0.7854,
+        surfaces: 6.0, friction: 0.12, frictionRadius: 0.06, rampRadius: 0.05,
+        tbr: 3.0, lockDamping: 300.0, slipScale: 0.5
+    }
+}
+
+export function difAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+# Maximum bias torque Tl of the clutch-pack LSD for carrier torque t.
+export function difLockingTorque(p: DifParams, t: f64) -> f64 {
+    let mut ang: f64 = p.rampPower
+    if t < 0.0 {
+        ang = p.rampCoast
+    }
+    let k: f64 = p.surfaces * p.friction * p.frictionRadius / (2.0 * p.rampRadius * tan(ang))
+    return p.preload + k * difAbs(t)
+}
+
+function difSech2(x: f64) -> f64 {
+    let c: f64 = cosh(x)
+    return 1.0 / (c * c)
+}
+
+# Split the carrier torque tc between the outputs with speeds w1 and w2.
+export function difSplit(p: DifParams, tc: f64, w1: f64, w2: f64) -> DifOut {
+    let d: f64 = w1 - w2
+    if p.kind == 1 {
+        let tmax: f64 = difLockingTorque(p, tc)
+        let x: f64 = d / p.slipScale
+        let tl: f64 = tmax * tanh(x)
+        return DifOut { t1: 0.5 * tc - 0.5 * tl, t2: 0.5 * tc + 0.5 * tl, slope: -0.5 * tmax / p.slipScale * difSech2(x) }
+    }
+    if p.kind == 2 {
+        let x: f64 = difAbs(d) / p.slipScale
+        let r: f64 = 1.0 + (p.tbr - 1.0) * tanh(x)
+        let rp: f64 = (p.tbr - 1.0) * difSech2(x) / p.slipScale
+        let h: f64 = (r - 1.0) / (r + 1.0)
+        let dh: f64 = 2.0 * rp / ((r + 1.0) * (r + 1.0))
+        let mut sg: f64 = 1.0
+        if d < 0.0 {
+            sg = -1.0
+        }
+        return DifOut { t1: 0.5 * tc - 0.5 * tc * sg * h, t2: 0.5 * tc + 0.5 * tc * sg * h, slope: -0.5 * difAbs(tc) * dh }
+    }
+    if p.kind == 3 {
+        let tl: f64 = p.lockDamping * d
+        return DifOut { t1: 0.5 * tc - 0.5 * tl, t2: 0.5 * tc + 0.5 * tl, slope: -0.5 * p.lockDamping }
+    }
+    return DifOut { t1: 0.5 * tc, t2: 0.5 * tc, slope: 0.0 }
+}
+
+# Power dissipated inside the differential: carrier input power minus output power. tin is the
+# torque before the efficiency loss. The carrier speed is the mean of the outputs.
+export function difLoss(tin: f64, o: DifOut, w1: f64, w2: f64) -> f64 {
+    return tin * 0.5 * (w1 + w2) - o.t1 * w1 - o.t2 * w2
+}
+
+# Centre coupling between a front and a rear axle: a clutch-type torque limited by Tmax with a
+# viscous part. Returns the torque taken from the faster axle and given to the slower one.
+export function difCoupling(maxTorque: f64, slipScale: f64, viscous: f64, d: f64) -> f64 {
+    return maxTorque * tanh(d / slipScale) + viscous * d
+}
+
+export function difCouplingSlope(maxTorque: f64, slipScale: f64, viscous: f64, d: f64) -> f64 {
+    let x: f64 = d / slipScale
+    return maxTorque / slipScale * difSech2(x) + viscous
+}

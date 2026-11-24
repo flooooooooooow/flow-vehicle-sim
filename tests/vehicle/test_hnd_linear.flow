@@ -1,0 +1,50 @@
+import vehicle.metrics.linear { LinBicycle, LinFreq, LinModes, linBicycle, linYawGain, linSideslipGain, linYawResponse, linModes, linCharacteristicSpeed }
+import vehicle.hifipreset { hpSaloon }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.vmath { absd }
+
+function main() -> i32 {
+    let p = hpSaloon(dtrCombustionSaloon(), false)
+    let m: LinBicycle = linBicycle(p, 20.0)
+    println("mass, Iz, a, b, Caf, Car, K(deg/g):")
+    println(m.mass)
+    println(m.iz)
+    println(m.a)
+    println(m.b)
+    println(m.caf)
+    println(m.car)
+    println(m.k * 9.80665 * 57.29577951)
+    # Low-frequency limit of the transfer function equals the steady gain.
+    let v: f64 = 25.0
+    let f: LinFreq = linYawResponse(m, v, 1.0e-4)
+    let e: f64 = absd(f.mag - linYawGain(m, v)) / linYawGain(m, v)
+    println("DC gain error:")
+    println(e)
+    if e > 1.0e-6 {
+        println("FAIL dc gain")
+        return 1
+    }
+    # Gain from the formula against the stability roots: det of A positive for K > -L/v^2.
+    let md: LinModes = linModes(m, v)
+    println("wn (rad/s), zeta:")
+    println(md.wn)
+    println(md.zeta)
+    if md.zeta <= 0.0 or md.zeta > 2.0 {
+        println("FAIL damping")
+        return 2
+    }
+    # Sideslip gain at v = 0 equals b / L with positive ISO sign.
+    let bs: f64 = linSideslipGain(m, 0.01)
+    if absd(bs - m.b / m.wheelbase) > 1.0e-3 {
+        println("FAIL sideslip gain at low speed")
+        return 3
+    }
+    # Frequency response rolls off beyond the yaw natural frequency.
+    let hi: LinFreq = linYawResponse(m, v, 30.0)
+    if hi.mag > 0.5 * f.mag or hi.phase > -0.5 {
+        println("FAIL roll off")
+        return 4
+    }
+    println("PASS hnd_linear")
+    return 0
+}

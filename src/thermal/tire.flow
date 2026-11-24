@@ -1,0 +1,116 @@
+# @module thermal.tire
+# Tire thermal hooks for the tire model. Prefix tt_ and Tt.
+#
+# Three nodes: tread surface layer, carcass, inflation gas. Boundaries: ambient air, road surface.
+#   Heat in:   slip power times the tread share, plus a fraction of the rolling resistance power
+#              (hysteresis) into the carcass.
+#   Heat out:  convection from the outer surface to the air (flat plate correlation at the road
+#              speed, tc_h_plate, Bergman and Lavine eq 7.41), conduction from the tread to the road
+#              through the contact patch, averaged over the revolution.
+# Tread share of the sliding friction heat: effusivity ratio e_t / (e_t + e_r), Carslaw and
+# Jaeger contact temperature argument. With rubber (k 0.2, rho 1150, c 1700) and asphalt
+# (k 0.75, rho 2300, c 900) the share is about 0.33.
+# Grip multiplier tt_grip_scale is a Gaussian around an optimum tread temperature (assumption:
+# optimum 90 C, width 35 K, floor 0.7; real compounds differ and the shape is generic).
+#
+# How the tire model calls it:
+#   tt_step(state, params, slipPower, rollPower, speed, roadT, ambientT, dt)
+#   grip = tt_grip_scale(params, tt_tread_temp(state))
+# slipPower = Fx (w R - vx) - Fy vy in W, rollPower = rolling resistance force times speed in W.
+
+import thermal.tnet { TnNet, tn_new, tn_free, tn_node, tn_boundary, tn_link, tn_set_g, tn_set_source, tn_set_temp, tn_temp, tn_step }
+import thermal.tcorr { tc_h_plate, tc_max, tc_abs }
+
+export struct TtParams {
+    cTread: f64,
+    cCarcass: f64,
+    cGas: f64,
+    gTreadCarcass: f64,
+    gCarcassGas: f64,
+    outerArea: f64,
+    carcassArea: f64,
+    gRoadContact: f64,
+    patchFraction: f64,
+    treadShare: f64,
+    hysteresisShare: f64,
+    gripOptimum: f64,
+    gripWidth: f64,
+    gripFloor: f64,
+    diameter: f64
+}
+
+export struct TtState {
+    net: TnNet,
+    tread: i32,
+    carcass: i32,
+    gas: i32,
+    amb: i32,
+    road: i32,
+    lAirTread: i32,
+    lAirCarcass: i32,
+    lRoad: i32
+}
+
+export function tt_params_default() -> TtParams {
+    return TtParams {
+        cTread: 1.2 * 1700.0, cCarcass: 4.5 * 1500.0, cGas: 0.087 * 718.0,
+        gTreadCarcass: 60.0, gCarcassGas: 25.0,
+        outerArea: 0.20, carcassArea: 0.70,
+        gRoadContact: 150.0, patchFraction: 0.04,
+        treadShare: 0.33, hysteresisShare: 0.9,
+        gripOptimum: 363.15, gripWidth: 35.0, gripFloor: 0.7, diameter: 0.65
+    }
+}
+
+export function tt_new(p: ptr<TtParams>, t0: f64) -> TtState {
+    let mut net: TnNet = tn_new(5, 6)
+    let tread: i32 = tn_node(&net, t0, p.cTread)
+    let carcass: i32 = tn_node(&net, t0, p.cCarcass)
+    let gas: i32 = tn_node(&net, t0, p.cGas)
+    let amb: i32 = tn_boundary(&net, t0)
+    let road: i32 = tn_boundary(&net, t0)
+    tn_link(&net, tread, carcass, p.gTreadCarcass)
+    tn_link(&net, carcass, gas, p.gCarcassGas)
+    let la: i32 = tn_link(&net, tread, amb, 5.0 * p.outerArea)
+    let lc: i32 = tn_link(&net, carcass, amb, 5.0 * p.carcassArea)
+    let lr: i32 = tn_link(&net, tread, road, p.gRoadContact * p.patchFraction)
+    return TtState { net: net, tread: tread, carcass: carcass, gas: gas, amb: amb, road: road, lAirTread: la, lAirCarcass: lc, lRoad: lr }
+}
+
+export function tt_free(s: ptr<TtState>) -> void {
+    tn_free(&s.net)
+}
+
+export function tt_tread_temp(s: ptr<TtState>) -> f64 {
+    return tn_temp(&s.net, s.tread)
+}
+
+export function tt_carcass_temp(s: ptr<TtState>) -> f64 {
+    return tn_temp(&s.net, s.carcass)
+}
+
+export function tt_gas_temp(s: ptr<TtState>) -> f64 {
+    return tn_temp(&s.net, s.gas)
+}
+
+# Inflation pressure [Pa absolute] of a sealed volume at gas temperature t from the cold state
+# (p0 at t0): ideal gas, constant volume.
+export function tt_pressure(p0: f64, t0: f64, t: f64) -> f64 {
+    return p0 * t / t0
+}
+
+export function tt_grip_scale(p: ptr<TtParams>, t_tread: f64) -> f64 {
+    let x: f64 = (t_tread - p.gripOptimum) / p.gripWidth
+    return p.gripFloor + (1.0 - p.gripFloor) * exp(-x * x)
+}
+
+export function tt_step(s: ptr<TtState>, p: ptr<TtParams>, slip_power: f64, roll_power: f64, speed: f64, road_t: f64, ambient: f64, dt: f64) -> void {
+    tn_set_temp(&s.net, s.amb, ambient)
+    tn_set_temp(&s.net, s.road, road_t)
+    let h: f64 = tc_h_plate(tc_abs(speed), 3.141592653589793 * p.diameter, 0.5 * (tn_temp(&s.net, s.tread) + ambient))
+    tn_set_g(&s.net, s.lAirTread, h * p.outerArea)
+    tn_set_g(&s.net, s.lAirCarcass, h * p.carcassArea * 0.5)
+    tn_set_source(&s.net, s.tread, p.treadShare * tc_max(slip_power, 0.0))
+    tn_set_source(&s.net, s.carcass, p.hysteresisShare * tc_max(roll_power, 0.0))
+    tn_step(&s.net, dt)
+}

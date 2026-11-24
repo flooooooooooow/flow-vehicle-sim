@@ -1,0 +1,140 @@
+# @module thermal.hx
+# Heat exchanger and flow components for the vehicle cooling loops. Prefix hx_.
+#
+# Effectiveness-NTU relations: Incropera, Fundamentals of Heat and Mass Transfer 6th ed.,
+# Table 11.3 (and Kays and London, Compact Heat Exchangers). NTU = UA / Cmin, Cr = Cmin / Cmax.
+#   counterflow     eps = (1 - exp(-NTU (1 - Cr))) / (1 - Cr exp(-NTU (1 - Cr))),  Cr < 1
+#                   eps = NTU / (1 + NTU),                                           Cr = 1
+#   parallel flow   eps = (1 - exp(-NTU (1 + Cr))) / (1 + Cr)
+#   cross flow, both fluids unmixed (single pass)
+#                   eps = 1 - exp[(NTU^0.22 / Cr) (exp(-Cr NTU^0.78) - 1)]
+#   Cr = 0          eps = 1 - exp(-NTU)
+# The cross flow relation is a curve fit. tests/thermal/thermal_hx.flow checks it against a
+# numerical solution of the cross flow exchanger.
+
+import thermal.tcorr { tc_clamp, tc_min, tc_max }
+
+extern {
+    function pow(x: f64, y: f64) -> f64
+}
+
+export function hx_eps_counter(ntu: f64, cr: f64) -> f64 {
+    if cr < 1.0e-9 {
+        return 1.0 - exp(-ntu)
+    }
+    if cr > 1.0 - 1.0e-9 {
+        return ntu / (1.0 + ntu)
+    }
+    let e: f64 = exp(-ntu * (1.0 - cr))
+    return (1.0 - e) / (1.0 - cr * e)
+}
+
+export function hx_eps_parallel(ntu: f64, cr: f64) -> f64 {
+    return (1.0 - exp(-ntu * (1.0 + cr))) / (1.0 + cr)
+}
+
+export function hx_eps_cross_unmixed(ntu: f64, cr: f64) -> f64 {
+    if cr < 1.0e-9 {
+        return 1.0 - exp(-ntu)
+    }
+    if ntu < 1.0e-12 {
+        return 0.0
+    }
+    return 1.0 - exp(pow(ntu, 0.22) / cr * (exp(-cr * pow(ntu, 0.78)) - 1.0))
+}
+
+# Series combination of an air side and a coolant side conductance [W/K].
+export function hx_ua_series(ua_air: f64, ua_cool: f64) -> f64 {
+    return 1.0 / (1.0 / ua_air + 1.0 / ua_cool)
+}
+
+# Radiator duty by the NTU method, cross flow, both unmixed. Capacity rates in W/K, UA in W/K.
+export struct HxResult {
+    q: f64,
+    eps: f64,
+    ntu: f64,
+    tCoolOut: f64,
+    tAirOut: f64
+}
+
+export function hx_cross(ua: f64, c_hot: f64, t_hot_in: f64, c_cold: f64, t_cold_in: f64) -> HxResult {
+    let cmin: f64 = tc_min(c_hot, c_cold)
+    let cmax: f64 = tc_max(c_hot, c_cold)
+    let ntu: f64 = ua / cmin
+    let eps: f64 = hx_eps_cross_unmixed(ntu, cmin / cmax)
+    let q: f64 = eps * cmin * (t_hot_in - t_cold_in)
+    return HxResult {
+        q: q, eps: eps, ntu: ntu,
+        tCoolOut: t_hot_in - q / c_hot,
+        tAirOut: t_cold_in + q / c_cold
+    }
+}
+
+# Air side conductance of a compact core, scaled from a reference point as (mdot / mdot_ref)^n.
+# n is 0.7 here (assumption, between the laminar 0.5 and turbulent 0.8 exponents of tube flow
+# correlations and in the range reported by Kays and London for louvered fins).
+export function hx_ua_air(ua_ref: f64, mdot: f64, mdot_ref: f64) -> f64 {
+    return ua_ref * pow(tc_max(mdot, 1.0e-3) / mdot_ref, 0.7)
+}
+
+# Conductance of a link that reproduces the NTU result when placed between the coolant node
+# (outlet temperature) and the air. Steady state of
+#   mc (T_in - T_out) = G (T_out - T_air)   with   T_out = T_in - eps Cmin (T_in - T_air) / mc
+# gives G = mc x / (1 - x), x = eps Cmin / mc, and the heat equals eps Cmin (T_in - T_air).
+export function hx_equivalent_g(eps: f64, cmin: f64, c_cool: f64) -> f64 {
+    let x: f64 = tc_min(eps * cmin / c_cool, 0.999)
+    return c_cool * x / (1.0 - x)
+}
+
+# Air mass flow through a radiator core [kg/s]. ram_eff scales the vehicle speed to the
+# face velocity. Fan flow adds in quadrature with the ram flow so that a stopped car gets the
+# fan flow and a fast car is not penalised by an idle fan (assumption).
+export function hx_air_flow(rho: f64, a_face: f64, v: f64, ram_eff: f64, fan_flow: f64, floor: f64) -> f64 {
+    let ram: f64 = rho * a_face * ram_eff * tc_max(v, 0.0)
+    return tc_max(sqrt(ram * ram + fan_flow * fan_flow), floor)
+}
+
+# Wax thermostat. Valve lift fraction target from the coolant temperature: closed at t_open,
+# fully open at t_full, linear in between (typical start to open 82 C, fully open 95 C).
+export function hx_stat_target(t: f64, t_open: f64, t_full: f64) -> f64 {
+    return tc_clamp((t - t_open) / (t_full - t_open), 0.0, 1.0)
+}
+
+# First order wax lag, exact for constant target over dt: lift follows the target with time
+# constant tau [s] (assumption, wax elements respond in tens of seconds).
+export function hx_stat_step(lift: f64, target: f64, tau: f64, dt: f64) -> f64 {
+    return target + (lift - target) * exp(-dt / tau)
+}
+
+# Fan relay with hysteresis.
+export function hx_fan_state(on: bool, t: f64, t_on: f64, t_off: f64) -> bool {
+    if t >= t_on {
+        return true
+    }
+    if t <= t_off {
+        return false
+    }
+    return on
+}
+
+# Parallel branch flow split with valve loss coefficients. A branch with conductance
+# c_i = open_i / sqrt(K_i) passes mdot_i proportional to c_i for a common pressure drop. Returns the
+# radiator branch fraction of the flow and writes the equivalent loss coefficient to k_out[0].
+export function hx_split(open_rad: f64, k_rad: f64, open_byp: f64, k_byp: f64, k_out: ptr<f64>) -> f64 {
+    let cr: f64 = open_rad / sqrt(k_rad)
+    let cb: f64 = open_byp / sqrt(k_byp)
+    k_out[0] = 1.0 / ((cr + cb) * (cr + cb))
+    return cr / (cr + cb)
+}
+
+# Centrifugal pump with the head curve H = a n^2 - b Q^2 [Pa] against a system loss K Q^2:
+# Q = n sqrt(a / (b + K)) [m^3/s], n in rpm. Affinity laws hold for a fixed K.
+export function hx_pump_flow(rpm: f64, a: f64, b: f64, k_sys: f64) -> f64 {
+    return tc_max(rpm, 0.0) * sqrt(a / (b + k_sys))
+}
+
+# Charge air cooler: outlet temperature of the boosted air for an air-to-air core of
+# effectiveness eps, with ambient cooling air.
+export function hx_intercooler_out(t_in: f64, t_amb: f64, eps: f64) -> f64 {
+    return t_in - eps * (t_in - t_amb)
+}

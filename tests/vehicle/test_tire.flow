@@ -1,0 +1,114 @@
+import "stdlib/autodiff.flow"
+import vehicle.tire { TireParams, TireForce, roadTire, tirePureFy, tirePureFx, tireForces, tireCorneringStiffness, tireMuScale }
+import vehicle.vmath { absd }
+
+# Magic formula with E = 0 written with Dual numbers so the derivative at the
+# origin comes from forward-mode autodiff.
+function dual_atan(x: Dual) -> Dual {
+    return Dual { val: atan(x.val), grad: x.grad / (1.0 + x.val * x.val) }
+}
+
+function dual_mf(b: f32, c: f32, d: f32, x: Dual) -> Dual {
+    let bs: Dual = b * x
+    let inner: Dual = dual_atan(bs)
+    return d * dual_sin(c * inner)
+}
+
+function main() -> i32 {
+    let p: TireParams = roadTire()
+    let fz: f64 = 4000.0
+    # 1. Odd symmetry and zero at the origin.
+    if absd(tirePureFy(p, 0.0, fz)) > 1.0e-9 {
+        println("FAIL fy(0) != 0")
+        return 1
+    }
+    let a: f64 = 0.07
+    if absd(tirePureFy(p, a, fz) + tirePureFy(p, -a, fz)) > 1.0e-9 {
+        println("FAIL fy not odd")
+        return 2
+    }
+    # 2. Rises to a peak near mu Fz, then falls but stays above 70 percent.
+    let mut peak: f64 = 0.0
+    let mut peakAlpha: f64 = 0.0
+    let mut prev: f64 = -1.0
+    let mut monotone: bool = true
+    for i in 1 to 600 {
+        let al: f64 = 0.0005 * (i as f64)
+        let f: f64 = tirePureFy(p, al, fz)
+        if f > peak {
+            peak = f
+            peakAlpha = al
+        }
+        if al < peakAlpha - 1.0e-9 and f < prev {
+            monotone = false
+        }
+        prev = f
+    }
+    let muFz: f64 = p.muY * tireMuScale(p, fz) * fz
+    println("peak Fy / (mu Fz) x1000:")
+    println(peak / muFz * 1000.0)
+    println("peak slip angle deg:")
+    println(peakAlpha * 57.29577951308232)
+    if not monotone {
+        println("FAIL fy not monotone before peak")
+        return 3
+    }
+    if absd(peak - muFz) / muFz > 0.01 {
+        println("FAIL peak force not mu Fz")
+        return 4
+    }
+    if peakAlpha < 0.08 or peakAlpha > 0.22 {
+        println("FAIL peak slip angle outside 4.6 to 12.6 deg")
+        return 5
+    }
+    let tail: f64 = tirePureFy(p, 0.5, fz)
+    if tail >= peak or tail < 0.7 * peak {
+        println("FAIL post-peak fall-off")
+        return 6
+    }
+    # 3. Initial slope equals B C D Fz (closed form), checked against Dual autodiff.
+    let slope: f64 = tireCorneringStiffness(p, fz)
+    let dm: Dual = dual_mf(p.by as f32, p.cy as f32, 1.0, dual_var(0.0))
+    let dualSlope: f64 = (dm.grad as f64) * (muFz)
+    println("slope closed form, dual:")
+    println(slope)
+    println(dualSlope)
+    if absd(dualSlope - slope) / slope > 1.0e-3 {
+        println("FAIL dual slope")
+        return 7
+    }
+    let numeric: f64 = (tirePureFy(p, 1.0e-5, fz) - tirePureFy(p, -1.0e-5, fz)) / 2.0e-5
+    # E term has zero effect on the slope, so the two agree.
+    if absd(numeric - slope) / slope > 1.0e-4 {
+        println("FAIL numeric slope")
+        return 8
+    }
+    # 4. Combined slip: lateral force falls when longitudinal slip rises, resultant within the friction circle.
+    let pure: TireForce = tireForces(p, 0.0, 0.1, fz)
+    let comb: TireForce = tireForces(p, 0.1, 0.1, fz)
+    if comb.fy >= pure.fy * 0.9 {
+        println("FAIL combined slip does not reduce lateral force")
+        return 9
+    }
+    let mag: f64 = sqrt(comb.fx * comb.fx + comb.fy * comb.fy)
+    if mag > p.muX * tireMuScale(p, fz) * fz * 1.0001 {
+        println("FAIL friction circle")
+        return 10
+    }
+    # 5. Load sensitivity: force per load drops as load rises.
+    let lo: f64 = tirePureFy(p, 0.12, 3000.0) / 3000.0
+    let hi: f64 = tirePureFy(p, 0.12, 6000.0) / 6000.0
+    if hi >= lo {
+        println("FAIL load sensitivity")
+        return 11
+    }
+    # 6. Longitudinal curve peaks and then falls.
+    let fxp: f64 = tirePureFx(p, 0.12, fz)
+    let fxl: f64 = tirePureFx(p, 1.0, fz)
+    if fxl >= fxp or fxp <= 0.9 * p.muX * tireMuScale(p, fz) * fz {
+        println("FAIL longitudinal curve")
+        return 12
+    }
+    println("PASS tire curve shape")
+    return 0
+}

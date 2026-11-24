@@ -1,0 +1,138 @@
+# @module vehicle.metrics.linear
+# Linear single-track (bicycle) model of the hifi car and its closed-form handling measures.
+#
+# Axis convention: y left, yaw rate r positive left, road wheel angle delta positive left, lateral
+# speed vy positive left. Tire forces are written as restoring forces, Fy = -C alpha with
+# alpha = atan(vy_axle / v) in ISO 8855 terms, so a left steer gives a positive left force.
+#
+# Cornering stiffness of each axle is 2 C(Fz / 2) where C comes from forward-mode autodiff of the
+# MF 6.2 pure-slip lateral force at alpha = 0 (mfCorneringStiffnessAD, NmDual), at the static
+# axle load and the friction scale of the tire at the ambient temperature. The static load follows
+# from the CG position: Wf = M g b / L, Wr = M g a / L (M includes the four unsprung masses).
+#
+# Equations (Gillespie, Fundamentals of Vehicle Dynamics, ch. 6; Milliken and Milliken, Race Car
+# Vehicle Dynamics, ch. 5):
+#   K       = (Wf / Caf - Wr / Car) / g                     understeer gradient, rad per m/s^2
+#   r/delta = v / (L + K v^2)                               steady yaw rate gain
+#   beta/delta (ISO sign, left positive) = (b - a M v^2 / (L Car)) / (L + K v^2)
+#     positive at low speed: in a left turn the CG velocity points left of the heading
+#   v_char  = sqrt(L / K)  for K > 0,   v_crit = sqrt(-L / K)  for K < 0
+# Transient: state (vy, r), M (dvy/dt + v r) = Fyf + Fyr, Iz dr/dt = a Fyf - b Fyr. The yaw rate over
+# steer transfer function is evaluated at s = j w.
+# Names carry a lin prefix.
+
+import vehicle.vmath { absd }
+import vehicle.hifi { HvParams }
+import vehicle.mf62 { MfScale, mfScaleMu, mfCorneringStiffnessAD, mfSlipStiffness }
+import vehicle.tiremodel { tmFrictionScale }
+
+export struct LinBicycle {
+    mass: f64,
+    iz: f64,
+    a: f64,
+    b: f64,
+    wheelbase: f64,
+    wf: f64,
+    wr: f64,
+    caf: f64,
+    car: f64,
+    k: f64
+}
+
+# Axle cornering stiffness (N/rad, positive) at the load fzAxle, by autodiff.
+export function linAxleStiffness(p: HvParams, fzAxle: f64, ambient: f64, camber: f64) -> f64 {
+    let lam: f64 = tmFrictionScale(p.tire, ambient)
+    let sc: MfScale = mfScaleMu(p.tire.scale, lam, lam)
+    return 2.0 * absd(mfCorneringStiffnessAD(p.tire.mf, camber, 0.5 * fzAxle, p.coldPressure, sc))
+}
+
+export function linBicycle(p: HvParams, ambient: f64) -> LinBicycle {
+    let g: f64 = p.gravity
+    let m: f64 = p.sprungMass + 4.0 * p.unsprungMass
+    let a: f64 = p.k0.wc0.x
+    let b: f64 = -p.k2.wc0.x
+    let l: f64 = a + b
+    let wf: f64 = m * g * b / l
+    let wr: f64 = m * g * a / l
+    let caf: f64 = linAxleStiffness(p, wf, ambient, 0.0)
+    let car: f64 = linAxleStiffness(p, wr, ambient, 0.0)
+    # Yaw inertia: sprung Iyy about the body up axis plus unsprung point masses at the axles.
+    let iz: f64 = p.inertia.e + 2.0 * p.unsprungMass * (a * a + b * b)
+    return LinBicycle { mass: m, iz: iz, a: a, b: b, wheelbase: l, wf: wf, wr: wr, caf: caf, car: car,
+                        k: (wf / caf - wr / car) / g }
+}
+
+export function linUndersteerGradient(m: LinBicycle) -> f64 {
+    return m.k
+}
+
+# Characteristic speed (K > 0) or critical speed (K < 0), m/s. Returns 0 for K = 0 (neutral).
+export function linCharacteristicSpeed(m: LinBicycle) -> f64 {
+    if m.k > 0.0 {
+        return sqrt(m.wheelbase / m.k)
+    }
+    return 0.0
+}
+
+export function linCriticalSpeed(m: LinBicycle) -> f64 {
+    if m.k < 0.0 {
+        return sqrt(-m.wheelbase / m.k)
+    }
+    return 0.0
+}
+
+export function linYawGain(m: LinBicycle, v: f64) -> f64 {
+    return v / (m.wheelbase + m.k * v * v)
+}
+
+export function linSideslipGain(m: LinBicycle, v: f64) -> f64 {
+    return (m.b - m.a * m.mass * v * v / (m.wheelbase * m.car)) / (m.wheelbase + m.k * v * v)
+}
+
+# Lateral acceleration gain v^2 / (L + K v^2) (m/s^2 per rad).
+export function linLateralGain(m: LinBicycle, v: f64) -> f64 {
+    return v * v / (m.wheelbase + m.k * v * v)
+}
+
+export struct LinFreq {
+    mag: f64,
+    phase: f64
+}
+
+# Yaw rate over road wheel angle at angular frequency w (rad/s) and speed v. Phase in rad,
+# negative for lag.
+export function linYawResponse(m: LinBicycle, v: f64, w: f64) -> LinFreq {
+    let a11: f64 = -(m.caf + m.car) / (m.mass * v)
+    let a12: f64 = -v - (m.a * m.caf - m.b * m.car) / (m.mass * v)
+    let a21: f64 = -(m.a * m.caf - m.b * m.car) / (m.iz * v)
+    let a22: f64 = -(m.a * m.a * m.caf + m.b * m.b * m.car) / (m.iz * v)
+    let b1: f64 = m.caf / m.mass
+    let b2: f64 = m.a * m.caf / m.iz
+    # (s - a11)(s - a22) - a12 a21 with s = j w.
+    let dRe: f64 = -w * w + a11 * a22 - a12 * a21
+    let dIm: f64 = -w * (a11 + a22)
+    # numerator (s - a11) b2 + a21 b1
+    let nRe: f64 = -a11 * b2 + a21 * b1
+    let nIm: f64 = w * b2
+    let den: f64 = dRe * dRe + dIm * dIm
+    let re: f64 = (nRe * dRe + nIm * dIm) / den
+    let im: f64 = (nIm * dRe - nRe * dIm) / den
+    return LinFreq { mag: sqrt(re * re + im * im), phase: atan2(im, re) }
+}
+
+# Natural frequency (rad/s) and damping ratio of the 2 DOF model at speed v.
+export struct LinModes {
+    wn: f64,
+    zeta: f64
+}
+
+export function linModes(m: LinBicycle, v: f64) -> LinModes {
+    let a11: f64 = -(m.caf + m.car) / (m.mass * v)
+    let a12: f64 = -v - (m.a * m.caf - m.b * m.car) / (m.mass * v)
+    let a21: f64 = -(m.a * m.caf - m.b * m.car) / (m.iz * v)
+    let a22: f64 = -(m.a * m.a * m.caf + m.b * m.b * m.car) / (m.iz * v)
+    let det: f64 = a11 * a22 - a12 * a21
+    let tr: f64 = a11 + a22
+    let wn: f64 = sqrt(absd(det))
+    return LinModes { wn: wn, zeta: -tr / (2.0 * wn) }
+}

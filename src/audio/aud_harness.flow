@@ -1,0 +1,216 @@
+# @module audio.aud_harness
+# Helpers for the offline tests and examples: load an engine's table and build a state, render a
+# stretch of audio at fixed parameters, level measures. No audio device is opened anywhere in this
+# repository's audio code. Everything renders into memory and writes WAV files.
+
+import audio.aud_util { aud_alloc, aud_abs, aud_max, aud_wav_write, AUD_PI }
+import audio.aud_table { AudTable, aud_table_read }
+import audio.aud_render { AudState, AudParams, aud_state_new, aud_render_block, aud_params_default, AUD_FS }
+import audio.aud_spec { AUD_ENG_I4, AUD_ENG_I6, AUD_ENG_V6 }
+import audio.aud_dsp { AudAW, aud_aw_new, aud_aw_tick, AudBank }
+import audio.aud_wg { AudNet, AUD_NB }
+import audio.aud_listener { AUD_DLN }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export function aud_table_path(kind: i32) -> string {
+    if kind == AUD_ENG_I6 {
+        return "examples/audio/data/aud_src_i6.csv"
+    }
+    if kind == AUD_ENG_V6 {
+        return "examples/audio/data/aud_src_v6.csv"
+    }
+    return "examples/audio/data/aud_src_i4.csv"
+}
+
+# Build a render state for an engine from its table file. The table is read from the repository
+# root, so run from there.
+export function aud_load_state(kind: i32, uneven: bool) -> ptr<AudState> {
+    let t: AudTable = aud_table_read(aud_table_path(kind))
+    let tp: ptr<AudTable> = calloc(1, sizeof<AudTable>()) as ptr<AudTable>
+    tp[0] = t
+    return aud_state_new(kind, uneven, tp, AUD_FS)
+}
+
+export function aud_new_params() -> ptr<AudParams> {
+    let p: ptr<AudParams> = calloc(1, sizeof<AudParams>()) as ptr<AudParams>
+    p[0] = aud_params_default()
+    return p
+}
+
+# Mute every voice except the one given (0 exhaust, 1 intake, 2 block, 3 gear, 4 tyre, 5 wind);
+# pass -1 to unmute all.
+export function aud_solo(st: ptr<AudState>, v: i32) -> void {
+    for q in 0 to 6 {
+        st.mute[q] = 1
+        if v < 0 or q == v {
+            st.mute[q] = 0
+        }
+    }
+}
+
+# Render n samples in blocks of 512 at the parameters (unchanged).
+export function aud_render_n(st: ptr<AudState>, p: ptr<AudParams>, n: i32, ol: ptr<f64>, or_: ptr<f64>) -> void {
+    let mut done: i32 = 0
+    while done < n {
+        let mut k: i32 = n - done
+        if k > 512 {
+            k = 512
+        }
+        aud_render_block(st, p, k, ol + done, or_ + done)
+        done = done + k
+    }
+}
+
+export function aud_rms(x: ptr<f64>, i0: i32, i1: i32) -> f64 {
+    let mut s: f64 = 0.0
+    for i in i0 to i1 {
+        s = s + x[i] * x[i]
+    }
+    return sqrt(s / ((i1 - i0) as f64))
+}
+
+# Sound pressure level re 20 micropascal, dB.
+export function aud_spl(pa_rms: f64) -> f64 {
+    return 20.0 * log10(pa_rms / 2.0e-5 + 1.0e-30)
+}
+
+# A-weighted level of x[i0..i1) in dB re 20 uPa.
+export function aud_laeq(x: ptr<f64>, i0: i32, i1: i32, fs: f64) -> f64 {
+    let aw: ptr<AudAW> = aud_aw_new(fs)
+    let mut s: f64 = 0.0
+    let mut n: i32 = 0
+    for i in 0 to i1 {
+        let y: f64 = aud_aw_tick(aw, x[i])
+        if i >= i0 {
+            s = s + y * y
+            n = n + 1
+        }
+    }
+    return aud_spl(sqrt(s / (n as f64)))
+}
+
+# A-weighted level of a stereo pair: the A-weighted powers of both channels are added, which for a
+# constant-power pan equals the level of the unpanned source.
+export function aud_laeq2(l: ptr<f64>, r: ptr<f64>, i0: i32, i1: i32, fs: f64) -> f64 {
+    let a: ptr<AudAW> = aud_aw_new(fs)
+    let b: ptr<AudAW> = aud_aw_new(fs)
+    let mut s: f64 = 0.0
+    let mut n: i32 = 0
+    for i in 0 to i1 {
+        let y: f64 = aud_aw_tick(a, l[i])
+        let z: f64 = aud_aw_tick(b, r[i])
+        if i >= i0 {
+            s = s + y * y + z * z
+            n = n + 1
+        }
+    }
+    return aud_spl(sqrt(s / (n as f64)))
+}
+
+# ---- WAV output for examples -------------------------------------------------------------------
+# Full scale of the written files is AUD_WAV_FS_PA pascal: a sample of 1.0 is 2 Pa (100 dB re
+# 20 uPa). Files are decimated by two to 22.05 kHz with a 63-tap Kaiser-windowed sinc low-pass
+# (cutoff 9 kHz) so that the committed clips stay small.
+export const AUD_WAV_FS_PA: f64 = 2.0
+
+function bessel_i0(x: f64) -> f64 {
+    let mut s: f64 = 1.0
+    let mut t: f64 = 1.0
+    for k in 1 to 30 {
+        t = t * (x / (2.0 * (k as f64))) * (x / (2.0 * (k as f64)))
+        s = s + t
+    }
+    return s
+}
+
+# Decimate x[0..n) by two into y (n / 2 samples).
+export function aud_decimate2(x: ptr<f64>, n: i32, y: ptr<f64>) -> void {
+    let nt: i32 = 63
+    let h: ptr<f64> = aud_alloc(nt)
+    let fc: f64 = 9000.0 / 44100.0
+    let beta: f64 = 8.0
+    let mut sum: f64 = 0.0
+    for k in 0 to nt {
+        let m: f64 = (k as f64) - 31.0
+        let mut sinc: f64 = 2.0 * fc
+        if k != 31 {
+            sinc = sin(2.0 * AUD_PI * fc * m) / (AUD_PI * m)
+        }
+        let r: f64 = m / 31.0
+        let w: f64 = bessel_i0(beta * sqrt(1.0 - r * r)) / bessel_i0(beta)
+        h[k] = sinc * w
+        sum = sum + h[k]
+    }
+    for k in 0 to nt {
+        h[k] = h[k] / sum
+    }
+    for i in 0 to n / 2 {
+        let c: i32 = 2 * i
+        let mut a: f64 = 0.0
+        for k in 0 to nt {
+            let j: i32 = c + k - 31
+            if j >= 0 and j < n {
+                a = a + h[k] * x[j]
+            }
+        }
+        y[i] = a
+    }
+}
+
+# Write a stereo (or, with r null, mono) file at 22.05 kHz. l and r hold n samples at 44.1 kHz in
+# pascal.
+export function aud_write_clip(path: string, l: ptr<f64>, r: ptr<f64>, n: i32, stereo: bool) -> bool {
+    let m: i32 = n / 2
+    let dl: ptr<f64> = aud_alloc(m)
+    aud_decimate2(l, n, dl)
+    let mut ch: i32 = 1
+    if stereo {
+        ch = 2
+    }
+    let out: ptr<f64> = aud_alloc(m * ch)
+    if stereo {
+        let dr: ptr<f64> = aud_alloc(m)
+        aud_decimate2(r, n, dr)
+        for i in 0 to m {
+            out[2 * i] = dl[i] / AUD_WAV_FS_PA
+            out[2 * i + 1] = dr[i] / AUD_WAV_FS_PA
+        }
+    } else {
+        for i in 0 to m {
+            out[i] = dl[i] / AUD_WAV_FS_PA
+        }
+    }
+    return aud_wav_write(path, out, m, ch, 22050)
+}
+
+# ---- state scans used by the long-run test -------------------------------------------------------
+# Number of entries of x[0..n) that are not finite or whose magnitude is below 1e-290 but not zero
+# (subnormal or about to become so).
+export function aud_count_bad(x: ptr<f64>, n: i32) -> i32 {
+    let mut c: i32 = 0
+    for i in 0 to n {
+        let v: f64 = x[i]
+        if v != v or v > 1.0e300 or v < -1.0e300 {
+            c = c + 1
+        } elif v != 0.0 and v < 1.0e-290 and v > -1.0e-290 {
+            c = c + 1
+        }
+    }
+    return c
+}
+
+# Bad entries over every recursive state of a render state: both duct networks, the structure
+# bank, the noise filters and the listener.
+export function aud_state_bad(st: ptr<AudState>) -> i32 {
+    let mut c: i32 = 0
+    let e: ptr<AudNet> = st.exh.net
+    let i: ptr<AudNet> = st.indu.net
+    c = c + aud_count_bad(e.bf, e.np * AUD_NB) + aud_count_bad(e.bb, e.np * AUD_NB) + aud_count_bad(e.lpz, 2 * e.np) + aud_count_bad(e.jbr, 9 * e.nj) + aud_count_bad(e.jlp, e.nj)
+    c = c + aud_count_bad(i.bf, i.np * AUD_NB) + aud_count_bad(i.bb, i.np * AUD_NB) + aud_count_bad(i.lpz, 2 * i.np) + aud_count_bad(i.jbr, 9 * i.nj) + aud_count_bad(i.jlp, i.nj)
+    c = c + aud_count_bad(st.mech.bank.st, 4 * 6) + aud_count_bad(st.mech.tire_bank.st, 4) + aud_count_bad(st.mech.tire_lp, 1) + aud_count_bad(st.mech.wind_lp, 2)
+    c = c + aud_count_bad(st.lis.buf, 6 * AUD_DLN) + aud_count_bad(st.lis.lp, 6) + aud_count_bad(st.lis.cabin_lp, 1) + aud_count_bad(st.lis.cabin.st, 16)
+    return c
+}

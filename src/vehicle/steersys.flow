@@ -1,0 +1,102 @@
+# @module vehicle.steersys
+# Rack and pinion steering system with column compliance and optional power assist.
+#
+# Steering wheel angle th_w (input) drives the pinion through a torsional column of stiffness kc
+# and damping cc. The pinion angle th_p moves the rack by x = r th_p, where r is the rack ratio in
+# m per rad of pinion rotation. Rack force from the tires is F_load (resisting positive x).
+#
+#   T_c = kc (th_w - th_p) + cc (w_w - w_p)
+#   (J + m_r r^2) th_p'' = T_c - r F_load + T_assist - r F_fric
+#   T_assist = g(v) sgn(T_c) clamp(|T_c| - T_dead, 0, T_sat) * boost      (optional)
+#
+# J is the column and wheel inertia seen at the pinion, m_r the rack mass. Friction is
+# Coulomb with a smooth sign, F_fric = F_c tanh(x'/0.002). Assist is a speed dependent gain times
+# a dead-band and saturated column torque (a standard boost-curve form, see Gillespie ch. 8 for
+# hydraulic and electric boost curves).
+# All parameter values in stsDefault are assumptions for a mid-size saloon, order of magnitude
+# from Gillespie ch. 8: rack travel about 60 mm per steering wheel turn (r = 0.0095 m/rad),
+# column stiffness about 150 N m/rad.
+# Exported names carry the sts prefix.
+
+export struct SteerSys {
+    rackRatio: f64,
+    columnStiffness: f64,
+    columnDamping: f64,
+    inertia: f64,
+    rackMass: f64,
+    friction: f64,
+    assist: bool,
+    boost: f64,
+    deadband: f64,
+    saturation: f64,
+    speedGain: f64,
+    rackLimit: f64
+}
+
+export struct SteerState {
+    pinion: f64,
+    rate: f64,
+    wheel: f64,
+    columnTorque: f64
+}
+
+export function stsDefault(assist: bool) -> SteerSys {
+    return SteerSys {
+        rackRatio: 0.0095, columnStiffness: 150.0, columnDamping: 1.2, inertia: 0.04, rackMass: 5.0,
+        friction: 60.0, assist: assist, boost: 4.0, deadband: 0.3, saturation: 4.0, speedGain: 0.03,
+        rackLimit: 0.075
+    }
+}
+
+export function stsInit() -> SteerState {
+    return SteerState { pinion: 0.0, rate: 0.0, wheel: 0.0, columnTorque: 0.0 }
+}
+
+function stsClamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+# Assist torque at the pinion for column torque tc (N m) at vehicle speed v (m/s).
+export function stsAssistTorque(p: SteerSys, tc: f64, v: f64) -> f64 {
+    if not p.assist {
+        return 0.0
+    }
+    let mag: f64 = stsClamp((if tc < 0.0 { -tc } else { tc }) - p.deadband, 0.0, p.saturation)
+    let g: f64 = p.boost / (1.0 + p.speedGain * v * v)
+    return g * (if tc < 0.0 { -mag } else { mag })
+}
+
+# Advance one step. wheelAngle and wheelRate are the steering wheel input, load the rack force
+# resisting rightward-positive rack motion (N), speed the vehicle speed. Semi-implicit Euler with
+# the stiff column torque evaluated on the new wheel side state.
+export function stsStep(p: SteerSys, s: SteerState, wheelAngle: f64, wheelRate: f64, load: f64, speed: f64, dt: f64) -> SteerState {
+    let tc: f64 = p.columnStiffness * (wheelAngle - s.pinion) + p.columnDamping * (wheelRate - s.rate)
+    let ta: f64 = stsAssistTorque(p, tc, speed)
+    let r: f64 = p.rackRatio
+    let fric: f64 = p.friction * tanh(r * s.rate / 0.002)
+    let jt: f64 = p.inertia + p.rackMass * r * r
+    let acc: f64 = (tc - r * load + ta - r * fric) / jt
+    let w1: f64 = s.rate + acc * dt
+    let mut th: f64 = s.pinion + w1 * dt
+    let lim: f64 = p.rackLimit / r
+    let mut w2: f64 = w1
+    if th > lim {
+        th = lim
+        w2 = 0.0
+    }
+    if th < -lim {
+        th = -lim
+        w2 = 0.0
+    }
+    return SteerState { pinion: th, rate: w2, wheel: wheelAngle, columnTorque: tc }
+}
+
+export function stsRack(p: SteerSys, s: SteerState) -> f64 {
+    return p.rackRatio * s.pinion
+}

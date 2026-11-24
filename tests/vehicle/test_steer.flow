@@ -1,0 +1,100 @@
+# Step steer and steady cornering against Herbie's linear bicycle model and the closed form.
+import herbie.vehicle { BicycleParameters, BicycleState, bicycleStep }
+import herbie.control { PIDParameters, PIDState }
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, vehicleStep, vehicleAtRest, totalMass, getWheelDiag }
+import vehicle.presets { combustionCar, combustionDriveState }
+import vehicle.suspension { staticTireLoad }
+import vehicle.tire { tireCorneringStiffness }
+import vehicle.driver { PedalResult, Pedals, speedController, speedPidInit, speedPidParams }
+import vehicle.terrain { Terrain, terrainPlane }
+import vehicle.vmath { vec, absd, qrotate, Vec3d }
+
+function main() -> i32 {
+    let p: VehicleParams = combustionCar()
+    let t: Terrain = terrainPlane(20000.0, 0.0, 0.0, 0.0)
+    let dt: f64 = 0.002
+    let speed: f64 = 20.0
+    let delta: f64 = 0.012
+    let wb: f64 = p.frontAxle + p.rearAxle
+    # Herbie bicycle parameters from the same car: axle cornering stiffness at static load.
+    let cf: f64 = 2.0 * tireCorneringStiffness(p.tire, staticTireLoad(p.front))
+    let cr: f64 = 2.0 * tireCorneringStiffness(p.tire, staticTireLoad(p.rear))
+    let mass: f64 = totalMass(p)
+    let bp: BicycleParameters = BicycleParameters {
+        mass: mass, yawInertia: 2400.0, frontAxleDistance: p.frontAxle, rearAxleDistance: p.rearAxle,
+        frontCorneringStiffness: cf, rearCorneringStiffness: cr
+    }
+    let kus: f64 = mass / wb * (p.rearAxle / cf - p.frontAxle / cr)
+    let closed: f64 = speed * delta / (wb + kus * speed * speed)
+    let mut b: BicycleState = BicycleState { x: 0.0, y: 0.0, yaw: 0.0, longitudinalVelocity: speed, lateralVelocity: 0.0, yawRate: 0.0 }
+    let mut s: VehicleState = vehicleAtRest(p, 0.0, 0.0, 0.0, t, combustionDriveState(p.drive), 20.0)
+    s = VehicleState {
+        position: s.position, orientation: s.orientation, velocity: vec(speed, 0.0, 0.0), angularVelocity: s.angularVelocity,
+        acceleration: s.acceleration, steer: 0.0, c0: s.c0, c1: s.c1, c2: s.c2, c3: s.c3,
+        drive: s.drive, brake0: s.brake0, brake1: s.brake1, brake2: s.brake2, brake3: s.brake3
+    }
+    let pid: PIDParameters = speedPidParams()
+    let mut ps: PIDState = speedPidInit()
+    let mut t90: f64 = -1.0
+    let mut peak: f64 = 0.0
+    let mut yawAt5: f64 = 0.0
+    let mut bicAt5: f64 = 0.0
+    let mut speedAt5: f64 = 0.0
+    let mut rollAt5: f64 = 0.0
+    let steps: i32 = 3500
+    for k in 0 to steps {
+        let time: f64 = (k as f64) * dt
+        let cmd: f64 = delta * (if time > 0.5 { 1.0 } else { 0.0 })
+        let vf: f64 = qrotate(s.orientation, vec(1.0, 0.0, 0.0)).x * s.velocity.x + qrotate(s.orientation, vec(1.0, 0.0, 0.0)).z * s.velocity.z
+        let pr: PedalResult = speedController(ps, pid, speed, vf, dt)
+        ps = pr.state
+        let u: VehicleInputs = VehicleInputs { steer: cmd, throttle: pr.pedals.throttle, brake: pr.pedals.brake, regen: 0.0, ambient: 20.0 }
+        s = vehicleStep(s, p, u, t, dt).state
+        b = bicycleStep(b, bp, cmd, 0.0, dt)
+        let r: f64 = s.angularVelocity.y
+        if time > 0.5 and t90 < 0.0 and r > 0.9 * closed {
+            t90 = time - 0.5
+        }
+        if r > peak {
+            peak = r
+        }
+        if k == steps - 1 {
+            yawAt5 = r
+            bicAt5 = b.yawRate
+            speedAt5 = vf
+            let up: Vec3d = qrotate(s.orientation, vec(0.0, 1.0, 0.0))
+            rollAt5 = up.z
+        }
+    }
+    println("understeer gradient K (rad per m/s^2 x1000):")
+    println(kus * 1000.0)
+    println("yaw rate at 7 s: closed form, Herbie bicycleStep, 3D vehicle (rad/s):")
+    println(closed)
+    println(bicAt5)
+    println(yawAt5)
+    println("speed held (m/s), lateral acceleration v r (m/s^2), body roll (rad):")
+    println(speedAt5)
+    println(speedAt5 * yawAt5)
+    println(rollAt5)
+    println("time to 90 percent of steady yaw rate after the step (s), peak yaw rate (rad/s):")
+    println(t90)
+    println(peak)
+    if absd(bicAt5 - closed) / closed > 0.01 {
+        println("FAIL Herbie bicycle does not reach the closed form")
+        return 1
+    }
+    if absd(yawAt5 - closed) / closed > 0.10 {
+        println("FAIL 3D yaw rate differs from closed form by more than 10 percent")
+        return 2
+    }
+    if t90 < 0.0 or t90 > 1.2 {
+        println("FAIL yaw response too slow")
+        return 3
+    }
+    if peak > 1.25 * yawAt5 {
+        println("FAIL yaw overshoot too large")
+        return 4
+    }
+    println("PASS step steer")
+    return 0
+}

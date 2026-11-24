@@ -1,0 +1,65 @@
+# The map adapter: table file round trip, bilinear lookups against hand calculation, and the swap
+# into Herbie's mapped engine (libraries/vehicle-sim/third_party/herbie/src/engine.flow) with no change to libraries/vehicle-sim/src/vehicle.
+import engine.eng_util { eng_alloc, eng_abs, eng_rpm_to_rads, eng_rads_to_rpm }
+import engine.eng_testkit { etk_check, etk_near, etk_rel, etk_finish }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_dyno { ENG_SPARK_KNOCK }
+import engine.eng_map { EngMap, EngLinFric, eng_map_build, eng_map_write, eng_map_read, eng_torque_map, eng_torque_brake, eng_fuel_map, eng_map_table, eng_map_lin_friction }
+import herbie.maps { Table2D, table2DValid, table2DBilinearClamped }
+import herbie.engine { MappedEngineParameters, MappedEngineState, MappedEngineResult, mappedEngineStep, angularVelocityToRpm }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    let pr: EngParams = eng_params_skyactiv()
+    let rpm: ptr<f64> = eng_alloc(4)
+    rpm[0] = 1500.0
+    rpm[1] = 3000.0
+    rpm[2] = 4500.0
+    let thr: ptr<f64> = eng_alloc(4)
+    thr[0] = 0.0
+    thr[1] = 0.1
+    thr[2] = 0.3
+    thr[3] = 1.0
+    let ivcs: ptr<f64> = eng_alloc(2)
+    ivcs[0] = -133.0
+    ivcs[1] = -100.0
+    let m: EngMap = eng_map_build(pr, rpm, 3, thr, 4, ivcs, 2, ENG_SPARK_KNOCK)
+    # Table validity as Herbie requires.
+    let tab: Table2D = eng_map_table(m)
+    etk_check("Table2D passes Herbie's validity check", table2DValid(tab))
+    # File round trip.
+    etk_check("write", eng_map_write(m, "scratch/test_adapter_map.csv"))
+    let r: EngMap = eng_map_read("scratch/test_adapter_map.csv")
+    etk_check("read dimensions", r.nr == 3 and r.nt == 4)
+    let mut worst: f64 = 0.0
+    for i in 0 to 12 {
+        let d: f64 = eng_abs(r.tq_ind[i] - m.tq_ind[i]) + eng_abs(r.torque[i] - m.torque[i]) + eng_abs(r.fuel[i] - m.fuel[i]) * 1.0e4
+        if d > worst {
+            worst = d
+        }
+    }
+    etk_check("round trip within the file precision", worst < 1.0e-3)
+    # Node values and a hand bilinear value.
+    etk_near("lookup at a node equals the stored value", eng_torque_map(m, 3000.0, 0.3), m.tq_ind[1 * 4 + 2], 1.0e-12)
+    let q: f64 = 0.5 * (m.tq_ind[0 * 4 + 1] + m.tq_ind[1 * 4 + 1]) * 0.5 + 0.5 * (m.tq_ind[0 * 4 + 2] + m.tq_ind[1 * 4 + 2]) * 0.5
+    etk_near("bilinear value at the centre of a cell", eng_torque_map(m, 2250.0, 0.2), q, 1.0e-9)
+    etk_near("clamped below the speed axis", eng_torque_map(m, 500.0, 1.0), m.tq_ind[0 * 4 + 3], 1.0e-12)
+    etk_near("clamped above the throttle axis", eng_torque_map(m, 3000.0, 1.5), m.tq_ind[1 * 4 + 3], 1.0e-12)
+    etk_check("fuel flow positive at wide open throttle", eng_fuel_map(m, 3000.0, 1.0) > 0.0)
+    # Swap into Herbie's mapped engine. Friction is Herbie's own linear model; take the fit of the
+    # model friction.
+    let lf: EngLinFric = eng_map_lin_friction(pr)
+    printf("linear friction fit: %.3f N m + %.5f N m s/rad\n", lf.c0, lf.c1)
+    let hp: MappedEngineParameters = MappedEngineParameters { crankInertia: pr.j_eng, viscousFriction: lf.c1, constantFrictionTorque: lf.c0, fuelLowerHeatingValue: 44.65e6, brakeThermalEfficiency: 0.33 }
+    let st: MappedEngineState = MappedEngineState { angularVelocity: eng_rpm_to_rads(3000.0), cumulativeFuelKg: 0.0 }
+    let res: MappedEngineResult = mappedEngineStep(st, hp, tab, 1.0, 0.0, 0.001)
+    etk_near("Herbie gross torque equals eng_torque_map", res.grossTorque, eng_torque_map(m, 3000.0, 1.0), 1.0e-9)
+    etk_near("Herbie net shaft torque = map minus its linear friction", res.netShaftTorque, eng_torque_map(m, 3000.0, 1.0) - lf.c0 - lf.c1 * st.angularVelocity, 1.0e-9)
+    let brake: f64 = eng_torque_brake(m, 3000.0, 1.0)
+    printf("at 3000 rpm full throttle: model brake torque %.2f N m, Herbie net with linear friction fit %.2f N m (difference %.2f)\n", brake, res.netShaftTorque, res.netShaftTorque - brake)
+    etk_check("linear friction fit reproduces the model brake torque within 4 N m at 3000 rpm", eng_abs(res.netShaftTorque - brake) < 4.0)
+    return etk_finish()
+}

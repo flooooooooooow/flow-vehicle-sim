@@ -1,0 +1,271 @@
+# Waveguide blocks against closed forms: pipe resonances, end reflection, area step, energy,
+# wall loss, mean-flow convection.
+import audio.aud_util { AUD_PI, aud_alloc, aud_abs, aut_check, aut_near, aut_rel, aut_finish }
+import audio.aud_air { aud_c_air, aud_c_exh, aud_rho_air, aud_rho_exh, aud_alpha_wall, aud_gamma_exh }
+import audio.aud_fft { aud_fft, aud_spectrum, aud_peak_freq, aud_mag_at }
+import audio.aud_wg { AudNet, AUD_NB, AUD_NBM, AUD_J_CLOSED, AUD_J_OPEN, AUD_J_RADIATE, AUD_J_SCATTER, aud_net_new, aud_net_add_pipe, aud_net_add_junction, aud_net_connect, aud_net_step, aud_net_set_radiator, aud_net_set_radiation, aud_net_set_alpha, aud_net_set_mach, aud_net_energy }
+
+const FS: f64 = 44100.0
+
+# Free ringing of one pipe closed at A and with the far end kind kb. An impulse is placed on the
+# forward line at n = 0 and the wave arriving at end A is recorded.
+function ring(len: f64, c: f64, kb: i32, rad: f64, out: ptr<f64>, nn: i32) -> void {
+    let n: ptr<AudNet> = aud_net_new(2, 2, FS)
+    let rho: f64 = 1.2
+    let p: i32 = aud_net_add_pipe(n, len, 0.01, c, rho)
+    let ja: i32 = aud_net_add_junction(n, AUD_J_CLOSED)
+    aud_net_connect(n, ja, p, 0)
+    let jb: i32 = aud_net_add_junction(n, kb)
+    aud_net_connect(n, jb, p, 1)
+    if kb == AUD_J_RADIATE {
+        aud_net_set_radiator(n, jb, rad, c, false)
+        aud_net_set_radiation(n, jb, rho, 1.0, 1.0)
+    }
+    n.bf[4080] = 1.0
+    for i in 0 to nn {
+        aud_net_step(n)
+        out[i] = n.arb[p]
+    }
+}
+
+function peak_of(x: ptr<f64>, nn: i32, flo: f64, fhi: f64) -> f64 {
+    let nfft: i32 = 262144
+    let mag: ptr<f64> = aud_alloc(nfft / 2 + 1)
+    aud_spectrum(x, nn, nfft, mag)
+    return aud_peak_freq(mag, nfft, FS, flo, fhi)
+}
+
+function main() -> i32 {
+    let nn: i32 = 65536
+    let x: ptr<f64> = aud_alloc(nn)
+    # Open-closed pipe, ambient air and hot exhaust gas: f = (2n-1) c / 4L.
+    let len: f64 = 1.2
+    let c1: f64 = aud_c_air(293.15)
+    ring(len, c1, AUD_J_OPEN, 0.0, x, nn)
+    aut_rel("closed-open n=1, 293 K", peak_of(x, nn, 50.0, 140.0), c1 / (4.0 * len), 1.0e-5)
+    aut_rel("closed-open n=2, 293 K", peak_of(x, nn, 200.0, 330.0), 3.0 * c1 / (4.0 * len), 1.0e-5)
+    aut_rel("closed-open n=3, 293 K", peak_of(x, nn, 300.0, 420.0), 5.0 * c1 / (4.0 * len), 1.0e-5)
+    aut_rel("closed-open n=7, 293 K", peak_of(x, nn, 880.0, 980.0), 13.0 * c1 / (4.0 * len), 1.0e-5)
+    let c2: f64 = aud_c_exh(973.15)
+    ring(len, c2, AUD_J_OPEN, 0.0, x, nn)
+    aut_rel("closed-open n=1, exhaust 973 K", peak_of(x, nn, 100.0, 250.0), c2 / (4.0 * len), 1.0e-5)
+    aut_rel("closed-open n=2, exhaust 973 K", peak_of(x, nn, 350.0, 600.0), 3.0 * c2 / (4.0 * len), 1.0e-5)
+    printf_c("c at 293 K and 973 K", c1, c2)
+    # Open-open pipe: f = n c / 2L (open ends at both sides, so use two open junctions).
+    ring_oo(len, c1, x, nn)
+    aut_rel("open-open n=1", peak_of(x, nn, 60.0, 200.0), c1 / (2.0 * len), 1.0e-5)
+    aut_rel("open-open n=2", peak_of(x, nn, 200.0, 330.0), 2.0 * c1 / (2.0 * len), 1.0e-5)
+    aut_rel("open-open n=4", peak_of(x, nn, 500.0, 650.0), 4.0 * c1 / (2.0 * len), 1.0e-5)
+    # Radiating end: fundamental against c / 4 (L + 0.6133 a).
+    let a: f64 = 0.0225
+    ring(len, c1, AUD_J_RADIATE, a, x, nn)
+    aut_rel("closed-radiating n=1 against L + 0.6133 a", peak_of(x, nn, 50.0, 140.0), c1 / (4.0 * (len + 0.6133 * a)), 5.0e-5)
+    aut_rel("closed-radiating n=3 against L + 0.6133 a", peak_of(x, nn, 300.0, 420.0), 5.0 * c1 / (4.0 * (len + 0.6133 * a)), 5.0e-4)
+    test_reflection()
+    test_step()
+    test_energy()
+    test_loss()
+    test_convection()
+    return aut_finish()
+}
+
+function printf_c(label: string, a: f64, b: f64) -> void {
+    aut_near(label, a, 343.2, 1.0)
+    aut_near(label, b, 600.0, 15.0)
+}
+
+function ring_oo(len: f64, c: f64, out: ptr<f64>, nn: i32) -> void {
+    let n: ptr<AudNet> = aud_net_new(2, 2, FS)
+    let p: i32 = aud_net_add_pipe(n, len, 0.01, c, 1.2)
+    let ja: i32 = aud_net_add_junction(n, AUD_J_OPEN)
+    aud_net_connect(n, ja, p, 0)
+    let jb: i32 = aud_net_add_junction(n, AUD_J_OPEN)
+    aud_net_connect(n, jb, p, 1)
+    n.bf[4080] = 1.0
+    for i in 0 to nn {
+        aud_net_step(n)
+        out[i] = n.arb[p]
+    }
+}
+
+# Radiating end reflection magnitude against 1 - (ka)^2 / 2 (Levine and Schwinger, low ka).
+function test_reflection() -> void {
+    let nn: i32 = 16384
+    let c: f64 = aud_c_air(293.15)
+    let a: f64 = 0.0225
+    let n: ptr<AudNet> = aud_net_new(2, 2, FS)
+    let p: i32 = aud_net_add_pipe(n, 20.0, 0.01, c, 1.2)
+    let ja: i32 = aud_net_add_junction(n, 5)
+    aud_net_connect(n, ja, p, 0)
+    let jb: i32 = aud_net_add_junction(n, AUD_J_RADIATE)
+    aud_net_connect(n, jb, p, 1)
+    aud_net_set_radiator(n, jb, a, c, false)
+    aud_net_set_radiation(n, jb, 1.2, 1.0, 1.0)
+    let inc: ptr<f64> = aud_alloc(nn)
+    let refl: ptr<f64> = aud_alloc(nn)
+    n.bf[4080] = 1.0
+    for i in 0 to nn {
+        aud_net_step(n)
+        inc[i] = n.arf[p]
+        refl[i] = n.arb[p]
+    }
+    let nfft: i32 = 32768
+    let mi: ptr<f64> = aud_alloc(nfft / 2 + 1)
+    let mr: ptr<f64> = aud_alloc(nfft / 2 + 1)
+    # Rectangular window over the whole record: both pulses fit inside it.
+    let re: ptr<f64> = aud_alloc(nfft)
+    let im: ptr<f64> = aud_alloc(nfft)
+    let re2: ptr<f64> = aud_alloc(nfft)
+    let im2: ptr<f64> = aud_alloc(nfft)
+    for i in 0 to nn {
+        re[i] = inc[i]
+        re2[i] = refl[i]
+    }
+    aud_fft(re, im, nfft)
+    aud_fft(re2, im2, nfft)
+    let ks: ptr<f64> = aud_alloc(4)
+    ks[0] = 0.1
+    ks[1] = 0.2
+    ks[2] = 0.3
+    ks[3] = 0.5
+    for q in 0 to 4 {
+        let f: f64 = ks[q] * c / (2.0 * AUD_PI * a)
+        let k: i32 = (f * (nfft as f64) / FS + 0.5) as i32
+        let mi_k: f64 = sqrt(re[k] * re[k] + im[k] * im[k])
+        let mr_k: f64 = sqrt(re2[k] * re2[k] + im2[k] * im2[k])
+        let want: f64 = 1.0 - ks[q] * ks[q] / 2.0
+        let mut tol: f64 = 0.01
+        if ks[q] > 0.4 {
+            tol = 0.03
+        }
+        aut_near("radiating end |R| against 1 - (ka)^2/2 (series valid to ka 0.3)", mr_k / mi_k, want, tol)
+    }
+}
+
+# Area step: reflection (S1 - S2) / (S1 + S2) and transmission 2 S1 / (S1 + S2), summed over the
+# pulse (the interpolator has unit gain at zero frequency).
+function test_step() -> void {
+    let c: f64 = aud_c_air(293.15)
+    let n: ptr<AudNet> = aud_net_new(2, 3, FS)
+    let p1: i32 = aud_net_add_pipe(n, 2.0, 0.001, c, 1.2)
+    let p2: i32 = aud_net_add_pipe(n, 2.0, 0.004, c, 1.2)
+    let ja: i32 = aud_net_add_junction(n, 5)
+    aud_net_connect(n, ja, p1, 0)
+    let jm: i32 = aud_net_add_junction(n, AUD_J_SCATTER)
+    aud_net_connect(n, jm, p1, 1)
+    aud_net_connect(n, jm, p2, 0)
+    let jb: i32 = aud_net_add_junction(n, 5)
+    aud_net_connect(n, jb, p2, 1)
+    n.bf[4080] = 1.0
+    let mut sr: f64 = 0.0
+    let mut st: f64 = 0.0
+    for i in 0 to 2000 {
+        aud_net_step(n)
+        sr = sr + n.arb[p1]
+        st = st + n.arf[p2]
+    }
+    aut_near("area step reflection sum, S2 = 4 S1", sr, (0.001 - 0.004) / 0.005, 1.0e-9)
+    aut_near("area step transmission sum, S2 = 4 S1", st, 2.0 * 0.001 / 0.005, 1.0e-9)
+}
+
+# Energy conservation in a closed lossless network with a three-port junction. Integer delays
+# first (exact), then fractional lengths (Lagrange interpolation, reports the drift).
+function energy_run(frac: f64) -> f64 {
+    let c: f64 = aud_c_air(293.15)
+    let n: ptr<AudNet> = aud_net_new(3, 5, FS)
+    let l1: f64 = (40.0 + frac) * c / FS
+    let l2: f64 = (57.0 + frac) * c / FS
+    let l3: f64 = (113.0 + frac) * c / FS
+    let p1: i32 = aud_net_add_pipe(n, l1, 0.001, c, 1.2)
+    let p2: i32 = aud_net_add_pipe(n, l2, 0.004, c, 1.2)
+    let p3: i32 = aud_net_add_pipe(n, l3, 0.0005, c, 1.2)
+    let j0: i32 = aud_net_add_junction(n, AUD_J_CLOSED)
+    aud_net_connect(n, j0, p1, 0)
+    let jm: i32 = aud_net_add_junction(n, AUD_J_SCATTER)
+    aud_net_connect(n, jm, p1, 1)
+    aud_net_connect(n, jm, p2, 0)
+    aud_net_connect(n, jm, p3, 0)
+    let j2: i32 = aud_net_add_junction(n, AUD_J_CLOSED)
+    aud_net_connect(n, j2, p2, 1)
+    let j3: i32 = aud_net_add_junction(n, AUD_J_OPEN)
+    aud_net_connect(n, j3, p3, 1)
+    for k in 0 to 200 {
+        let g: f64 = exp(-0.5 * ((k as f64) - 100.0) * ((k as f64) - 100.0) / 225.0)
+        n.bf[(4096 - 200 + k) & AUD_NBM] = g
+        n.bb[(4096 - 190 + k) & AUD_NBM] = 0.5 * g
+        n.bf[AUD_NB + ((4096 - 180 + k) & AUD_NBM)] = 0.3 * g
+        n.bb[2 * AUD_NB + ((4096 - 170 + k) & AUD_NBM)] = 0.7 * g
+    }
+    let mut e0: f64 = 0.0
+    aud_net_step(n)
+    for i in 0 to 400 {
+        aud_net_step(n)
+    }
+    e0 = aud_net_energy(n)
+    let mut worst: f64 = 0.0
+    let mut up: f64 = 0.0
+    let mut last: f64 = 0.0
+    for i in 0 to 200000 {
+        aud_net_step(n)
+        if i % 97 == 0 {
+            last = aud_net_energy(n) / e0 - 1.0
+            if aud_abs(last) > worst {
+                worst = aud_abs(last)
+            }
+            if last > up {
+                up = last
+            }
+        }
+    }
+    aut_near("  largest in-flight energy increase (approximate measure for fractional delays)", up, 0.0, 0.01)
+    return worst
+}
+
+function test_energy() -> void {
+    aut_near("energy drift, integer delays, 200000 steps", energy_run(0.0), 0.0, 1.0e-9)
+    aut_near("energy drift, fractional delays 0.5 sample, smooth pulses, 200000 steps (loss only)", energy_run(0.5), 0.0, 0.05)
+}
+
+function test_loss() -> void {
+    let c: f64 = aud_c_air(293.15)
+    let rho: f64 = aud_rho_air(101325.0, 293.15)
+    let al: f64 = aud_alpha_wall(1000.0, 0.05, 293.15, rho, c, 1.4)
+    aut_near("Kirchhoff alpha, a = 50 mm, 1 kHz, hand value 0.0187 Np/m", al, 0.0187, 0.0010)
+    let n: ptr<AudNet> = aud_net_new(1, 2, FS)
+    let p: i32 = aud_net_add_pipe(n, 10.0, 0.0078, c, rho)
+    aud_net_set_alpha(n, p, al)
+    let ja: i32 = aud_net_add_junction(n, 5)
+    aud_net_connect(n, ja, p, 0)
+    let jb: i32 = aud_net_add_junction(n, 5)
+    aud_net_connect(n, jb, p, 1)
+    n.bf[4080] = 1.0
+    let mut s: f64 = 0.0
+    for i in 0 to 3000 {
+        aud_net_step(n)
+        s = s + n.arf[p]
+    }
+    aut_rel("pulse gain over 10 m equals exp(-alpha L)", s, exp(0.0 - al * 10.0), 1.0e-9)
+}
+
+# Mean-flow convection (optional): waves travel at c (1 + M) and c (1 - M). A closed-open pipe
+# then rings at c (1 - M^2) / (4 L).
+function test_convection() -> void {
+    let c: f64 = aud_c_air(293.15)
+    let len: f64 = 1.2
+    let m: f64 = 0.1
+    let n: ptr<AudNet> = aud_net_new(1, 2, FS)
+    let p: i32 = aud_net_add_pipe(n, len, 0.01, c, 1.2)
+    aud_net_set_mach(n, p, m)
+    let ja: i32 = aud_net_add_junction(n, AUD_J_CLOSED)
+    aud_net_connect(n, ja, p, 0)
+    let jb: i32 = aud_net_add_junction(n, AUD_J_OPEN)
+    aud_net_connect(n, jb, p, 1)
+    n.bf[4080] = 1.0
+    let nn: i32 = 65536
+    let x: ptr<f64> = aud_alloc(nn)
+    for i in 0 to nn {
+        aud_net_step(n)
+        x[i] = n.arb[p]
+    }
+    aut_rel("convection option, closed-open fundamental c (1 - M^2) / 4L", peak_of(x, nn, 50.0, 100.0), c * (1.0 - m * m) / (4.0 * len), 1.0e-5)
+}

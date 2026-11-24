@@ -1,0 +1,139 @@
+# Slider-crank kinematics against exact formulas, finite differences and textbook balance results.
+import engine.eng_util { ENG_PI, eng_rad, eng_abs, eng_rpm_to_rads }
+import engine.eng_testkit { etk_check, etk_near, etk_rel, etk_finish }
+import engine.eng_geom { EngGeom, eng_geom_new, eng_x, eng_dx, eng_d2x, eng_vol, eng_dvol, eng_rod_angle, eng_gas_torque, eng_gas_torque_vw, eng_inertia_torque, eng_rec_force, eng_shaking_force, eng_shaking_harmonic, eng_cyl_angle, eng_mean_piston_speed, ENG_LAYOUT_I4, ENG_LAYOUT_I6 }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    # Mazda SKYACTIV-G 2.0: bore 83.5 mm, stroke 91.2 mm, CR 13.0. Rod 0.1445 m (assumed).
+    let g: EngGeom = eng_geom_new(0.0835, 0.0912, 0.1445, 13.0, ENG_LAYOUT_I4)
+    let a: f64 = g.a
+    let l: f64 = g.rod
+    # Swept volume 1.9987 L for four cylinders.
+    etk_rel("displacement 4 cyl (published 1998 cc)", g.vd * 4.0 * 1.0e6, 1998.0, 0.001)
+    etk_rel("Vc = Vd/(rc-1)", g.vc, g.vd / 12.0, 1.0e-12)
+    etk_rel("V at TDC = Vc", eng_vol(g, 0.0), g.vc, 1.0e-12)
+    etk_rel("V at BDC = Vc + Vd", eng_vol(g, 180.0), g.vc + g.vd, 1.0e-12)
+    etk_rel("compression ratio from volumes", eng_vol(g, 180.0) / eng_vol(g, 0.0), 13.0, 1.0e-12)
+    # Closed forms at 90 deg: x = a + l - sqrt(l^2 - a^2).
+    etk_rel("x at 90 deg", eng_x(g, 90.0), a + l - sqrt(l * l - a * a), 1.0e-13)
+    # Velocity and acceleration against a centred difference of the exact position.
+    let mut worst_v: f64 = 0.0
+    let mut worst_a: f64 = 0.0
+    let h: f64 = 0.01
+    for i in 0 to 72 {
+        let th: f64 = 5.0 * (i as f64) + 1.3
+        let fd1: f64 = (eng_x(g, th + h) - eng_x(g, th - h)) / (2.0 * eng_rad(h))
+        let fd2: f64 = (eng_x(g, th + h) - 2.0 * eng_x(g, th) + eng_x(g, th - h)) / eng_sq_rad(h)
+        let e1: f64 = eng_abs(fd1 - eng_dx(g, th)) / a
+        let e2: f64 = eng_abs(fd2 - eng_d2x(g, th)) / a
+        if e1 > worst_v {
+            worst_v = e1
+        }
+        if e2 > worst_a {
+            worst_a = e2
+        }
+        let dvfd: f64 = (eng_vol(g, th + h) - eng_vol(g, th - h)) / (2.0 * eng_rad(h))
+        etk_check("dV/dtheta finite difference", eng_abs(dvfd - eng_dvol(g, th)) < 1.0e-6 * g.vd)
+    }
+    printf("max |dx/dt err|/a %.2e   max |d2x err|/a %.2e\n", worst_v, worst_a)
+    etk_check("velocity matches finite difference to 1e-7", worst_v < 1.0e-7)
+    etk_check("acceleration matches finite difference to 1e-6", worst_a < 1.0e-6)
+    # Sign convention: acceleration (second time derivative) positive at TDC, equals
+    # omega^2 a (1 + lambda) there and -omega^2 a (1 - lambda) at BDC.
+    let lam: f64 = a / l
+    etk_rel("accel at TDC / a", eng_d2x(g, 0.0) / a, 1.0 + lam, 1.0e-12)
+    etk_rel("accel at BDC / a", eng_d2x(g, 180.0) / a, -(1.0 - lam), 1.0e-12)
+    etk_check("piston moves toward BDC after TDC (dx > 0)", eng_dx(g, 30.0) > 0.0)
+    etk_check("piston moves toward TDC before TDC (dx < 0)", eng_dx(g, -30.0) < 0.0)
+    # Maximum piston speed is above 1.5 a omega for lambda 0.32 and located before 90 deg.
+    let mut vmax: f64 = 0.0
+    let mut tmax: f64 = 0.0
+    for i in 0 to 1800 {
+        let th: f64 = (i as f64) * 0.1
+        let v: f64 = eng_dx(g, th)
+        if v > vmax {
+            vmax = v
+            tmax = th
+        }
+    }
+    etk_check("peak piston speed before 90 deg", tmax < 90.0 and tmax > 60.0)
+    etk_near("mean piston speed at 6000 rpm (m/s)", eng_mean_piston_speed(g, 6000.0), 18.24, 1.0e-9)
+    # Gas torque two ways, and zero at TDC and BDC.
+    let mut worst_t: f64 = 0.0
+    for i in 0 to 100 {
+        let th: f64 = -360.0 + 7.3 * (i as f64)
+        let t1: f64 = eng_gas_torque(g, 3.0e6, 1.0e5, th)
+        let t2: f64 = eng_gas_torque_vw(g, 3.0e6, 1.0e5, th)
+        let e: f64 = eng_abs(t1 - t2)
+        if e > worst_t {
+            worst_t = e
+        }
+    }
+    etk_check("rod-angle torque equals virtual work", worst_t < 1.0e-9)
+    etk_near("gas torque at TDC", eng_gas_torque(g, 3.0e6, 1.0e5, 0.0), 0.0, 1.0e-9)
+    etk_near("gas torque at BDC", eng_gas_torque(g, 3.0e6, 1.0e5, 180.0), 0.0, 1.0e-6)
+    # Work per revolution from torque equals integral of p dV: constant p gives p * Vd over the
+    # downstroke.
+    let mut w: f64 = 0.0
+    let nn: i32 = 3600
+    for i in 0 to nn {
+        let th: f64 = 180.0 * ((i as f64) + 0.5) / (nn as f64)
+        w = w + eng_gas_torque(g, 2.0e6, 0.0, th) * eng_rad(180.0 / (nn as f64))
+    }
+    etk_rel("torque integral = p Vd", w, 2.0e6 * g.vd, 1.0e-7)
+    # Rod angle bound: sin(beta max) = lambda.
+    let mut bmax: f64 = 0.0
+    for i in 0 to 3600 {
+        let b: f64 = eng_rod_angle(g, (i as f64) * 0.1)
+        if b > bmax {
+            bmax = b
+        }
+    }
+    etk_rel("max rod angle sin = lambda", sin(bmax), lam, 1.0e-5)
+
+    # Inertia torque averages to zero over a revolution (energy of reciprocating mass is periodic).
+    let om: f64 = eng_rpm_to_rads(5000.0)
+    let mut ti: f64 = 0.0
+    for i in 0 to 7200 {
+        let th: f64 = 0.1 * (i as f64)
+        ti = ti + eng_inertia_torque(g, om, 0.0, th) * eng_rad(0.1)
+    }
+    etk_near("inertia torque net work over a revolution (J)", ti, 0.0, 1.0e-6)
+
+    # Balance. Inline four: primary force zero, secondary 4 m a w^2 lambda.
+    let w2: f64 = om * om
+    let single: f64 = g.m_rec * a * w2
+    let p1: f64 = eng_shaking_harmonic(g, om, 1, false)
+    let s2: f64 = eng_shaking_harmonic(g, om, 2, false)
+    let want2: f64 = 4.0 * single * lam
+    printf("I4 primary %.3e N (single-cylinder amplitude %.0f N)\n", p1, single)
+    printf("I4 secondary %.2f N, textbook 4 m a w^2 lambda %.2f N, ratio %.4f\n", s2, want2, s2 / want2)
+    etk_check("I4 primary force zero", p1 < 1.0e-9 * single)
+    etk_check("I4 secondary within 4 percent of 4 m a w^2 lambda (lambda^3 terms)", eng_abs(s2 / want2 - 1.0) < 0.04)
+    let pm: f64 = eng_shaking_harmonic(g, om, 1, true)
+    etk_check("I4 primary moment zero", pm < 1.0e-6 * single * g.bore)
+    # Inline six: primary and secondary forces and moments all zero.
+    let g6: EngGeom = eng_geom_new(0.0835, 0.0912, 0.1445, 13.0, ENG_LAYOUT_I6)
+    let s6: f64 = g6.m_rec * g6.a * w2
+    etk_check("I6 primary force zero", eng_shaking_harmonic(g6, om, 1, false) < 1.0e-9 * s6)
+    etk_check("I6 secondary force zero", eng_shaking_harmonic(g6, om, 2, false) < 1.0e-9 * s6)
+    etk_check("I6 primary moment zero", eng_shaking_harmonic(g6, om, 1, true) < 1.0e-6 * s6 * g6.bore)
+    etk_check("I6 secondary moment zero", eng_shaking_harmonic(g6, om, 2, true) < 1.0e-6 * s6 * g6.bore)
+    # Firing phasing: the offsets are an even spacing of 720/n.
+    etk_near("I4 firing 1-3-4-2: cylinder 3 at 180", g.offs[2], 180.0, 1.0e-12)
+    etk_near("I4 cylinder 4 at 360", g.offs[3], 360.0, 1.0e-12)
+    etk_near("I4 cylinder 2 at 540", g.offs[1], 540.0, 1.0e-12)
+    etk_near("I6 firing 1-5-3-6-2-4: cylinder 5 at 120", g6.offs[4], 120.0, 1.0e-12)
+    etk_near("I6 cylinder 4 at 600", g6.offs[3], 600.0, 1.0e-12)
+    etk_near("cylinder angle wrap", eng_cyl_angle(g, 1, 100.0), 280.0, 1.0e-12)
+    return etk_finish()
+}
+
+function eng_sq_rad(h: f64) -> f64 {
+    let r: f64 = eng_rad(h)
+    return r * r
+}

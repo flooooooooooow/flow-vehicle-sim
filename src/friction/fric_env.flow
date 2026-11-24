@@ -1,0 +1,131 @@
+# @module friction.fric_env
+# Environment factors of the friction coefficient: water film, hydroplaning, tire temperature,
+# sliding speed (Stribeck) and the heat partition of the sliding power.
+
+# ---- smooth step -----------------------------------------------------------------------------
+
+export function fric_smoothstep(a: f64, b: f64, x: f64) -> f64 {
+    if x <= a {
+        return 0.0
+    }
+    if x >= b {
+        return 1.0
+    }
+    let t: f64 = (x - a) / (b - a)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+export function fric_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+export function fric_abs(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+# ---- water -----------------------------------------------------------------------------------
+
+# Water depth at wetness 1 (m). Assumption: the world gives a wetness in 0..1 and no depth. 2 mm is
+# a wet road after rain. A caller that knows the depth passes it and the wetness is derived.
+export const FRIC_WET_DEPTH: f64 = 0.002
+
+# Effective wetness in 0..1 from a depth in m, w = 1 - exp(-d / d_ref) with d_ref = 0.3 mm
+# (assumption: a film a few tenths of a millimetre thick already wets the whole contact).
+export function fric_wetness_from_depth(depth: f64) -> f64 {
+    if depth <= 0.0 {
+        return 0.0
+    }
+    return 1.0 - exp(-depth / 0.0003)
+}
+
+# Hydroplaning speed of a rolling tire in m/s from the inflation pressure in Pa.
+# Horne and Dreher, "Phenomena of Pneumatic Tire Hydroplaning", NASA TN D-2056 (1963):
+#   Vp = 9 sqrt(p)  with Vp in knots and p in psi (10.35 sqrt(p) in mph, 6.36 sqrt(p) in km/h with
+#   p in kPa). The formula holds for a water depth above the tread depth plus the road texture.
+export function fric_hydroplane_speed(pressurePa: f64) -> f64 {
+    let psi: f64 = pressurePa / 6894.757293168
+    return 9.0 * sqrt(psi) * 0.514444444
+}
+
+# Water depth in m above which the full formula applies. Assumption: 3 mm, a typical tread depth
+# of a new passenger tire (7 to 8 mm) lowered by the road texture drainage.
+export const FRIC_HP_DEPTH: f64 = 0.003
+
+# Remaining share of friction when hydroplaning is complete (assumption: 0.12 of the dry value, the
+# order of the 0.05 to 0.10 absolute friction measured at full dynamic hydroplaning on a smooth road).
+export const FRIC_HP_FLOOR: f64 = 0.12
+
+# Friction multiplier from hydroplaning. speed in m/s, pressure in Pa, depth in m, wear in 0..1.
+# The onset is 0.70 of the Horne speed (partial hydroplaning starts earlier, assumption) and the
+# loss is complete at 1.15 of it. A film thinner than FRIC_HP_DEPTH scales the loss by the square of depth / FRIC_HP_DEPTH (assumption: partial
+# hydroplaning on a film of 2 mm at 100 km/h leaves a friction near 0.4, the order of wet road measurements).
+# Worn tread lowers the speed by up to 30 percent (assumption).
+export function fric_hydroplane_factor(speed: f64, pressurePa: f64, depth: f64, wear: f64) -> f64 {
+    if depth <= 0.0 {
+        return 1.0
+    }
+    let vp: f64 = fric_hydroplane_speed(pressurePa) * (1.0 - 0.3 * fric_clamp(wear, 0.0, 1.0))
+    let r: f64 = fric_abs(speed) / vp
+    let df: f64 = fric_clamp(depth / FRIC_HP_DEPTH, 0.0, 1.0)
+    let loss: f64 = fric_smoothstep(0.70, 1.15, r) * df * df
+    return 1.0 - (1.0 - FRIC_HP_FLOOR) * loss
+}
+
+# ---- temperature -----------------------------------------------------------------------------
+
+# Rubber grip against surface temperature: a Gaussian bell
+#   g(T) = a + (1 - a) exp(-(T - T_opt)^2 / (2 w^2))
+# with a = 0.90, T_opt = 90 C, w = 38 K, divided by g(T_ref) so that the factor is 1 at the
+# temperature of the tire measurement (assumed 40 C, as in docs/vehicle/tire.md). The bell follows
+# the viscoelastic master curve of rubber friction (Grosch, Proc. R. Soc. A 274 (1963) 21 to 39;
+# Persson, J. Chem. Phys. 115 (2001) 3840). The numbers are assumptions chosen so that the gain from
+# 40 C to the optimum is 6 percent, the value of the existing thermal model (docs/vehicle/tire.md).
+export const FRIC_T_OPT: f64 = 90.0
+export const FRIC_T_REF: f64 = 40.0
+const FRIC_T_FLOOR: f64 = 0.90
+const FRIC_T_WIDTH: f64 = 38.0
+
+function fric_bell(t: f64) -> f64 {
+    let d: f64 = (t - FRIC_T_OPT) / FRIC_T_WIDTH
+    return FRIC_T_FLOOR + (1.0 - FRIC_T_FLOOR) * exp(-0.5 * d * d)
+}
+
+# Factor on the friction coefficient. sens in 0..1 blends toward 1 for surfaces where the tire
+# rubber does not set the grip (loose ground).
+export function fric_temp_factor(t: f64, sens: f64) -> f64 {
+    let g: f64 = fric_bell(t) / fric_bell(FRIC_T_REF)
+    return 1.0 + sens * (g - 1.0)
+}
+
+# ---- sliding speed ---------------------------------------------------------------------------
+
+# Stribeck factor on the sliding force, from 1 at zero sliding speed to the kinetic ratio rk beyond
+# the Stribeck velocity vs:  f(v) = rk + (1 - rk) exp(-(|v| / vs)^2)  (Canudas-de-Wit et al., "A new
+# model for control of systems with friction", IEEE TAC 40 (1995) 419 to 425, steady state of the
+# LuGre model with delta = 2). The result multiplies the peak force.
+export function fric_stribeck(v: f64, rk: f64, vs: f64) -> f64 {
+    let x: f64 = v / vs
+    return rk + (1.0 - rk) * exp(-x * x)
+}
+
+# ---- heat partition --------------------------------------------------------------------------
+
+# Share of the sliding power that enters the tire. The two bodies in sliding contact take the heat
+# in the ratio of their thermal effusivities e = sqrt(k rho c) (Blok, 1937; the flash temperature
+# theory of Jaeger, 1942). Rubber: k 0.25 W/m/K, rho 1100 kg/m3, c 1900 J/kg/K gives e = 723.
+# Asphalt: k 0.8, rho 2300, c 900 gives e = 1287. The tire share is e1 / (e1 + e2) = 0.36.
+# Material properties are assumptions of the usual order.
+export function fric_heat_share_tire() -> f64 {
+    let e1: f64 = sqrt(0.25 * 1100.0 * 1900.0)
+    let e2: f64 = sqrt(0.8 * 2300.0 * 900.0)
+    return e1 / (e1 + e2)
+}

@@ -1,0 +1,81 @@
+# Idle to rev limiter sweep at full throttle for the inline four, inline six and V6, rendered offline
+# at a static roadside position 7.5 m from the vehicle line, and a short limiter hold for the
+# inline four. Writes 22.05 kHz stereo WAV files into examples/audio/out and prints the render
+# speed. No audio device is opened.
+# Usage (from the repository root): flow run examples/audio/audio_render_sweep.flow
+import audio.aud_util { aud_alloc, aud_clock }
+import audio.aud_render { AudState, AudParams, aud_render_block }
+import audio.aud_harness { aud_load_state, aud_new_params, aud_write_clip, aud_laeq2 }
+import audio.aud_spec { AUD_ENG_I4, AUD_ENG_I6, AUD_ENG_V6 }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function min_one(x: f64) -> f64 {
+    if x > 1.0 {
+        return 1.0
+    }
+    return x
+}
+
+function sweep(kind: i32, uneven: bool, path: string, limiter: bool) -> void {
+    let st: ptr<AudState> = aud_load_state(kind, uneven)
+    let p: ptr<AudParams> = aud_new_params()
+    p.lis_x = 0.0
+    p.lis_y = 7.5
+    p.lis_z = 1.2
+    p.lis_yaw = -1.5707963
+    let idle_s: f64 = 0.7
+    let ramp_s: f64 = 5.0
+    let mut hold_s: f64 = 0.0
+    if limiter {
+        hold_s = 1.3
+    }
+    let total: f64 = idle_s + ramp_s + hold_s
+    let n: i32 = (total * 44100.0) as i32
+    let nb: i32 = n / 441
+    let ol: ptr<f64> = aud_alloc(nb * 441)
+    let or_: ptr<f64> = aud_alloc(nb * 441)
+    let t0: f64 = aud_clock()
+    for b in 0 to nb {
+        let t: f64 = (b as f64) * 0.01
+        let mut rpm: f64 = 800.0
+        let mut thr: f64 = 0.06
+        p.fuel = 1.0
+        if t > idle_s {
+            let u: f64 = (t - idle_s) / ramp_s
+            let mut uu: f64 = u
+            if uu > 1.0 {
+                uu = 1.0
+            }
+            rpm = 800.0 + 5700.0 * uu * uu * (3.0 - 2.0 * uu)
+            thr = 0.06 + 0.94 * min_one((t - idle_s) / 0.3)
+        }
+        if t > idle_s + ramp_s {
+            # rev limiter: fuel cut for 60 ms of every 100 ms, speed hovering about 6450
+            thr = 1.0
+            let ph: f64 = (t - idle_s - ramp_s) / 0.1
+            let fr: f64 = ph - floor(ph)
+            if fr < 0.6 {
+                p.fuel = 0.0
+                rpm = 6500.0 - 60.0 * fr
+            } else {
+                rpm = 6464.0 + 90.0 * (fr - 0.6)
+            }
+        }
+        p.rpm = rpm
+        p.throttle = thr
+        aud_render_block(st, p, 441, ol + b * 441, or_ + b * 441)
+    }
+    let el: f64 = aud_clock() - t0
+    printf("%s: %.1f s of audio in %.3f s, real-time factor %.1f\n", path, total, el, total / el)
+    aud_write_clip(path, ol, or_, nb * 441, true)
+}
+
+function main() -> i32 {
+    sweep(AUD_ENG_I4, false, "examples/audio/out/audio_sweep_i4.wav", true)
+    sweep(AUD_ENG_I6, false, "examples/audio/out/audio_sweep_i6.wav", false)
+    sweep(AUD_ENG_V6, true, "examples/audio/out/audio_sweep_v6_uneven.wav", false)
+    return 0
+}

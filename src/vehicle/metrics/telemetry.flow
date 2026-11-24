@@ -1,0 +1,139 @@
+# @module vehicle.metrics.telemetry
+# Telemetry recorder. Writes one CSV row per sample at a stated rate. The schema is fixed by
+# telHeader(): 17 vehicle columns, 15 columns for each wheel in the order fl, fr, rl, rr, and 22
+# powertrain, aero, energy and timing columns. docs/vehicle-metrics.md lists every column with
+# its unit and sign.
+#
+# Sign conventions. World X forward at the start, Y up, Z to the right. Body angles: yaw positive
+# left, roll positive right side down, pitch positive nose up. Accelerations are kinematic body
+# axis values (no gravity term): ax forward, ay to the left, az up. Sideslip is positive when the
+# velocity points left of the heading (ISO 8855).
+# Names carry a tel prefix.
+
+import vehicle.vmath { Vec3d, mfromq, mvec, mtranspose, vlen, vdot }
+import vehicle.numeric { nmAlloc }
+import vehicle.metrics.csvout { CsvOut, csvOpen, csvRow, csvClose }
+import vehicle.metrics.rig { rgSpeed, rgHeading, rgYawRate, rgRoll, rgPitch, rgSideslip }
+import vehicle.metrics.laptimer { LapTimer }
+import vehicle.hifi { HvParams, HvState, HvDiag, HvWheel, HvCorner, HvInput, hvGetWheel, hvGetCorner }
+import vehicle.hifienergy { HvEnergy, HvPower, heEnergy, hePower }
+import vehicle.roadsurface { RoadSurface }
+
+export function telColumns() -> i32 {
+    return 17 + 60 + 22
+}
+
+# The header line. Column order matches telSample.
+export function telHeader() -> string {
+    return "time_s,x_m,y_m,z_m,speed_ms,ax_ms2,ay_ms2,az_ms2,yaw_rad,roll_rad,pitch_rad,yaw_rate_rads,roll_rate_rads,pitch_rate_rads,steer_wheel_rad,road_wheel_rad,sideslip_rad,slip_ratio_fl,slip_angle_fl_rad,camber_fl_rad,fz_fl_n,fx_fl_n,fy_fl_n,util_fl,travel_fl_m,travel_rate_fl_ms,damper_force_fl_n,tire_surface_fl_c,tire_carcass_fl_c,tire_pressure_fl_pa,brake_temp_fl_c,wheel_speed_fl_rads,slip_ratio_fr,slip_angle_fr_rad,camber_fr_rad,fz_fr_n,fx_fr_n,fy_fr_n,util_fr,travel_fr_m,travel_rate_fr_ms,damper_force_fr_n,tire_surface_fr_c,tire_carcass_fr_c,tire_pressure_fr_pa,brake_temp_fr_c,wheel_speed_fr_rads,slip_ratio_rl,slip_angle_rl_rad,camber_rl_rad,fz_rl_n,fx_rl_n,fy_rl_n,util_rl,travel_rl_m,travel_rate_rl_ms,damper_force_rl_n,tire_surface_rl_c,tire_carcass_rl_c,tire_pressure_rl_pa,brake_temp_rl_c,wheel_speed_rl_rads,slip_ratio_rr,slip_angle_rr_rad,camber_rr_rad,fz_rr_n,fx_rr_n,fy_rr_n,util_rr,travel_rr_m,travel_rate_rr_ms,damper_force_rr_n,tire_surface_rr_c,tire_carcass_rr_c,tire_pressure_rr_pa,brake_temp_rr_c,wheel_speed_rr_rads,engine_rpm,engine_torque_nm,engine_power_w,gear,clutch_slip_rads,throttle,brake_pedal,soc,battery_power_w,battery_current_a,fuel_flow_kgs,fuel_used_kg,drag_n,downforce_front_n,downforce_rear_n,side_force_n,power_input_w,power_dissipated_w,energy_residual_j,lap,sector,split_s"
+}
+
+export struct TelRec {
+    out: CsvOut,
+    interval: f64,
+    next: f64,
+    row: ptr<f64>,
+    e0: f64,
+    work: f64,
+    fuel: f64,
+    started: bool,
+    samples: i32
+}
+
+export function telOpen(path: string, rateHz: f64) -> TelRec {
+    return TelRec {
+        out: csvOpen(path, telHeader(), telColumns()), interval: 1.0 / rateHz, next: 0.0, row: nmAlloc(telColumns()),
+        e0: 0.0, work: 0.0, fuel: 0.0, started: false, samples: 0
+    }
+}
+
+# Call once per step with the state before the step, its diagnostic, the input and the step size.
+# It integrates the power ledger and the fuel use, and writes a row when the sample time arrives.
+export function telStep(r: ptr<TelRec>, s: HvState, d: HvDiag, u: HvInput, p: HvParams, road: RoadSurface, lt: LapTimer, dt: f64) -> void {
+    if not r.started {
+        r.e0 = heEnergy(s, p, road).total
+        r.started = true
+    }
+    let pw: HvPower = hePower(d, s, p, road)
+    if s.time >= r.next - 1.0e-9 {
+        telSample(r, s, d, u, p, road, lt, pw)
+        r.next = r.next + r.interval
+    }
+    r.work = r.work + (pw.input - pw.dissipated) * dt
+    r.fuel = r.fuel + d.drive.fuelRate * dt
+}
+
+function telSample(r: ptr<TelRec>, s: HvState, d: HvDiag, u: HvInput, p: HvParams, road: RoadSurface, lt: LapTimer, pw: HvPower) -> void {
+    let w: ptr<f64> = r.row
+    let rt = mtranspose(mfromq(s.orientation))
+    let acc: Vec3d = mvec(rt, s.acceleration)
+    let om: Vec3d = mvec(rt, s.angularVelocity)
+    w[0] = s.time
+    w[1] = s.position.x
+    w[2] = s.position.y
+    w[3] = s.position.z
+    w[4] = rgSpeed(s)
+    w[5] = acc.x
+    w[6] = -acc.z
+    w[7] = acc.y
+    w[8] = rgHeading(s)
+    w[9] = rgRoll(s)
+    w[10] = rgPitch(s)
+    w[11] = om.y
+    w[12] = om.x
+    w[13] = om.z
+    w[14] = s.steer.wheel
+    w[15] = 0.5 * (d.w0.steerAngle + d.w1.steerAngle)
+    w[16] = rgSideslip(s)
+    for i in 0 to 4 {
+        let wd: HvWheel = hvGetWheel(d, i)
+        let c: HvCorner = hvGetCorner(s, i)
+        let b: i32 = 17 + 15 * i
+        let util: f64 = sqrt((wd.fx / (wd.muX * wd.fz + 1.0)) * (wd.fx / (wd.muX * wd.fz + 1.0)) + (wd.fy / (wd.muY * wd.fz + 1.0)) * (wd.fy / (wd.muY * wd.fz + 1.0)))
+        w[b] = wd.kappa
+        w[b + 1] = wd.alpha
+        w[b + 2] = wd.gamma
+        w[b + 3] = wd.fz
+        w[b + 4] = wd.fx
+        w[b + 5] = wd.fy
+        w[b + 6] = util
+        w[b + 7] = wd.travel
+        w[b + 8] = wd.travelRate
+        w[b + 9] = wd.damperForce
+        w[b + 10] = wd.surface
+        w[b + 11] = wd.carcass
+        w[b + 12] = wd.pressure
+        w[b + 13] = wd.brakeTemperature
+        w[b + 14] = wd.spin
+    }
+    w[77] = d.drive.rpm
+    w[78] = d.drive.engineTorque
+    w[79] = d.drive.enginePower
+    w[80] = (d.drive.gear as f64)
+    w[81] = d.drive.clutchSlip
+    w[82] = u.throttle
+    w[83] = u.brake
+    w[84] = d.drive.soc
+    w[85] = d.drive.batteryPower
+    w[86] = d.drive.batteryCurrent
+    w[87] = d.drive.fuelRate
+    w[88] = r.fuel
+    let vfwd: f64 = rgSpeed(s)
+    w[89] = d.aero.force.x * -1.0
+    w[90] = d.aero.frontDown
+    w[91] = d.aero.rearDown
+    w[92] = d.aero.force.z
+    w[93] = pw.input
+    w[94] = pw.dissipated
+    let e: HvEnergy = heEnergy(s, p, road)
+    w[95] = (e.total - r.e0) - r.work
+    w[96] = (lt.lap as f64)
+    w[97] = (lt.sector as f64)
+    w[98] = lt.split
+    csvRow(&r.out, w)
+    r.samples = r.samples + 1
+}
+
+export function telClose(r: ptr<TelRec>) -> i32 {
+    return csvClose(&r.out)
+}

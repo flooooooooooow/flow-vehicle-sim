@@ -1,0 +1,48 @@
+# Independence of the result from the crank-angle step and from the gas-exchange sub-step.
+# Full load at 3000 rpm with fixed spark. The reference is the finest setting (0.125 degree,
+# 5 microsecond sub-step); the error of every coarser setting is printed and bounded.
+import engine.eng_util { eng_abs }
+import engine.eng_testkit { etk_check, etk_near, etk_finish }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_engine { EngSys, EngCycle, eng_sys_new, eng_run_steady }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function run(dth: f64, dtsub: f64) -> EngCycle {
+    let mut pr: EngParams = eng_params_skyactiv()
+    pr.dtheta = dth
+    pr.dt_sub = dtsub
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    s.throttle = 1.0
+    s.adv = 25.0
+    eng_run_steady(s, 3000.0, 1.0e-5, 80)
+    return s.last
+}
+
+function main() -> i32 {
+    let ref: EngCycle = run(0.125, 5.0e-6)
+    printf("reference 0.125 deg: imep_n %.5f bar  ve %.5f  torque %.3f Nm  texh %.2f K\n", ref.imep_n / 1.0e5, ref.ve, ref.torque, ref.t_exh)
+    let a2: EngCycle = run(2.0, 20.0e-6)
+    let a1: EngCycle = run(1.0, 20.0e-6)
+    let a05: EngCycle = run(0.5, 20.0e-6)
+    let a025: EngCycle = run(0.25, 20.0e-6)
+    let e2: f64 = eng_abs(a2.imep_n - ref.imep_n) / ref.imep_n
+    let e1: f64 = eng_abs(a1.imep_n - ref.imep_n) / ref.imep_n
+    let e05: f64 = eng_abs(a05.imep_n - ref.imep_n) / ref.imep_n
+    let e025: f64 = eng_abs(a025.imep_n - ref.imep_n) / ref.imep_n
+    printf("IMEP relative error vs 0.125 deg: 2.0 deg %.2e, 1.0 deg %.2e, 0.5 deg %.2e, 0.25 deg %.2e\n", e2, e1, e05, e025)
+    printf("VE   relative error: 2.0 deg %.2e, 1.0 deg %.2e, 0.5 deg %.2e\n", eng_abs(a2.ve - ref.ve) / ref.ve, eng_abs(a1.ve - ref.ve) / ref.ve, eng_abs(a05.ve - ref.ve) / ref.ve)
+    printf("pmax relative error: 2.0 deg %.2e, 1.0 deg %.2e, 0.5 deg %.2e\n", eng_abs(a2.p_max - ref.p_max) / ref.p_max, eng_abs(a1.p_max - ref.p_max) / ref.p_max, eng_abs(a05.p_max - ref.p_max) / ref.p_max)
+    etk_check("0.5 degree IMEP within 1e-3 of the 0.125 degree result", e05 < 1.0e-3)
+    etk_check("1.0 degree IMEP within 2e-3", e1 < 2.0e-3)
+    etk_check("error shrinks with the step", e05 < e1 and e025 < e05 * 1.5)
+    # Sub-step of the gas exchange.
+    let s5: EngCycle = run(0.5, 5.0e-6)
+    let s80: EngCycle = run(0.5, 80.0e-6)
+    printf("0.5 deg with 5 us sub-step vs 20 us: imep %.2e, ve %.2e; 80 us: imep %.2e, ve %.2e\n", eng_abs(s5.imep_n - a05.imep_n) / a05.imep_n, eng_abs(s5.ve - a05.ve) / a05.ve, eng_abs(s80.imep_n - a05.imep_n) / a05.imep_n, eng_abs(s80.ve - a05.ve) / a05.ve)
+    etk_check("sub-step 20 us vs 5 us: IMEP within 1e-3", eng_abs(s5.imep_n - a05.imep_n) / a05.imep_n < 1.0e-3)
+    etk_check("sub-step 20 us vs 5 us: VE within 1e-3", eng_abs(s5.ve - a05.ve) / a05.ve < 1.0e-3)
+    return etk_finish()
+}

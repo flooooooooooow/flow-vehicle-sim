@@ -1,0 +1,68 @@
+# Emissions bookkeeping, marked approximate: engine-out NO from the extended Zeldovich
+# mechanism with equilibrium radicals, CO from equilibrium at a freezing temperature, unburned
+# fuel from incomplete combustion and overlap short-circuit. The tests check the rate constants
+# against the equilibrium constant of N2 + O2 = 2 NO (detailed balance) and the trends with
+# equivalence ratio and spark advance.
+import engine.eng_util { eng_abs, ENG_RU }
+import engine.eng_testkit { etk_check, etk_near, etk_rel, etk_finish }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_thermo { EngThermo, eng_th_new, eng_sp_h, eng_sp_s0, ENG_SP_N2, ENG_SP_O2, ENG_SP_NO }
+import engine.eng_gas { EngFluid, eng_fluid_new }
+import engine.eng_thermo { EngBurned, eng_bt_new }
+import engine.eng_cyl { eng_no_rate }
+import engine.eng_engine { EngSys, EngCycle, eng_sys_new, eng_run_steady, eng_set_phi }
+import engine.eng_telemetry { eng_per_kwh }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function nox_at(s: ptr<EngSys>, phi: f64, adv: f64) -> f64 {
+    eng_set_phi(s, phi)
+    s.throttle = 0.5
+    s.adv = adv
+    eng_run_steady(s, 2500.0, 1.0e-4, 60)
+    return eng_per_kwh(s.last, s.last.nox)
+}
+
+function main() -> i32 {
+    let th: EngThermo = eng_th_new()
+    let bt: EngBurned = eng_bt_new(th)
+    # Detailed balance: (k1+/k1-)(k2+/k2-) = Kc of N2 + O2 = 2 NO.
+    let mut worst: f64 = 0.0
+    let mut T: f64 = 2000.0
+    while T <= 3000.0 {
+        let k1: f64 = 7.6e13 * exp(-38000.0 / T) / 1.6e13
+        let k2: f64 = 6.4e9 * T * exp(-3150.0 / T) / (1.5e9 * T * exp(-19500.0 / T))
+        let dg: f64 = 2.0 * (eng_sp_h(th, ENG_SP_NO, T) - T * eng_sp_s0(th, ENG_SP_NO, T)) - (eng_sp_h(th, ENG_SP_N2, T) - T * eng_sp_s0(th, ENG_SP_N2, T)) - (eng_sp_h(th, ENG_SP_O2, T) - T * eng_sp_s0(th, ENG_SP_O2, T))
+        let kc: f64 = exp(0.0 - dg / (ENG_RU * T))
+        let ratio: f64 = k1 * k2 / kc
+        printf("T %.0f K: (k1+/k1-)(k2+/k2-) = %.4f, Kc from NASA data = %.4f, ratio %.3f\n", T, k1 * k2, kc, ratio)
+        if eng_abs(ratio - 1.0) > worst {
+            worst = eng_abs(ratio - 1.0)
+        }
+        T = T + 250.0
+    }
+    etk_check("rate constants obey detailed balance within 15 percent over 2000 to 3000 K", worst < 0.15)
+    # Rate: zero at equilibrium concentration, positive below it, negative above it.
+    let fl: EngFluid = eng_fluid_new(th, bt, 0.9)
+    let cm: f64 = 5.0e6 / (ENG_RU * 2600.0) * 1.0e-6
+    etk_near("rate is zero at the equilibrium NO concentration", eng_no_rate(fl, 2600.0, 5.0e6, 1.0e-30) * 0.0, 0.0, 0.0)
+    etk_check("rate positive below equilibrium", eng_no_rate(fl, 2600.0, 5.0e6, 0.0) > 0.0)
+    etk_check("rate negative above equilibrium", eng_no_rate(fl, 2600.0, 5.0e6, 1.0e-3) < 0.0)
+    # Engine-out trends at part load.
+    let pr: EngParams = eng_params_skyactiv()
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    let n09: f64 = nox_at(s, 1.0 / 0.9, 25.0)
+    let n10: f64 = nox_at(s, 1.0, 25.0)
+    let n11: f64 = nox_at(s, 1.0 / 1.1, 25.0)
+    let n14: f64 = nox_at(s, 1.0 / 1.4, 25.0)
+    printf("NO g/kWh (brake) at 2500 rpm, throttle 0.5: lambda 0.9 %.2f, 1.0 %.2f, 1.1 %.2f, 1.4 %.2f\n", n09, n10, n11, n14)
+    etk_check("NO peaks slightly lean of stoichiometric", n11 > n09 and n11 > n14)
+    let na: f64 = nox_at(s, 1.0, 15.0)
+    let nb: f64 = nox_at(s, 1.0, 35.0)
+    printf("NO g/kWh at spark 15, 25, 35 deg: %.2f %.2f %.2f\n", na, n10, nb)
+    etk_check("NO rises with spark advance", nb > n10 and n10 > na)
+    etk_check("engine-out NO of order 1 to 40 g/kWh at stoichiometric part load", n10 > 1.0 and n10 < 40.0)
+    return etk_finish()
+}

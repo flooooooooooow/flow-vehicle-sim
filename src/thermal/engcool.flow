@@ -1,0 +1,329 @@
+# @module thermal.engcool
+# Combustion engine cooling and oil circuit on the thermal network. Prefix ec_ and Ec.
+#
+# Topology (every arrow is an advective link, W/K = mdot cp):
+#   mix M --pump--> jacket E --> radiator R --> M          flow share set by the thermostat
+#                   jacket E --> bypass ---------> M
+#                   jacket E --> heater core H --> M       fixed share when the heater valve is open
+# Metal nodes: block, head. Coolant nodes: jacket E, radiator R, mix M, heater H. Oil node: sump.
+# Boundaries: underhood air, radiator inlet air, cabin air. Links: block and head to jacket
+# (film coefficient scaled by (mdot / mdot_ref)^0.8, Dittus-Boelter exponent, Incropera eq 8.60),
+# block and head to oil, oil to underhood air, optional oil to coolant cooler.
+#
+# Heat input from the engine agent: fuel power and brake power. ec_heat_split divides the energy
+# balance (Heywood, Internal Combustion Engine Fundamentals, chapter 12: roughly one third of the fuel
+# energy leaves as brake work, one third in the exhaust and one third to coolant, oil and
+# surroundings, varying with load and speed) into head, block, oil, exhaust and ambient parts.
+#   P_fuel = P_brake + Q_exhaust + Q_ambient + Q_head + Q_block + Q_oil     (exact by construction)
+# Exhaust and ambient fractions, the oil share and the head share are assumptions.
+#
+# Oil viscosity enters friction through ec_friction_scale = (nu / nu_ref)^m with m = 0.4
+# (assumption; Sandoval and Heywood 2003 report a sublinear dependence of friction on viscosity).
+# The engine model multiplies its friction torque by this factor and reports the friction power
+# back through the fuel power it supplies.
+
+import thermal.tnet { TnNet, tn_new, tn_free, tn_node, tn_boundary, tn_link, tn_advection, tn_set_g, tn_set_source, tn_set_temp, tn_temp, tn_step, tn_link_flow, tn_boundary_out, tn_source_total, tn_stored }
+import thermal.tcorr { tc_air_density, tc_air_cp, tc_clamp, tc_max, tc_min, TcWalther, tc_walther_fit, tc_walther_nu }
+import thermal.hx { hx_cross, HxResult, hx_ua_air, hx_ua_series, hx_equivalent_g, hx_air_flow, hx_stat_target, hx_stat_step, hx_fan_state, hx_split, hx_pump_flow }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function pow(x: f64, y: f64) -> f64
+}
+
+export struct EcParams {
+    # capacities [J/K]. Metal: mass times specific heat (aluminium 900 J/(kg K), Incropera Table A.1).
+    cBlock: f64,
+    cHead: f64,
+    cJacket: f64,
+    cRadiator: f64,
+    cMix: f64,
+    cHeater: f64,
+    cOil: f64,
+    # coolant properties, 50 percent ethylene glycol at about 90 C (ASHRAE Fundamentals, rounded)
+    coolantRho: f64,
+    coolantCp: f64,
+    # film conductances at the reference flow [W/K] (assumption: area times 1500 to 2500 W/(m^2 K))
+    gBlockJacket: f64,
+    gHeadJacket: f64,
+    refMdot: f64,
+    # block and head to oil, oil to underhood air at 1 m/s, oil cooler to coolant [W/K] (assumptions)
+    gBlockOil: f64,
+    gHeadOil: f64,
+    gOilAir: f64,
+    gOilCooler: f64,
+    gBlockAir: f64,
+    # radiator: face area [m^2], air side UA at the reference air flow, coolant side UA, reference air flow
+    radFace: f64,
+    radUaAir: f64,
+    radUaCool: f64,
+    radMdotAir: f64,
+    ramEff: f64,
+    fanFlow: f64,
+    fanOnT: f64,
+    fanOffT: f64,
+    fanPower: f64,
+    airFloor: f64,
+    # pump: H = a n^2 - b Q^2 against engine loss K_eng and branch losses [Pa, rpm, m^3/s]
+    pumpA: f64,
+    pumpB: f64,
+    kEngine: f64,
+    kRadiator: f64,
+    kBypass: f64,
+    pumpRatio: f64,
+    # thermostat
+    statOpenT: f64,
+    statFullT: f64,
+    statTau: f64,
+    statLeak: f64,
+    # heater core: coolant share of pump flow, UA at the reference blower flow, reference flow
+    heaterShare: f64,
+    heaterUa: f64,
+    heaterMdotRef: f64,
+    # heat split of the engine energy balance
+    exhaustFrac: f64,
+    ambientFrac: f64,
+    oilShare: f64,
+    headShare: f64,
+    # oil viscosity (Walther constants) and friction exponent
+    oilA: f64,
+    oilB: f64,
+    oilNuRef: f64,
+    frictionExp: f64
+}
+
+export struct EcInputs {
+    rpm: f64,
+    fuelPower: f64,
+    brakePower: f64,
+    vehicleSpeed: f64,
+    ambient: f64,
+    underhood: f64,
+    cabinAir: f64,
+    blowerFlow: f64,
+    heaterOpen: f64
+}
+
+export struct EcHeat {
+    qHead: f64,
+    qBlock: f64,
+    qOil: f64,
+    qExhaust: f64,
+    qAmbient: f64
+}
+
+export struct EcState {
+    net: TnNet,
+    block: i32,
+    head: i32,
+    jacket: i32,
+    radiator: i32,
+    mix: i32,
+    heater: i32,
+    oil: i32,
+    airRad: i32,
+    airUnder: i32,
+    airCabin: i32,
+    lPump: i32,
+    lRad: i32,
+    lRadReturn: i32,
+    lBypass: i32,
+    lHeat: i32,
+    lHeatReturn: i32,
+    lBlockJacket: i32,
+    lHeadJacket: i32,
+    lBlockOil: i32,
+    lHeadOil: i32,
+    lOilAir: i32,
+    lOilCooler: i32,
+    lBlockAir: i32,
+    lRadAir: i32,
+    lHeaterAir: i32,
+    lift: f64,
+    fanOn: i32,
+    mdotPump: f64,
+    mdotRad: f64,
+    mdotAir: f64,
+    radDuty: f64,
+    heaterDuty: f64
+}
+
+export function ec_params_default() -> EcParams {
+    let cp: f64 = 3300.0
+    let rho: f64 = 1065.0
+    let w: TcWalther = tc_walther_fit(313.15, 54.0, 373.15, 10.0)
+    return EcParams {
+        cBlock: 18000.0, cHead: 5400.0,
+        cJacket: 3.0e-3 * rho * cp, cRadiator: 2.2e-3 * rho * cp, cMix: 0.6e-3 * rho * cp, cHeater: 0.3e-3 * rho * cp + 600.0,
+        cOil: 4.5e-3 * 850.0 * 2000.0,
+        coolantRho: rho, coolantCp: cp,
+        gBlockJacket: 375.0, gHeadJacket: 300.0, refMdot: 1.2,
+        gBlockOil: 60.0, gHeadOil: 20.0, gOilAir: 8.0, gOilCooler: 100.0, gBlockAir: 10.0,
+        radFace: 0.30, radUaAir: 1600.0, radUaCool: 6000.0, radMdotAir: 1.2, ramEff: 0.35,
+        fanFlow: 0.8, fanOnT: 371.15, fanOffT: 366.15, fanPower: 250.0, airFloor: 0.05,
+        pumpA: 2.778e-3, pumpB: 0.6e10, kEngine: 0.5e10, kRadiator: 0.4e10, kBypass: 0.8e10, pumpRatio: 1.1,
+        statOpenT: 355.15, statFullT: 368.15, statTau: 20.0, statLeak: 0.01,
+        heaterShare: 0.04, heaterUa: 150.0, heaterMdotRef: 0.1,
+        exhaustFrac: 0.33, ambientFrac: 0.02, oilShare: 0.05, headShare: 0.55,
+        oilA: w.a, oilB: w.b, oilNuRef: tc_walther_nu(w, 363.15), frictionExp: 0.4
+    }
+}
+
+export function ec_heat_split(p: ptr<EcParams>, fuelPower: f64, brakePower: f64) -> EcHeat {
+    let exh: f64 = p.exhaustFrac * fuelPower
+    let amb: f64 = p.ambientFrac * fuelPower
+    let rest: f64 = tc_max(fuelPower - brakePower - exh - amb, 0.0)
+    let oil: f64 = p.oilShare * rest
+    let cool: f64 = rest - oil
+    return EcHeat {
+        qHead: p.headShare * cool, qBlock: (1.0 - p.headShare) * cool,
+        qOil: oil, qExhaust: exh, qAmbient: amb
+    }
+}
+
+# Oil kinematic viscosity [mm^2/s] at t [K].
+export function ec_oil_nu(p: ptr<EcParams>, t: f64) -> f64 {
+    return tc_walther_nu(TcWalther { a: p.oilA, b: p.oilB }, t)
+}
+
+# Multiplier on the engine friction torque from the oil temperature.
+export function ec_friction_scale(p: ptr<EcParams>, oil_t: f64) -> f64 {
+    return tc_clamp(pow(ec_oil_nu(p, oil_t) / p.oilNuRef, p.frictionExp), 0.7, 4.0)
+}
+
+export function ec_new(p: ptr<EcParams>, t0: f64) -> EcState {
+    let mut net: TnNet = tn_new(12, 24)
+    let block: i32 = tn_node(&net, t0, p.cBlock)
+    let head: i32 = tn_node(&net, t0, p.cHead)
+    let jacket: i32 = tn_node(&net, t0, p.cJacket)
+    let radiator: i32 = tn_node(&net, t0, p.cRadiator)
+    let mix: i32 = tn_node(&net, t0, p.cMix)
+    let heater: i32 = tn_node(&net, t0, p.cHeater)
+    let oil: i32 = tn_node(&net, t0, p.cOil)
+    let air_rad: i32 = tn_boundary(&net, t0)
+    let air_under: i32 = tn_boundary(&net, t0)
+    let air_cabin: i32 = tn_boundary(&net, t0)
+    let l_pump: i32 = tn_advection(&net, mix, jacket, 0.0)
+    let l_rad: i32 = tn_advection(&net, jacket, radiator, 0.0)
+    let l_radr: i32 = tn_advection(&net, radiator, mix, 0.0)
+    let l_byp: i32 = tn_advection(&net, jacket, mix, 0.0)
+    let l_heat: i32 = tn_advection(&net, jacket, heater, 0.0)
+    let l_heatr: i32 = tn_advection(&net, heater, mix, 0.0)
+    let l_bj: i32 = tn_link(&net, block, jacket, p.gBlockJacket)
+    let l_hj: i32 = tn_link(&net, head, jacket, p.gHeadJacket)
+    let l_bo: i32 = tn_link(&net, block, oil, p.gBlockOil)
+    let l_ho: i32 = tn_link(&net, head, oil, p.gHeadOil)
+    let l_oa: i32 = tn_link(&net, oil, air_under, p.gOilAir)
+    let l_oc: i32 = tn_link(&net, oil, mix, p.gOilCooler)
+    let l_ba: i32 = tn_link(&net, block, air_under, p.gBlockAir)
+    let l_ra: i32 = tn_link(&net, radiator, air_rad, 0.0)
+    let l_ha: i32 = tn_link(&net, heater, air_cabin, 0.0)
+    return EcState {
+        net: net, block: block, head: head, jacket: jacket, radiator: radiator, mix: mix, heater: heater, oil: oil,
+        airRad: air_rad, airUnder: air_under, airCabin: air_cabin,
+        lPump: l_pump, lRad: l_rad, lRadReturn: l_radr, lBypass: l_byp, lHeat: l_heat, lHeatReturn: l_heatr,
+        lBlockJacket: l_bj, lHeadJacket: l_hj, lBlockOil: l_bo, lHeadOil: l_ho, lOilAir: l_oa, lOilCooler: l_oc,
+        lBlockAir: l_ba, lRadAir: l_ra, lHeaterAir: l_ha,
+        lift: 0.0, fanOn: 0, mdotPump: 0.0, mdotRad: 0.0, mdotAir: 0.0, radDuty: 0.0, heaterDuty: 0.0
+    }
+}
+
+export function ec_free(s: ptr<EcState>) -> void {
+    tn_free(&s.net)
+}
+
+export function ec_coolant_temp(s: ptr<EcState>) -> f64 {
+    return tn_temp(&s.net, s.jacket)
+}
+
+export function ec_oil_temp(s: ptr<EcState>) -> f64 {
+    return tn_temp(&s.net, s.oil)
+}
+
+export function ec_block_temp(s: ptr<EcState>) -> f64 {
+    return tn_temp(&s.net, s.block)
+}
+
+export function ec_head_temp(s: ptr<EcState>) -> f64 {
+    return tn_temp(&s.net, s.head)
+}
+
+# Electrical power drawn by the radiator fan [W].
+export function ec_fan_power(s: ptr<EcState>, p: ptr<EcParams>) -> f64 {
+    if s.fanOn == 1 {
+        return p.fanPower
+    }
+    return 0.0
+}
+
+# Advance the cooling loop by dt [s] with heat from the engine already split by ec_heat_split.
+export function ec_step(s: ptr<EcState>, p: ptr<EcParams>, inp: EcInputs, heat: EcHeat, dt: f64) -> void {
+    let net: ptr<TnNet> = &s.net
+    let cp: f64 = p.coolantCp
+    tn_set_temp(net, s.airRad, inp.ambient)
+    tn_set_temp(net, s.airUnder, inp.underhood)
+    tn_set_temp(net, s.airCabin, inp.cabinAir)
+    # thermostat and fan act on the jacket outlet temperature
+    let tj: f64 = tn_temp(net, s.jacket)
+    s.lift = hx_stat_step(s.lift, hx_stat_target(tj, p.statOpenT, p.statFullT), p.statTau, dt)
+    let on: bool = hx_fan_state(s.fanOn == 1, tj, p.fanOnT, p.fanOffT)
+    s.fanOn = 0
+    if on {
+        s.fanOn = 1
+    }
+    # flows
+    let open_rad: f64 = p.statLeak + (1.0 - p.statLeak) * s.lift
+    let open_byp: f64 = 1.0 - 0.9 * s.lift
+    let kq: ptr<f64> = calloc(1, 8) as ptr<f64>
+    let frac_rad: f64 = hx_split(open_rad, p.kRadiator, open_byp, p.kBypass, kq)
+    let rpm: f64 = inp.rpm * p.pumpRatio
+    let q_vol: f64 = hx_pump_flow(rpm, p.pumpA, p.pumpB, p.kEngine + kq[0])
+    let mdot: f64 = p.coolantRho * q_vol
+    let m_heat: f64 = p.heaterShare * mdot * tc_clamp(inp.heaterOpen, 0.0, 1.0)
+    let m_main: f64 = mdot - m_heat
+    let m_rad: f64 = m_main * frac_rad
+    let m_byp: f64 = m_main - m_rad
+    s.mdotPump = mdot
+    s.mdotRad = m_rad
+    tn_set_g(net, s.lPump, mdot * cp)
+    tn_set_g(net, s.lRad, m_rad * cp)
+    tn_set_g(net, s.lRadReturn, m_rad * cp)
+    tn_set_g(net, s.lBypass, m_byp * cp)
+    tn_set_g(net, s.lHeat, m_heat * cp)
+    tn_set_g(net, s.lHeatReturn, m_heat * cp)
+    let flow_scale: f64 = pow(tc_max(mdot / p.refMdot, 0.05), 0.8)
+    tn_set_g(net, s.lBlockJacket, p.gBlockJacket * flow_scale)
+    tn_set_g(net, s.lHeadJacket, p.gHeadJacket * flow_scale)
+    let v: f64 = tc_max(inp.vehicleSpeed, 0.0)
+    tn_set_g(net, s.lOilAir, p.gOilAir * (1.0 + 0.1 * v))
+    tn_set_g(net, s.lBlockAir, p.gBlockAir)
+    tn_set_g(net, s.lOilCooler, p.gOilCooler)
+    # radiator by the NTU method, evaluated for the coolant entering from the jacket
+    let rho_air: f64 = tc_air_density(inp.ambient, 101325.0)
+    let mut fan_flow: f64 = 0.0
+    if s.fanOn == 1 {
+        fan_flow = p.fanFlow
+    }
+    let m_air: f64 = hx_air_flow(rho_air, p.radFace, v, p.ramEff, fan_flow, p.airFloor)
+    s.mdotAir = m_air
+    let c_air: f64 = m_air * tc_air_cp()
+    let c_cool: f64 = tc_max(m_rad * cp, 1.0e-3)
+    let ua_c: f64 = p.radUaCool * pow(tc_max(m_rad / (0.9 * p.refMdot), 0.02), 0.8)
+    let ua: f64 = hx_ua_series(hx_ua_air(p.radUaAir, m_air, p.radMdotAir), ua_c)
+    let r: HxResult = hx_cross(ua, c_cool, tn_temp(net, s.jacket), c_air, inp.ambient)
+    tn_set_g(net, s.lRadAir, hx_equivalent_g(r.eps, tc_min(c_cool, c_air), c_cool))
+    # heater core
+    let m_blow: f64 = tc_max(inp.blowerFlow, 1.0e-3)
+    let c_blow: f64 = m_blow * tc_air_cp()
+    let c_h: f64 = tc_max(m_heat * cp, 1.0e-3)
+    let ua_h: f64 = p.heaterUa * pow(m_blow / p.heaterMdotRef, 0.5)
+    let rh: HxResult = hx_cross(ua_h, c_h, tn_temp(net, s.jacket), c_blow, inp.cabinAir)
+    tn_set_g(net, s.lHeaterAir, hx_equivalent_g(rh.eps, tc_min(c_h, c_blow), c_h))
+    # sources
+    tn_set_source(net, s.head, heat.qHead)
+    tn_set_source(net, s.block, heat.qBlock)
+    tn_set_source(net, s.oil, heat.qOil)
+    tn_step(net, dt)
+    s.radDuty = tn_link_flow(net, s.lRadAir)
+    s.heaterDuty = tn_link_flow(net, s.lHeaterAir)
+}

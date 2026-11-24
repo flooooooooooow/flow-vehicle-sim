@@ -1,0 +1,164 @@
+# @module vehicle.aeromap
+# Ride-height dependent aerodynamic maps. Force coefficients times reference area (CdA and the
+# front and rear lift areas LfA, LrA in m^2) are tabulated on a grid of front and rear ride height, and side force and yaw
+# moment on yaw angle. Forces act in the body frame (+X forward, +Y up, +Z right).
+#
+#   q = 1/2 rho |v_rel|^2,  beta = atan2(v_rel,z, v_rel,x)  (yaw angle of the relative wind)
+#   Fx = -q CdA(hf, hr),  Fy = q (LfA + LrA),  Fz = -q CyA(beta)   (LfA, LrA are lift areas)
+#   downforce on the front axle -q LfA, on the rear axle -q LrA
+#   yaw moment about the CG  Mz = q lref CnA(beta)
+# The yaw moment is positive when it turns the nose away from the velocity (destabilising, centre
+# of pressure ahead of the CG). Drag is taken at the yaw-corrected value cos(beta)^2 on the
+# drag area, a common first-order treatment (Hucho, Aerodynamics of Road Vehicles, ch. 4).
+# Default map values are assumptions for a saloon, not measurements: CdA 0.66 m^2 (Cd 0.30,
+# A 2.2 m^2, typical production saloon, Hucho table of Cd values), front lift near zero and
+# rear lift slightly positive, as is typical of a saloon without a wing. A second map set with
+# a wing and splitter gives downforce for the sensitivity runs.
+# Exported names carry the am prefix.
+
+import vehicle.numeric { nmAlloc }
+import vehicle.vmath { Vec3d, vec, clampd }
+
+export struct AeroMap {
+    airDensity: f64,
+    # Grid: ride heights in metres, ni front by nj rear, row-major values in m^2.
+    hf: ptr<f64>,
+    hr: ptr<f64>,
+    ni: i32,
+    nj: i32,
+    cdA: ptr<f64>,
+    clfA: ptr<f64>,
+    clrA: ptr<f64>,
+    # Yaw table: beta in rad at nb points, side force area m^2 and yaw moment area m^3.
+    beta: ptr<f64>,
+    cyA: ptr<f64>,
+    cnA: ptr<f64>,
+    nb: i32,
+    refLength: f64
+}
+
+export struct AeroLoad {
+    force: Vec3d,
+    moment: f64,
+    frontDown: f64,
+    rearDown: f64,
+    dynamicPressure: f64
+}
+
+# Bilinear interpolation on the ride-height grid, clamped at the edges.
+export function amInterp2(m: AeroMap, v: ptr<f64>, hf: f64, hr: f64) -> f64 {
+    let gi: f64 = clampd((hf - m.hf[0]) / (m.hf[m.ni - 1] - m.hf[0]), 0.0, 1.0) * ((m.ni - 1) as f64)
+    let gj: f64 = clampd((hr - m.hr[0]) / (m.hr[m.nj - 1] - m.hr[0]), 0.0, 1.0) * ((m.nj - 1) as f64)
+    let mut i: i32 = floor(gi) as i32
+    let mut j: i32 = floor(gj) as i32
+    if i > m.ni - 2 {
+        i = m.ni - 2
+    }
+    if j > m.nj - 2 {
+        j = m.nj - 2
+    }
+    let fi: f64 = gi - (i as f64)
+    let fj: f64 = gj - (j as f64)
+    let a: f64 = v[i * m.nj + j] * (1.0 - fj) + v[i * m.nj + j + 1] * fj
+    let b: f64 = v[(i + 1) * m.nj + j] * (1.0 - fj) + v[(i + 1) * m.nj + j + 1] * fj
+    return a * (1.0 - fi) + b * fi
+}
+
+function amInterp1(x: ptr<f64>, y: ptr<f64>, n: i32, q: f64) -> f64 {
+    if q <= x[0] {
+        return y[0]
+    }
+    if q >= x[n - 1] {
+        return y[n - 1]
+    }
+    let mut i: i32 = 0
+    while x[i + 1] < q {
+        i = i + 1
+    }
+    let f: f64 = (q - x[i]) / (x[i + 1] - x[i])
+    return y[i] * (1.0 - f) + y[i + 1] * f
+}
+
+# Saloon map. wing = 0 plain body, 1 with splitter and wing (assumed values).
+export function amSaloon(wing: i32) -> AeroMap {
+    let ni: i32 = 3
+    let nj: i32 = 3
+    let hf: ptr<f64> = nmAlloc(ni)
+    let hr: ptr<f64> = nmAlloc(nj)
+    hf[0] = 0.10
+    hf[1] = 0.15
+    hf[2] = 0.20
+    hr[0] = 0.10
+    hr[1] = 0.15
+    hr[2] = 0.20
+    let cd: ptr<f64> = nmAlloc(9)
+    let lf: ptr<f64> = nmAlloc(9)
+    let lr: ptr<f64> = nmAlloc(9)
+    for i in 0 to 3 {
+        for j in 0 to 3 {
+            let dfh: f64 = (hf[i] - 0.15) / 0.05
+            let drh: f64 = (hr[j] - 0.15) / 0.05
+            # Lower ride height reduces underbody drag slightly and rakes the car.
+            cd[i * 3 + j] = 0.66 + 0.012 * (dfh + drh) * 0.5
+            lf[i * 3 + j] = -0.02 + 0.03 * dfh - 0.01 * drh
+            lr[i * 3 + j] = 0.05 + 0.02 * drh - 0.01 * dfh
+            if wing == 1 {
+                cd[i * 3 + j] = cd[i * 3 + j] + 0.18
+                lf[i * 3 + j] = lf[i * 3 + j] - 0.45 * (1.0 - 0.2 * dfh)
+                lr[i * 3 + j] = lr[i * 3 + j] - 0.95 * (1.0 - 0.2 * drh)
+            }
+        }
+    }
+    let nb: i32 = 5
+    let b: ptr<f64> = nmAlloc(nb)
+    let cy: ptr<f64> = nmAlloc(nb)
+    let cn: ptr<f64> = nmAlloc(nb)
+    # Side force area and yaw moment area against yaw angle: linear to 10 degrees, then flatter.
+    b[0] = -0.35
+    b[1] = -0.1745
+    b[2] = 0.0
+    b[3] = 0.1745
+    b[4] = 0.35
+    cy[0] = 0.0
+    cy[1] = 0.0
+    cy[2] = 0.0
+    cy[3] = 0.0
+    cy[4] = 0.0
+    cn[0] = 0.0
+    cn[1] = 0.0
+    cn[2] = 0.0
+    cn[3] = 0.0
+    cn[4] = 0.0
+    # Side force slope 3.2 per rad per unit reference area 2.2 m^2, sign opposing the side slip of the wind.
+    cy[0] = -1.9
+    cy[1] = -1.2
+    cy[3] = 1.2
+    cy[4] = 1.9
+    cn[0] = -1.0
+    cn[1] = -0.7
+    cn[3] = 0.7
+    cn[4] = 1.0
+    return AeroMap { airDensity: 1.2, hf: hf, hr: hr, ni: ni, nj: nj, cdA: cd, clfA: lf, clrA: lr,
+                     beta: b, cyA: cy, cnA: cn, nb: nb, refLength: 2.7 }
+}
+
+# Aerodynamic load from the body-frame velocity of the car relative to still air.
+export function amLoad(m: AeroMap, vBody: Vec3d, hf: f64, hr: f64) -> AeroLoad {
+    let speed2: f64 = vBody.x * vBody.x + vBody.z * vBody.z
+    let q: f64 = 0.5 * m.airDensity * speed2
+    if speed2 < 1.0e-6 {
+        return AeroLoad { force: vec(0.0, 0.0, 0.0), moment: 0.0, frontDown: 0.0, rearDown: 0.0, dynamicPressure: 0.0 }
+    }
+    let beta: f64 = atan2(vBody.z, vBody.x)
+    let cb: f64 = cos(beta)
+    let cd: f64 = amInterp2(m, m.cdA, hf, hr)
+    let lf: f64 = amInterp2(m, m.clfA, hf, hr)
+    let lr: f64 = amInterp2(m, m.clrA, hf, hr)
+    let cy: f64 = amInterp1(m.beta, m.cyA, m.nb, beta)
+    let cn: f64 = amInterp1(m.beta, m.cnA, m.nb, beta)
+    let fx: f64 = -q * cd * cb * cb
+    let fy: f64 = q * (lf + lr)
+    # The body moves with vBody.z > 0 to the right, relative wind comes from the right: force to the left.
+    let fz: f64 = -q * cy
+    return AeroLoad { force: vec(fx, fy, fz), moment: q * m.refLength * cn, frontDown: -q * lf, rearDown: -q * lr, dynamicPressure: q }
+}

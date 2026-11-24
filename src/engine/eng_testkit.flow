@@ -1,0 +1,54 @@
+# @module engine.eng_testkit
+# Check counters for the engine tests. A test is a program whose main returns the value of
+# etk_finish().
+
+import engine.eng_util { eng_abs, eng_print_f }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+let mut etk_checks: i32 = 0
+let mut etk_failures: i32 = 0
+
+export function etk_check(name: string, ok: bool) -> void {
+    etk_checks = etk_checks + 1
+    if !ok {
+        etk_failures = etk_failures + 1
+        printf("FAIL %s\n", name)
+    }
+}
+
+# Passes when |got - want| <= tol. Prints the numbers either way so that a log shows the
+# measured agreement.
+export function etk_near(name: string, got: f64, want: f64, tol: f64) -> void {
+    let ok: bool = eng_abs(got - want) <= tol
+    etk_checks = etk_checks + 1
+    if !ok {
+        etk_failures = etk_failures + 1
+        printf("FAIL %s got %.10g want %.10g tol %.3g\n", name, got, want, tol)
+    } else {
+        printf("ok   %s got %.10g want %.10g err %.3g tol %.3g\n", name, got, want, got - want, tol)
+    }
+}
+
+# Relative tolerance.
+export function etk_rel(name: string, got: f64, want: f64, rtol: f64) -> void {
+    let err: f64 = eng_abs(got - want) / eng_abs(want)
+    let ok: bool = err <= rtol
+    etk_checks = etk_checks + 1
+    if !ok {
+        etk_failures = etk_failures + 1
+        printf("FAIL %s got %.10g want %.10g rel %.3g tol %.3g\n", name, got, want, err, rtol)
+    } else {
+        printf("ok   %s got %.10g want %.10g rel %.3g tol %.3g\n", name, got, want, err, rtol)
+    }
+}
+
+export function etk_finish() -> i32 {
+    printf("checks %d failures %d\n", etk_checks, etk_failures)
+    if etk_failures > 0 {
+        return 1
+    }
+    return 0
+}

@@ -1,0 +1,222 @@
+# Source table loading and blending, the modal bank, impact event timing, gear whine, tyre and
+# wind noise.
+import audio.aud_util { aud_alloc, aud_abs, aud_max, AUD_PI, aut_check, aut_near, aut_rel, aut_finish }
+import audio.aud_table { AudTable, AUD_NANG, AUD_NMETA, aud_table_blend }
+import audio.aud_render { AudState }
+import audio.aud_fft { aud_spectrum, aud_peak_freq, aud_mag_at }
+import audio.aud_dsp { AudBank, aud_bank_new, aud_bank_set, aud_bank_tick }
+import audio.aud_mech { AudMech, aud_mech_new, aud_mech_slap_update, aud_mech_events, aud_mech_whine, aud_mech_tire, aud_mech_wind }
+import audio.aud_harness { aud_load_state, aud_laeq }
+import audio.aud_spec { AudSpec, AUD_ENG_I4 }
+
+const FS: f64 = 44100.0
+
+function test_table() -> void {
+    let st: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let t: ptr<AudTable> = st.tab
+    aut_check("table loaded", t.ok)
+    aut_near("table speed axis, first and last (rpm)", t.rpm[0] + t.rpm[6], 800.0 + 6500.0, 1.0e-9)
+    aut_near("table throttle axis, first and last", t.thr[0] + t.thr[4], 0.05 + 1.0, 1.0e-9)
+    aut_near("table speed axis, third entry", t.rpm[2], 2500.0, 1.0e-9)
+    let curve: ptr<f64> = aud_alloc(AUD_NANG * 3)
+    let meta: ptr<f64> = aud_alloc(AUD_NMETA)
+    let work: ptr<f64> = aud_alloc(4)
+    # blending at a grid point returns the stored curve exactly
+    aud_table_blend(t, 2500.0, 0.3, 1.0, curve, meta, work)
+    let c: i32 = 2 * t.nthr + 2
+    let mut worst: f64 = 0.0
+    for q in 0 to AUD_NANG * 3 {
+        worst = aud_max(worst, aud_abs(curve[q] - t.data[c * AUD_NANG * 3 + q]))
+    }
+    aut_near("blend at the grid point (2500 rpm, 0.3) equals the stored curve, worst difference", worst, 0.0, 1.0e-9)
+    aut_near("   and its meta (mean exhaust flow)", meta[3], t.meta[c * AUD_NMETA + 3], 1.0e-15)
+    # linear interpolation in speed at fixed throttle
+    aud_table_blend(t, 2000.0, 0.3, 1.0, curve, meta, work)
+    let c0: i32 = 1 * t.nthr + 2
+    let c1: i32 = 2 * t.nthr + 2
+    let want: f64 = 0.5 * (t.meta[c0 * AUD_NMETA + 3] + t.meta[c1 * AUD_NMETA + 3])
+    aut_rel("blend at 2000 rpm is the mean of the 1500 and 2500 rpm curves (mean exhaust flow)", meta[3], want, 1.0e-12)
+    # fuel-cut crossfade
+    aud_table_blend(t, 2500.0, 0.3, 0.0, curve, meta, work)
+    let cf: i32 = t.nrpm * t.nthr + 2
+    aut_near("fuel factor 0 returns the fuel-cut curve (mean exhaust flow)", meta[3], t.meta[cf * AUD_NMETA + 3], 1.0e-15)
+    aud_table_blend(t, 2500.0, 0.3, 0.5, curve, meta, work)
+    aut_rel("fuel factor 0.5 is halfway between the fired and fuel-cut curves", meta[3], 0.5 * (t.meta[cf * AUD_NMETA + 3] + t.meta[c1 * AUD_NMETA + 3]), 1.0e-12)
+}
+
+function test_bank() -> void {
+    let b: ptr<AudBank> = aud_bank_new(1)
+    aud_bank_set(b, 0, 1000.0, 20.0, FS)
+    let mut peak: f64 = 0.0
+    let mut peak2: f64 = 0.0
+    for i in 0 to 20000 {
+        let y: f64 = aud_bank_tick(b, 0, sin(2.0 * AUD_PI * 1000.0 * (i as f64) / FS))
+        if i > 15000 {
+            peak = aud_max(peak, aud_abs(y))
+        }
+    }
+    aut_rel("resonator gain at its centre frequency (unit by construction)", peak, 1.0, 0.01)
+    let b2: ptr<AudBank> = aud_bank_new(1)
+    aud_bank_set(b2, 0, 1000.0, 20.0, FS)
+    for i in 0 to 20000 {
+        let y: f64 = aud_bank_tick(b2, 0, sin(2.0 * AUD_PI * 1500.0 * (i as f64) / FS))
+        if i > 15000 {
+            peak2 = aud_max(peak2, aud_abs(y))
+        }
+    }
+    # two-pole band-pass of Q 20, one and a half times the centre frequency: 1 / sqrt(1 + (Q (f/f0 - f0/f))^2)
+    let q: f64 = 20.0
+    let want: f64 = 1.0 / sqrt(1.0 + q * q * (1.5 - 1.0 / 1.5) * (1.5 - 1.0 / 1.5))
+    aut_rel("resonator gain at 1.5 times the centre frequency against the analogue band-pass formula", peak2, want, 0.1)
+}
+
+function test_events() -> void {
+    let st: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let m: ptr<AudMech> = st.mech
+    let spec: ptr<AudSpec> = st.spec
+    let curve: ptr<f64> = aud_alloc(AUD_NANG * 3)
+    let meta: ptr<f64> = aud_alloc(AUD_NMETA)
+    let work: ptr<f64> = aud_alloc(4)
+    aud_table_blend(st.tab, 3000.0, 1.0, 1.0, curve, meta, work)
+    aud_mech_slap_update(m, spec, curve, 3000.0)
+    let ns: i32 = m.sl_n[0]
+    aut_check("piston slap: at least two side force reversals per cycle at 3000 rpm full load", ns >= 2)
+    let mut near_tdc: i32 = 0
+    for q in 0 to ns {
+        if aud_abs(m.sl_ang[q]) < 30.0 {
+            near_tdc = near_tdc + 1
+        }
+        aut_near("   slap event angle (degrees, informational)", m.sl_ang[q], m.sl_ang[q], 1.0e-9)
+        aut_check("   slap strength positive", m.sl_str[q] > 0.0)
+    }
+    aut_check("   a side force reversal occurs at firing top dead centre (within 30 degrees)", near_tdc >= 1)
+    # events: counting calls that return a nonzero excitation over two cycles stepping 0.25 degrees
+    let mut count: i32 = 0
+    let mut prev: f64 = -360.0
+    let mut th: f64 = -359.75
+    let mut steps: i32 = 0
+    while steps < 5760 {
+        let e: f64 = aud_mech_events(m, prev, th, 3000.0, 1.0)
+        if e > 0.0 {
+            count = count + 1
+        }
+        prev = th
+        th = th + 0.25
+        if th >= 360.0 {
+            th = th - 720.0
+        }
+        steps = steps + 1
+    }
+    aut_near("impact events over two cycles: slap reversals plus the four valve events, twice", (count as f64), 2.0 * ((ns + 4) as f64), 0.5)
+    # a call whose angle step straddles a valve angle fires exactly once
+    let e1: f64 = aud_mech_events(m, spec.evo - 0.5, spec.evo + 0.5, 3000.0, 1.0)
+    let e2: f64 = aud_mech_events(m, spec.evo + 0.5, spec.evo + 1.5, 3000.0, 1.0)
+    aut_check("exhaust valve opening event fires on the step that crosses its angle and not on the next", e1 > 0.0 and e2 == 0.0)
+}
+
+function test_whine() -> void {
+    let st: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let m: ptr<AudMech> = st.mech
+    let n: i32 = 44100 * 2
+    let x: ptr<f64> = aud_alloc(n)
+    for i in 0 to n {
+        x[i] = aud_mech_whine(m, 3000.0, 2.0, 1.0, 0.0)
+    }
+    let nfft: i32 = 131072
+    let mag: ptr<f64> = aud_alloc(nfft / 2 + 1)
+    aud_spectrum(x, n, nfft, mag)
+    aut_rel("gear whine: constant-mesh pair, 22 teeth at 50 rev/s", aud_peak_freq(mag, nfft, FS, 1000.0, 1200.0), 1100.0, 1.0e-4)
+    aut_rel("gear whine: selected pair, 34 teeth at 50 / 2 rev/s", aud_peak_freq(mag, nfft, FS, 780.0, 920.0), 850.0, 1.0e-4)
+    aut_rel("gear whine: final drive pinion, 11 teeth at 50 / 2 rev/s", aud_peak_freq(mag, nfft, FS, 240.0, 310.0), 275.0, 1.0e-4)
+    let st2: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let m2: ptr<AudMech> = st2.mech
+    for i in 0 to n {
+        x[i] = aud_mech_whine(m2, 3000.0, 0.0, 1.0, 0.0)
+    }
+    aud_spectrum(x, n, nfft, mag)
+    let a: f64 = aud_mag_at(mag, nfft, FS, 850.0)
+    let b: f64 = aud_mag_at(mag, nfft, FS, 1100.0)
+    aut_check("in neutral only the constant-mesh pair whines (selected pair 40 dB below)", 20.0 * log10(b / a) > 40.0)
+    let st3: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let m3: ptr<AudMech> = st3.mech
+    for i in 0 to n {
+        x[i] = aud_mech_whine(m3, 3000.0, 2.0, 1.0, 1.0)
+    }
+    aud_spectrum(x, n, nfft, mag)
+    aut_rel("supercharger whine, 3 lobes at twice engine speed (option)", aud_peak_freq(mag, nfft, FS, 280.0, 320.0), 300.0, 1.0e-4)
+}
+
+function test_noise() -> void {
+    let st: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let m: ptr<AudMech> = st.mech
+    let n: i32 = 44100 * 3
+    let x: ptr<f64> = aud_alloc(n)
+    for i in 0 to n {
+        x[i] = aud_mech_tire(m, 22.2)
+    }
+    aut_near("tyre noise at 22.2 m/s: A-weighted level at 1 m (calibration target 85.5 dB)", aud_laeq(x, 44100, n, FS), 85.5, 0.5)
+    let nfft: i32 = 131072
+    let mag: ptr<f64> = aud_alloc(nfft / 2 + 1)
+    aud_spectrum(x + 44100, 2 * 44100, nfft, mag)
+    # band levels: the spectral shape peaks between 600 Hz and 1.6 kHz
+    let mut e_mid: f64 = 0.0
+    let mut e_low: f64 = 0.0
+    let mut e_high: f64 = 0.0
+    for k in 1 to nfft / 2 {
+        let f: f64 = (k as f64) * FS / (nfft as f64)
+        let p: f64 = mag[k] * mag[k]
+        if f > 600.0 and f < 1600.0 {
+            e_mid = e_mid + p / 1000.0
+        } elif f > 60.0 and f < 160.0 {
+            e_low = e_low + p / 100.0
+        } elif f > 6000.0 and f < 16000.0 {
+            e_high = e_high + p / 10000.0
+        }
+    }
+    aut_check("tyre noise spectral density is highest in the 600 Hz to 1.6 kHz band", e_mid > e_low and e_mid > e_high)
+    let mut a10: f64 = 0.0
+    let mut a20: f64 = 0.0
+    let st2: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let m2: ptr<AudMech> = st2.mech
+    for i in 0 to n {
+        let v: f64 = aud_mech_tire(m2, 10.0)
+        a10 = a10 + v * v
+    }
+    let st3: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let m3: ptr<AudMech> = st3.mech
+    for i in 0 to n {
+        let v: f64 = aud_mech_tire(m3, 20.0)
+        a20 = a20 + v * v
+    }
+    aut_near("tyre noise level change for doubled speed, dB (30 log10 v law: 9.03)", 10.0 * log10(a20 / a10), 30.0 * log10(2.0), 0.05)
+    let mut w10: f64 = 0.0
+    let mut w20: f64 = 0.0
+    let st4: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let m4: ptr<AudMech> = st4.mech
+    for i in 0 to n {
+        let v: f64 = aud_mech_wind(m4, 10.0)
+        w10 = w10 + v * v
+    }
+    let st5: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let m5: ptr<AudMech> = st5.mech
+    for i in 0 to n {
+        let v: f64 = aud_mech_wind(m5, 20.0)
+        w20 = w20 + v * v
+    }
+    aut_near("wind noise level change for doubled speed, dB (50 log10 v law: 15.05)", 10.0 * log10(w20 / w10), 50.0 * log10(2.0), 0.05)
+    let st6: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let m6: ptr<AudMech> = st6.mech
+    for i in 0 to n {
+        x[i] = aud_mech_wind(m6, 33.3)
+    }
+    aut_near("wind noise at 33.3 m/s: A-weighted level at 1 m (calibration target 70 dB)", aud_laeq(x, 44100, n, FS), 70.0, 0.5)
+}
+
+function main() -> i32 {
+    test_table()
+    test_bank()
+    test_events()
+    test_whine()
+    test_noise()
+    return aut_finish()
+}

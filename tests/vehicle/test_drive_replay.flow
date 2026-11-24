@@ -1,0 +1,176 @@
+# The scripted key replay (libraries/vehicle-sim/src/vehicle/drivescript.flow) run through the same frame step as the
+# live window, with assertions on the car at chosen frames: it accelerates, steers both ways,
+# brakes hard, resets to the start, switches to the combustion drive and cycles the camera. A
+# run with no keys is the negative control: the same checks must not hold for a parked car.
+import vehicle.vmath { Vec3d, vec, qrotate, absd }
+import vehicle.vehicle { forwardSpeed }
+import vehicle.drivesession { DriveSession, DRIVE_DT, sessionNew, sessionFrame, replaySteps }
+import vehicle.drivescript { SCRIPT_FRAMES, scriptMask }
+
+let mut failures: i32 = 0
+
+function check(name: string, ok: bool) -> void {
+    if !ok {
+        println("FAIL")
+        println(name)
+        failures = failures + 1
+    }
+}
+
+function heading(s: DriveSession) -> f64 {
+    let f: Vec3d = qrotate(s.state.orientation, vec(1.0, 0.0, 0.0))
+    return atan2(-f.z, f.x)
+}
+
+function distFromStart(s: DriveSession) -> f64 {
+    let dx: f64 = s.state.position.x - s.startX
+    let dz: f64 = s.state.position.z - s.startZ
+    return sqrt(dx * dx + dz * dz)
+}
+
+function main() -> i32 {
+    check("physics step is the validated 2 ms", DRIVE_DT == 0.002)
+    let mut total: i32 = 0
+    for f in 0 to 30 {
+        total = total + replaySteps(f + 3)
+    }
+    check("30 frames are 500 steps, one second", total == 500)
+
+    # Scripted run.
+    let mut s: DriveSession = sessionNew(true)
+    let yaw0: f64 = heading(s)
+    let mut v9: f64 = 0.0
+    let mut d9: f64 = 0.0
+    let mut v199: f64 = 0.0
+    let mut yaw199: f64 = 0.0
+    let mut v229: f64 = 0.0
+    let mut v269: f64 = 0.0
+    let mut maxBrake: f64 = 0.0
+    let mut maxSteer: f64 = 0.0
+    let mut minSteer: f64 = 0.0
+    let mut cam119: i32 = 0
+    let mut cam239: i32 = 0
+    let mut cam359: i32 = 0
+    let mut d300: f64 = 0.0
+    let mut v300: f64 = 0.0
+    let mut lap300: f64 = 0.0
+    let mut near300: i32 = 99
+    let mut lost300: bool = true
+    let mut ev319: bool = false
+    let mut ev320: bool = true
+    let mut gear330: i32 = 0
+    let mut v319: f64 = 0.0
+    let mut v320: f64 = 0.0
+    let mut assist399: bool = false
+    let mut assist400: bool = true
+    let mut lostSeen: bool = false
+    for f in 0 to SCRIPT_FRAMES {
+        s = sessionFrame(s, scriptMask(f), replaySteps(f))
+        let v: f64 = forwardSpeed(s.state)
+        if f == 9 {
+            v9 = v
+            d9 = distFromStart(s)
+        }
+        if f == 121 {
+            cam119 = s.camMode
+        }
+        if f == 199 {
+            v199 = v
+            yaw199 = heading(s)
+        }
+        if f == 229 {
+            v229 = v
+        }
+        if f == 241 {
+            cam239 = s.camMode
+        }
+        if f >= 230 and f < 270 and s.inputs.brake > maxBrake {
+            maxBrake = s.inputs.brake
+        }
+        if f == 269 {
+            v269 = v
+        }
+        if f < 300 and s.state.steer > maxSteer {
+            maxSteer = s.state.steer
+        }
+        if f < 300 and s.state.steer < minSteer {
+            minSteer = s.state.steer
+        }
+        if f == 300 {
+            d300 = distFromStart(s)
+            v300 = v
+            lap300 = s.lap.time
+            near300 = s.near
+            lost300 = s.lost
+        }
+        if f == 319 {
+            ev319 = s.electric
+            v319 = v
+        }
+        if f == 320 {
+            ev320 = s.electric
+            v320 = v
+        }
+        if f == 330 {
+            gear330 = s.state.drive.gear
+        }
+        if f == 361 {
+            cam359 = s.camMode
+        }
+        if f == 399 {
+            assist399 = s.assist
+        }
+        if f == 400 {
+            assist400 = s.assist
+        }
+        if s.lost {
+            lostSeen = true
+        }
+    }
+
+    check("sits still before the first key", absd(v9) < 0.5 and d9 < 0.1)
+    check("accelerates to over 12 m/s by 6.6 s", v199 > 12.0)
+    check("heading turned by more than 0.4 rad", absd(yaw199 - yaw0) > 0.4)
+    check("steers left", maxSteer > 0.02)
+    check("steers right", minSteer < -0.05)
+    check("brake pedal reaches full", maxBrake > 0.99)
+    check("brakes to under a third of the speed", v229 > 8.0 and v269 < 0.35 * v229)
+    check("reset puts the car on the line", d300 < 0.1 and absd(v300) < 0.3)
+    check("reset restarts the lap timer and progress", lap300 < 0.1 and near300 == 0 and !lost300)
+    check("starts as the electric car", ev319)
+    check("E switches to the combustion drive", !ev320)
+    check("the swap does not jolt the car", absd(v320 - v319) < 0.6)
+    check("combustion car is in gear", gear330 >= 1)
+    check("assists are on before Tab", assist399)
+    check("Tab turns the assists off", !assist400)
+    check("camera: hood after the first C", cam119 == 1)
+    check("camera: orbit after the second C", cam239 == 2)
+    check("camera: chase after the third C", cam359 == 0)
+    check("ends moving away from the line", distFromStart(s) > 20.0 and forwardSpeed(s.state) > 5.0)
+    check("the car never leaves the track area", !lostSeen)
+    check("ends with the combustion drive and no assists", !s.electric and !s.assist)
+
+    # The same run again is identical.
+    let mut r: DriveSession = sessionNew(true)
+    for f in 0 to SCRIPT_FRAMES {
+        r = sessionFrame(r, scriptMask(f), replaySteps(f))
+    }
+    check("replay is deterministic", r.state.position.x == s.state.position.x and r.state.position.z == s.state.position.z and r.state.velocity.x == s.state.velocity.x)
+
+    # Negative control: no keys for 200 frames leaves the car parked, so the checks above would fail.
+    let mut p: DriveSession = sessionNew(true)
+    for f in 0 to 200 {
+        p = sessionFrame(p, 0, replaySteps(f))
+    }
+    check("control: no keys, no motion", absd(forwardSpeed(p.state)) < 0.5 and distFromStart(p) < 0.5)
+    check("control: the speed check would fail", !(forwardSpeed(p.state) > 12.0))
+    check("control: the heading check would fail", !(absd(heading(p) - yaw0) > 0.4))
+
+    if failures > 0 {
+        println("failed checks:")
+        println(failures)
+        return 1
+    }
+    println("all drive replay checks passed")
+    return 0
+}

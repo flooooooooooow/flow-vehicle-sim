@@ -1,0 +1,775 @@
+# @module vehicle.metrics.handling
+# Handling analyses of the hifi car: static load checks, closed-form roll and load transfer,
+# the ISO 4138 style constant-radius test with a speed ramp, understeer gradient, roll gradient,
+# yaw and sideslip gains, skidpad limit and the g-g envelope.
+# Frames: see vehicle.metrics.rig and vehicle.metrics.linear (y left for angles and accelerations).
+# Names carry an hnd prefix.
+
+import vehicle.vmath { Vec3d, Quatd, vec, vadd, vscale, vlen, vdot, qaxis, qmul, qrotate, clampd, absd, maxd, mind }
+import vehicle.numeric { nmAlloc }
+import vehicle.metrics.csvout { CsvOut, csvOpen, csvRow, csvClose }
+import vehicle.hifi { HvParams, HvState, HvInput, HvResult, HvDiag, HvWheel, HvCorner, hvStep, hvGetWheel, hvGetCorner, hvRideHeight, hvKin, hvUnit }
+import vehicle.hifipreset { hpAtRest, hpAtSpeed }
+import vehicle.kinematics { KinSpec, KinMetrics, kinMetrics }
+import vehicle.suspunit { SuspUnit, susWheelRate, susArbWheelRate }
+import vehicle.tiremodel { tmVertical, tmFrictionScale }
+import vehicle.aeromap { AeroLoad, amLoad }
+import vehicle.mf62 { MfForces, MfScale, mfSteady, mfScaleMu }
+import vehicle.roadsurface { RoadSurface, rsfFlat, rsfInclined }
+import vehicle.metrics.rig { rgInput, rgSpeed, rgYawRate, rgSettle, rgSpeedStep, RgSpeed, RgPedals, rgWheelFromRoad, rgRoll, rgSideslip, rgHeading, rgLateralAccel, rgLongAccel }
+
+# ---- Geometry and closed forms ---------------------------------------------------------
+
+export function hndMass(p: HvParams) -> f64 {
+    return p.sprungMass + 4.0 * p.unsprungMass
+}
+
+# Longitudinal position of the total centre of mass in the chassis frame (sprung CG at the origin).
+export function hndCgX(p: HvParams) -> f64 {
+    return p.unsprungMass * (2.0 * p.k0.wc0.x + 2.0 * p.k2.wc0.x) / hndMass(p)
+}
+
+export function hndTrack(p: HvParams, front: bool) -> f64 {
+    if front {
+        return 2.0 * absd(p.k0.wc0.z)
+    }
+    return 2.0 * absd(p.k2.wc0.z)
+}
+
+# Static axle load from the CG position (N), both wheels of the axle.
+export function hndStaticAxleLoad(p: HvParams, front: bool) -> f64 {
+    let a: f64 = p.k0.wc0.x
+    let b: f64 = -p.k2.wc0.x
+    let x: f64 = hndCgX(p)
+    if front {
+        return hndMass(p) * p.gravity * (x - (-b)) / (a + b)
+    }
+    return hndMass(p) * p.gravity * (a - x) / (a + b)
+}
+
+# Tangent vertical stiffness of the tire at the load fz (N/m), by a central difference of tmVertical.
+export function hndTireStiffness(p: HvParams, fz: f64) -> f64 {
+    let c: HvCorner = hvGetCorner(hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1), 0)
+    let mut d: f64 = 0.0005
+    let mut lo: f64 = 0.005
+    let mut hi: f64 = 0.030
+    for i in 0 to 40 {
+        let mid: f64 = 0.5 * (lo + hi)
+        if tmVertical(p.tire, c.tire, mid, 0.0) < fz {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let x: f64 = 0.5 * (lo + hi)
+    return (tmVertical(p.tire, c.tire, x + d, 0.0) - tmVertical(p.tire, c.tire, x - d, 0.0)) / (2.0 * d)
+}
+
+# Roll stiffness of one axle in N m/rad: wheel rate of spring plus bar (antiphase) in series with the tire.
+#   K_axle = (t^2 / 2) kt (kw + kb) / (kt + kw + kb)
+export function hndAxleRollStiffness(p: HvParams, front: bool) -> f64 {
+    let spec: KinSpec = if front { p.k0 } else { p.k2 }
+    let u: SuspUnit = if front { p.unitFront } else { p.unitRear }
+    let km: KinMetrics = kinMetrics(spec, 0.0, 0.0)
+    let kw: f64 = susWheelRate(u.springRate, km.motionRatio)
+    let kb: f64 = susArbWheelRate(u, km.arbRatio)
+    let kt: f64 = hndTireStiffness(p, 0.5 * hndStaticAxleLoad(p, front))
+    let t: f64 = hndTrack(p, front)
+    return 0.5 * t * t * kt * (kw + kb) / (kt + kw + kb)
+}
+
+export function hndRollCentre(p: HvParams, front: bool) -> f64 {
+    let spec: KinSpec = if front { p.k0 } else { p.k2 }
+    return kinMetrics(spec, 0.0, 0.0).rcHeight
+}
+
+# Height of the sprung CG above the roll axis (m). Ground at y = -cgHeight in the chassis frame.
+export function hndRollArm(p: HvParams) -> f64 {
+    let cgh: f64 = 0.496
+    let a: f64 = p.k0.wc0.x
+    let b: f64 = -p.k2.wc0.x
+    let rf: f64 = hndRollCentre(p, true)
+    let rr: f64 = hndRollCentre(p, false)
+    # Roll axis height at x = 0 by linear interpolation between the axles.
+    let ra: f64 = rr + (rf - rr) * b / (a + b)
+    return cgh - ra
+}
+
+# Roll gradient in rad per m/s^2: m_s h / (K - m_s g h).
+export function hndRollGradientClosed(p: HvParams) -> f64 {
+    let k: f64 = hndAxleRollStiffness(p, true) + hndAxleRollStiffness(p, false)
+    let h: f64 = hndRollArm(p)
+    return p.sprungMass * h / (k - p.sprungMass * p.gravity * h)
+}
+
+# Lateral load transfer per wheel (N) of one axle for lateral acceleration ay (m/s^2): elastic part
+# from the roll angle, geometric part from the roll centre, unsprung part at wheel-centre height.
+export function hndTransferClosed(p: HvParams, front: bool, ay: f64) -> f64 {
+    let a: f64 = p.k0.wc0.x
+    let b: f64 = -p.k2.wc0.x
+    let l: f64 = a + b
+    let t: f64 = hndTrack(p, front)
+    let ms: f64 = p.sprungMass
+    let share: f64 = if front { b / l } else { a / l }
+    let kax: f64 = hndAxleRollStiffness(p, front)
+    let phi: f64 = hndRollGradientClosed(p) * ay
+    let elastic: f64 = kax * phi / t
+    let geo: f64 = ms * share * hndRollCentre(p, front) * ay / t
+    let unspr: f64 = 2.0 * p.unsprungMass * (0.296) * ay / t
+    return elastic + geo + unspr
+}
+
+# ---- Static checks ---------------------------------------------------------------------
+
+export struct HndStatic {
+    fz0: f64, fz1: f64, fz2: f64, fz3: f64,
+    refFront: f64,
+    refRear: f64,
+    cgHeight: f64
+}
+
+# Mean tire loads over the last 0.5 s of a settle run at rest on the given road.
+export function hndSettle(s0: HvState, p: HvParams, road: RoadSurface, seconds: f64) -> HvState {
+    let mut s: HvState = s0
+    let mut u: HvInput = rgInput()
+    u.gearRequest = 0
+    u.brake = 0.4
+    u.absOn = 0
+    let n: i32 = (seconds / 0.001) as i32
+    for i in 0 to n {
+        let r: HvResult = hvStep(s, p, u, road, 0.001)
+        s = r.state
+    }
+    return s
+}
+
+export function hndMeasureRest(s0: HvState, p: HvParams, road: RoadSurface, seconds: f64) -> HndStatic {
+    let mut s: HvState = hndSettle(s0, p, road, seconds)
+    let mut u: HvInput = rgInput()
+    u.gearRequest = 0
+    u.brake = 0.4
+    u.absOn = 0
+    let mut a0: f64 = 0.0
+    let mut a1: f64 = 0.0
+    let mut a2: f64 = 0.0
+    let mut a3: f64 = 0.0
+    for i in 0 to 500 {
+        let r: HvResult = hvStep(s, p, u, road, 0.001)
+        s = r.state
+        a0 = a0 + r.diag.w0.fz
+        a1 = a1 + r.diag.w1.fz
+        a2 = a2 + r.diag.w2.fz
+        a3 = a3 + r.diag.w3.fz
+    }
+    return HndStatic { fz0: a0 / 500.0, fz1: a1 / 500.0, fz2: a2 / 500.0, fz3: a3 / 500.0,
+                       refFront: hndStaticAxleLoad(p, true), refRear: hndStaticAxleLoad(p, false), cgHeight: s.position.y }
+}
+
+# Place the car at rest on an inclined road: pitch (about body z) and roll (about x) to the road plane.
+export function hndOnIncline(p: HvParams, grade: f64, bank: f64) -> HvState {
+    let s0: HvState = hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1)
+    # Body +X forward, +Z right. Road rises along +X by grade; rises toward +Z by bank.
+    let pitch: Quatd = qaxis(vec(0.0, 0.0, 1.0), atan(grade))
+    let roll: Quatd = qaxis(vec(1.0, 0.0, 0.0), -atan(bank))
+    let q: Quatd = qmul(pitch, roll)
+    return HvState {
+        time: 0.0, position: vec(0.0, s0.position.y, 0.0), orientation: q, velocity: s0.velocity,
+        angularVelocity: s0.angularVelocity, acceleration: s0.acceleration, steer: s0.steer,
+        c0: s0.c0, c1: s0.c1, c2: s0.c2, c3: s0.c3, drive: s0.drive, brakes: s0.brakes
+    }
+}
+
+# Aerodynamic check: sum of tire loads at speed v coasting, minus weight, against the map's
+# front plus rear downforce. Returns (measured, map) in a vector.
+export function hndAeroCheck(p: HvParams, v: f64) -> Vec3d {
+    let road: RoadSurface = rsfFlat()
+    let mut s: HvState = hpAtSpeed(p, 0.0, 0.0, 0.0, v, 0, 20.0)
+    let mut u: HvInput = rgInput()
+    u.gearRequest = 0
+    let mut sum: f64 = 0.0
+    let mut df: f64 = 0.0
+    for i in 0 to 4500 {
+        let r: HvResult = hvStep(s, p, u, road, 0.001)
+        s = r.state
+        if i >= 4000 {
+            sum = sum + r.diag.w0.fz + r.diag.w1.fz + r.diag.w2.fz + r.diag.w3.fz
+            df = df + r.diag.aero.frontDown + r.diag.aero.rearDown
+        }
+    }
+    return vec(sum / 500.0 - hndMass(p) * p.gravity, df / 500.0, 0.0)
+}
+
+# ---- Constant radius ramp ----------------------------------------------------------------
+# Columns of a ramp record (one row per 50 ms):
+#  0 t, 1 v, 2 ay = v r (m/s^2, left positive), 3 yaw rate, 4 mean front road wheel angle,
+#  5 steering wheel angle, 6 sideslip (ISO), 7 roll (right side down), 8..11 Fz fl fr rl rr,
+#  12..15 Fy fl fr rl rr (tire frame, left positive), 16 mean |alpha| front, 17 mean |alpha| rear,
+#  18 radial error (m, outside positive), 19 utilisation front, 20 utilisation rear,
+#  21 body ax, 22 delta - L r / v (rad), 23 pitch (unused, 0), 24..27 inclination gamma per wheel,
+#  28 mean friction scale of the tires
+export struct HndRamp {
+    count: i32,
+    cols: i32,
+    data: ptr<f64>,
+    reason: i32
+}
+
+export function hndAt(r: HndRamp, row: i32, col: i32) -> f64 {
+    return r.data[row * r.cols + col]
+}
+
+function hndUtil(w: HvWheel) -> f64 {
+    let a: f64 = w.fx / (w.muX * w.fz + 1.0)
+    let b: f64 = w.fy / (w.muY * w.fz + 1.0)
+    return sqrt(a * a + b * b)
+}
+
+# Run the ramp. reason: 0 reached vmax, 1 radial error above 6 m, 2 time limit.
+export function hndRamp(p: HvParams, road: RoadSurface, radius: f64, v0: f64, accel: f64, vmax: f64, dt: f64) -> HndRamp {
+    let cols: i32 = 29
+    let maxRows: i32 = 4000
+    let data: ptr<f64> = nmAlloc(cols * maxRows)
+    let g: f64 = 9.80665
+    let l: f64 = p.wheelbase
+    let cx: f64 = 0.0
+    let cz: f64 = -radius
+    let mut s: HvState = hpAtSpeed(p, 0.0, 0.0, 0.0, v0, 3, 20.0)
+    let mut u: HvInput = rgInput()
+    let mut ctl: RgSpeed = RgSpeed { integral: 0.0 }
+    let wff: f64 = rgWheelFromRoad(p, l / radius)
+    let mut integ: f64 = 0.0
+    let mut cmd: f64 = 0.0
+    let mut rows: i32 = 0
+    let mut reason: i32 = 2
+    let sample: i32 = 50
+    let mut i: i32 = 0
+    let tmax: f64 = (vmax - v0) / accel + 30.0
+    while (i as f64) * dt < tmax and rows < maxRows {
+        let t: f64 = (i as f64) * dt
+        let v: f64 = rgSpeed(s)
+        let dx: f64 = s.position.x - cx
+        let dz: f64 = s.position.z - cz
+        let d: f64 = sqrt(dx * dx + dz * dz)
+        let e: f64 = d - radius
+        let edot: f64 = (dx * s.velocity.x + dz * s.velocity.z) / d
+        if t > 3.0 {
+            integ = clampd(integ + e * dt, -10.0, 10.0)
+        }
+        let ramp: f64 = clampd(t / 2.0, 0.0, 1.0)
+        let want: f64 = ramp * wff + 0.05 * e + 0.15 * edot + 0.012 * integ
+        let rateMax: f64 = 0.6
+        let step: f64 = clampd(want - cmd, -rateMax * dt, rateMax * dt)
+        cmd = cmd + step
+        u.steerWheel = cmd
+        u.steerWheelRate = step / dt
+        let target: f64 = clampd(v0 + accel * clampd(t - 3.0, 0.0, 1.0e9), 0.0, vmax)
+        let pd: RgPedals = rgSpeedStep(ctl, target, v, dt)
+        ctl = pd.ctl
+        u.throttle = pd.throttle
+        u.brake = pd.brake
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        if i % sample == 0 {
+            let w: ptr<f64> = data + rows * cols
+            let yaw: f64 = rgYawRate(s)
+            let delta: f64 = 0.5 * (r.diag.w0.steerAngle + r.diag.w1.steerAngle)
+            w[0] = t
+            w[1] = v
+            w[2] = v * yaw
+            w[3] = yaw
+            w[4] = delta
+            w[5] = s.steer.wheel
+            w[6] = rgSideslip(s)
+            w[7] = rgRoll(s)
+            w[8] = r.diag.w0.fz
+            w[9] = r.diag.w1.fz
+            w[10] = r.diag.w2.fz
+            w[11] = r.diag.w3.fz
+            w[12] = r.diag.w0.fy
+            w[13] = r.diag.w1.fy
+            w[14] = r.diag.w2.fy
+            w[15] = r.diag.w3.fy
+            w[16] = 0.5 * (absd(r.diag.w0.alpha) + absd(r.diag.w1.alpha))
+            w[17] = 0.5 * (absd(r.diag.w2.alpha) + absd(r.diag.w3.alpha))
+            w[18] = e
+            w[19] = 0.5 * (hndUtil(r.diag.w0) + hndUtil(r.diag.w1))
+            w[20] = 0.5 * (hndUtil(r.diag.w2) + hndUtil(r.diag.w3))
+            w[21] = (r.state.velocity.x - s.velocity.x) / dt
+            w[22] = delta - l * yaw / maxd(v, 1.0)
+            w[23] = 0.0
+            w[24] = r.diag.w0.gamma
+            w[25] = r.diag.w1.gamma
+            w[26] = r.diag.w2.gamma
+            w[27] = r.diag.w3.gamma
+            w[28] = 0.25 * (r.diag.w0.muScale + r.diag.w1.muScale + r.diag.w2.muScale + r.diag.w3.muScale)
+            rows = rows + 1
+        }
+        s = r.state
+        i = i + 1
+        if absd(e) > 6.0 and t > 5.0 {
+            reason = 1
+            i = 100000000
+        }
+        if v >= vmax - 1.0e-6 and t > 3.0 + (vmax - v0) / accel {
+            reason = 0
+            i = 100000000
+        }
+    }
+    return HndRamp { count: rows, cols: cols, data: data, reason: reason }
+}
+
+# Least-squares slope of column y against column x over rows with x between lo and hi (x units).
+export function hndSlope(r: HndRamp, xc: i32, yc: i32, lo: f64, hi: f64) -> f64 {
+    let mut n: f64 = 0.0
+    let mut sx: f64 = 0.0
+    let mut sy: f64 = 0.0
+    let mut sxx: f64 = 0.0
+    let mut sxy: f64 = 0.0
+    for k in 0 to r.count {
+        let x: f64 = hndAt(r, k, xc)
+        if x >= lo and x <= hi and hndAt(r, k, 0) > 8.0 {
+            let y: f64 = hndAt(r, k, yc)
+            n = n + 1.0
+            sx = sx + x
+            sy = sy + y
+            sxx = sxx + x * x
+            sxy = sxy + x * y
+        }
+    }
+    return (n * sxy - sx * sy) / (n * sxx - sx * sx)
+}
+
+export function hndRampHeader() -> string {
+    return "t_s,v_ms,ay_ms2,yaw_rate_rads,road_wheel_rad,steer_wheel_rad,sideslip_rad,roll_rad,fz_fl_n,fz_fr_n,fz_rl_n,fz_rr_n,fy_fl_n,fy_fr_n,fy_rl_n,fy_rr_n,alpha_front_rad,alpha_rear_rad,radial_error_m,util_front,util_rear,ax_ms2,steer_excess_rad,pitch_rad,gamma_fl_rad,gamma_fr_rad,gamma_rl_rad,gamma_rr_rad,mu_scale"
+}
+
+# Write a ramp record to CSV. Returns the number of rows.
+export function hndWriteRamp(r: HndRamp, path: string) -> i32 {
+    let mut o: CsvOut = csvOpen(path, hndRampHeader(), r.cols)
+    let row: ptr<f64> = nmAlloc(r.cols)
+    for k in 0 to r.count {
+        for c in 0 to r.cols {
+            row[c] = hndAt(r, k, c)
+        }
+        csvRow(&o, row)
+    }
+    return csvClose(&o)
+}
+
+# Slope of (col a - col b) / 2 against column x over the window.
+function hndSlopeHalfDiff(r: HndRamp, xc: i32, ac: i32, bc: i32, lo: f64, hi: f64) -> f64 {
+    let mut n: f64 = 0.0
+    let mut sx: f64 = 0.0
+    let mut sy: f64 = 0.0
+    let mut sxx: f64 = 0.0
+    let mut sxy: f64 = 0.0
+    for k in 0 to r.count {
+        let x: f64 = hndAt(r, k, xc)
+        if x >= lo and x <= hi and hndAt(r, k, 0) > 8.0 {
+            let y: f64 = 0.5 * (hndAt(r, k, ac) - hndAt(r, k, bc))
+            n = n + 1.0
+            sx = sx + x
+            sy = sy + y
+            sxx = sxx + x * x
+            sxy = sxy + x * y
+        }
+    }
+    return (n * sxy - sx * sy) / (n * sxx - sx * sx)
+}
+
+export struct HndCircle {
+    kFit: f64,
+    kFitDegPerG: f64,
+    kBicycle: f64,
+    kBicycleDegPerG: f64,
+    rollFitDegPerG: f64,
+    rollClosedDegPerG: f64,
+    lltdFit: f64,
+    lltdClosed: f64,
+    sideslipSlopeDegPerG: f64,
+    characteristicSpeed: f64,
+    maxAyG: f64,
+    reason: i32
+}
+
+# Circular test in the window ay in [0.16, 0.40] g. Roll gradient and LLTD from the same window.
+export function hndCircleAnalysis(p: HvParams, r: HndRamp, kBicycle: f64) -> HndCircle {
+    let g: f64 = 9.80665
+    let lo: f64 = 0.16 * g
+    let hi: f64 = 0.40 * g
+    let k: f64 = hndSlope(r, 2, 22, lo, hi)
+    let roll: f64 = hndSlope(r, 2, 7, lo, hi)
+    let df: f64 = hndSlopeHalfDiff(r, 2, 9, 8, lo, hi)
+    let dr: f64 = hndSlopeHalfDiff(r, 2, 11, 10, lo, hi)
+    let beta: f64 = hndSlope(r, 2, 6, lo, hi)
+    let mut mx: f64 = 0.0
+    for i in 0 to r.count {
+        if hndAt(r, i, 2) > mx {
+            mx = hndAt(r, i, 2)
+        }
+    }
+    let kc: f64 = 1.0
+    let tf: f64 = hndTransferClosed(p, true, 1.0)
+    let tr: f64 = hndTransferClosed(p, false, 1.0)
+    return HndCircle {
+        kFit: k, kFitDegPerG: k * g * 57.29577951308232, kBicycle: kBicycle, kBicycleDegPerG: kBicycle * g * 57.29577951308232,
+        rollFitDegPerG: roll * g * 57.29577951308232, rollClosedDegPerG: hndRollGradientClosed(p) * g * 57.29577951308232,
+        lltdFit: df / (df + dr), lltdClosed: tf / (tf + tr), sideslipSlopeDegPerG: beta * g * 57.29577951308232,
+        characteristicSpeed: if k > 0.0 { sqrt(p.wheelbase / k) } else { 0.0 }, maxAyG: mx / g, reason: r.reason
+    }
+}
+
+# ---- Steady gains at constant speed ----------------------------------------------------
+
+export struct HndGains {
+    speed: f64,
+    delta: f64,
+    ay: f64,
+    yawGain: f64,
+    sideslipGain: f64
+}
+
+# Constant speed v, small constant steer chosen for the lateral acceleration ayWanted (m/s^2) by the
+# kinematic relation delta = ay L / v^2. Averages the last 2 s of an 8 s run.
+export function hndSteadyGains(p: HvParams, v: f64, ayWanted: f64) -> HndGains {
+    let road: RoadSurface = rsfFlat()
+    let dt: f64 = 0.001
+    let mut s: HvState = hpAtSpeed(p, 0.0, 0.0, 0.0, v, 4, 20.0)
+    let mut u: HvInput = rgInput()
+    let mut ctl: RgSpeed = RgSpeed { integral: 0.0 }
+    let wheel: f64 = rgWheelFromRoad(p, ayWanted * p.wheelbase / (v * v))
+    let mut sd: f64 = 0.0
+    let mut sr: f64 = 0.0
+    let mut sb: f64 = 0.0
+    let mut sa: f64 = 0.0
+    let mut n: f64 = 0.0
+    for i in 0 to 8000 {
+        let t: f64 = (i as f64) * dt
+        u.steerWheel = wheel * clampd((t - 0.5) / 0.5, 0.0, 1.0)
+        let pd: RgPedals = rgSpeedStep(ctl, v, rgSpeed(s), dt)
+        ctl = pd.ctl
+        u.throttle = pd.throttle
+        u.brake = pd.brake
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        if i >= 6000 {
+            sd = sd + 0.5 * (r.diag.w0.steerAngle + r.diag.w1.steerAngle)
+            sr = sr + rgYawRate(s)
+            sb = sb + rgSideslip(s)
+            sa = sa + rgSpeed(s) * rgYawRate(s)
+            n = n + 1.0
+        }
+        s = r.state
+    }
+    let d: f64 = sd / n
+    return HndGains { speed: v, delta: d, ay: sa / n, yawGain: (sr / n) / d, sideslipGain: (sb / n) / d }
+}
+
+# ---- Skidpad -------------------------------------------------------------------------------
+
+# Peak |Fy| of one tire (N) over a slip angle scan at load fz, inclination gamma (ISO, tire frame),
+# pure lateral slip, with the friction scale lam applied to both directions.
+export function hndTirePeakFy(p: HvParams, fz: f64, gamma: f64, lam: f64, vx: f64) -> f64 {
+    let sc: MfScale = mfScaleMu(p.tire.scale, lam, lam)
+    let mut best: f64 = 0.0
+    for i in 0 to 81 {
+        let a: f64 = -0.4 + 0.01 * (i as f64)
+        let f: MfForces = mfSteady(p.tire.mf, 0.0, a, gamma, fz, p.coldPressure, vx, sc)
+        if absd(f.fy) > best {
+            best = absd(f.fy)
+        }
+    }
+    return best
+}
+
+export struct HndSkid {
+    peakAyG: f64,
+    refAyG: f64,
+    errorPct: f64,
+    speed: f64,
+    utilFront: f64,
+    utilRear: f64,
+    alphaFront: f64,
+    alphaRear: f64,
+    balance: f64
+}
+
+# Skidpad ramp on a circle of the given radius. Peak lateral acceleration is the largest 0.2 s mean
+# of v r. The reference is the sum over the four tires of the peak lateral force at the loads and
+# inclination measured at that instant, divided by the vehicle weight (a pure-slip bound).
+# A row counts as a held point when the radial error is below 4.5 m and v r agrees with the path value
+# v^2 / (R + e) within 6 percent (no yaw acceleration beyond the circle), over the 0.2 s window ending at row k.
+function hndHeld(r: HndRamp, k: i32, radius: f64) -> bool {
+    for j in (k - 4) to (k + 1) {
+        let e: f64 = hndAt(r, j, 18)
+        let v: f64 = hndAt(r, j, 1)
+        let path: f64 = v * v / (radius + e)
+        if absd(e) > 4.5 or absd(hndAt(r, j, 2) - path) > 0.06 * path {
+            return false
+        }
+    }
+    return true
+}
+
+export function hndSkidpad(p: HvParams, radius: f64, accel: f64, vmax: f64) -> HndSkid {
+    let g: f64 = 9.80665
+    let r: HndRamp = hndRamp(p, rsfFlat(), radius, 14.0, accel, vmax, 0.001)
+    let mut best: f64 = 0.0
+    let mut at: i32 = 0
+    for k in 4 to r.count {
+        let m: f64 = 0.2 * (hndAt(r, k, 2) + hndAt(r, k - 1, 2) + hndAt(r, k - 2, 2) + hndAt(r, k - 3, 2) + hndAt(r, k - 4, 2))
+        if m > best and hndHeld(r, k, radius) {
+            best = m
+            at = k - 2
+        }
+    }
+    let lam: f64 = hndAt(r, at, 28)
+    let v: f64 = hndAt(r, at, 1)
+    let mut sum: f64 = 0.0
+    for i in 0 to 4 {
+        let mir: f64 = if i % 2 == 0 { -1.0 } else { 1.0 }
+        sum = sum + hndTirePeakFy(p, hndAt(r, at, 8 + i), mir * hndAt(r, at, 24 + i), lam, v)
+    }
+    let ref: f64 = sum / (hndMass(p) * g)
+    let uf: f64 = hndAt(r, at, 19)
+    let ur: f64 = hndAt(r, at, 20)
+    let af: f64 = hndAt(r, at, 16)
+    let ar: f64 = hndAt(r, at, 17)
+    return HndSkid {
+        peakAyG: best / g, refAyG: ref, errorPct: 100.0 * (best / g - ref) / ref, speed: v,
+        utilFront: uf, utilRear: ur, alphaFront: af, alphaRear: ar, balance: if af > ar { 1.0 } else { -1.0 }
+    }
+}
+
+# ---- g-g envelope ----------------------------------------------------------------------------
+
+export struct HndGgPoint {
+    speed: f64,
+    axTargetG: f64,
+    axG: f64,
+    ayG: f64,
+    samples: i32
+}
+
+# One run: the car holds a longitudinal acceleration by a speed target ramp (speed controller of
+# vehicle.metrics.rig) while the steering wheel ramps at 0.45 rad/s. Every 50 ms from t = 1 s the sample
+# (ax, ay, v) is appended to o (columns: speed target, ax_g, ay_g, v). The point returned is the
+# 0.2 s mean around the largest ay before the car has clearly left the limit (rear or front mean
+# |alpha| above 0.2 rad ends the run).
+export function hndGgRun(p: HvParams, vNom: f64, axTargetG: f64, o: ptr<CsvOut>, row: ptr<f64>) -> HndGgPoint {
+    let g: f64 = 9.80665
+    let road: RoadSurface = rsfFlat()
+    let axT: f64 = axTargetG * g
+    let v0: f64 = maxd(vNom - axT * 2.0, 6.0)
+    let gear: i32 = if v0 > 30.0 { 5 } else { if v0 > 20.0 { 4 } else { 3 } }
+    let mut s: HvState = hpAtSpeed(p, 0.0, 0.0, 0.0, v0, gear, 20.0)
+    let mut u: HvInput = rgInput()
+    let mut ctl: RgSpeed = RgSpeed { integral: 0.0 }
+    let dt: f64 = 0.001
+    let mut bestAy: f64 = 0.0
+    let mut bestAx: f64 = 0.0
+    let mut bestV: f64 = 0.0
+    let mut hist: ptr<f64> = nmAlloc(8)
+    let mut n: i32 = 0
+    let mut done: bool = false
+    let mut i: i32 = 0
+    while i < 6000 and not done {
+        let t: f64 = (i as f64) * dt
+        u.steerWheel = clampd(0.45 * (t - 0.8), 0.0, 1.6)
+        u.steerWheelRate = if t > 0.8 and u.steerWheel < 1.6 { 0.45 } else { 0.0 }
+        let pd: RgPedals = rgSpeedStep(ctl, maxd(v0 + axT * t, 3.0), rgSpeed(s), dt)
+        ctl = pd.ctl
+        # Pedal feedforward for the wanted acceleration (about 0.55 pedal for 1 g of braking).
+        u.throttle = clampd(pd.throttle + maxd(axTargetG, 0.0) * 2.0, 0.0, 1.0)
+        u.brake = clampd(pd.brake + maxd(-axTargetG, 0.0) * 0.5, 0.0, 1.0)
+        if axTargetG < 0.0 {
+            u.throttle = 0.0
+        }
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        if i % 50 == 0 and t >= 1.0 {
+            let v: f64 = rgSpeed(s)
+            let ay: f64 = rgLateralAccel(r.state) / g
+            let ax: f64 = rgLongAccel(r.state) / g
+            row[0] = vNom
+            row[1] = ax
+            row[2] = ay
+            row[3] = v
+            csvRow(o, row)
+            hist[n % 4] = ay
+            hist[4 + n % 4] = ax
+            n = n + 1
+            if n >= 4 {
+                let m: f64 = 0.25 * (hist[0] + hist[1] + hist[2] + hist[3])
+                let mx: f64 = 0.25 * (hist[4] + hist[5] + hist[6] + hist[7])
+                if m > bestAy {
+                    bestAy = m
+                    bestAx = mx
+                    bestV = v
+                }
+            }
+            let af: f64 = 0.5 * (absd(r.diag.w0.alpha) + absd(r.diag.w1.alpha))
+            let ar: f64 = 0.5 * (absd(r.diag.w2.alpha) + absd(r.diag.w3.alpha))
+            if af > 0.2 or ar > 0.2 or (n > 8 and ay < 0.7 * bestAy) {
+                done = true
+            }
+        }
+        s = r.state
+        i = i + 1
+    }
+    return HndGgPoint { speed: bestV, axTargetG: axTargetG, axG: bestAx, ayG: bestAy, samples: n }
+}
+
+export function hndGgHeader() -> string {
+    return "speed_nominal_ms,ax_g,ay_g,v_ms"
+}
+
+# Sweep speeds {15, 25, 35} m/s and longitudinal targets; write all samples to samplesPath and the
+# peak per run (speed, ax target, ax, ay) to envelopePath. Returns the number of runs.
+export function hndGgSweep(p: HvParams, samplesPath: string, envelopePath: string) -> i32 {
+    let mut o: CsvOut = csvOpen(samplesPath, hndGgHeader(), 4)
+    let mut e: CsvOut = csvOpen(envelopePath, "speed_ms,ax_target_g,ax_g,ay_g", 4)
+    let row: ptr<f64> = nmAlloc(4)
+    let er: ptr<f64> = nmAlloc(4)
+    let targets: array<f64, 7> = [-1.0, -0.8, -0.5, -0.2, 0.0, 0.2, 0.4]
+    let mut runs: i32 = 0
+    for si in 0 to 3 {
+        let vn: f64 = 15.0 + 10.0 * (si as f64)
+        for ti in 0 to 7 {
+            let pt: HndGgPoint = hndGgRun(p, vn, targets[ti], &o, row)
+            er[0] = pt.speed
+            er[1] = pt.axTargetG
+            er[2] = pt.axG
+            er[3] = pt.ayG
+            csvRow(&e, er)
+            runs = runs + 1
+        }
+    }
+    csvClose(&o)
+    csvClose(&e)
+    return runs
+}
+
+# ---- Understeer budget -------------------------------------------------------------------------
+# In steady circling delta - L/R = (alpha_f - alpha_r) + kinematic steer, with alpha the mean slip angle
+# magnitude of an axle (Gillespie ch. 6). The measured gradient K_fit is split as
+#   K_fit = [slope of (alpha_f - alpha_r) measured] + kinematic part (roll steer, toe change, the difference
+#           between the mean front wheel angle and the bicycle angle).
+# The slip angle part is rebuilt axle by axle from the MF 6.2 tire, mirrored on the left wheels as in
+# vehicle.hifi, by solving for the axle slip angle that gives the lateral force M ay b / L (front) or
+# M ay a / L (rear):
+#   1 linear static stiffness (the bicycle value)
+#   2 nonlinear Fy(alpha) at the static wheel loads, camber zero
+#   3 closed-form lateral load transfer with the load sensitivity of the tire
+#   4 measured wheel loads, measured inclination angles and measured friction scale
+# The remainder between 4 and the measured slip angles is transient lag, tire pressure and heat change,
+# drive torque (combined slip) and the lateral force of the tire along its own axis.
+
+# Lateral force (left positive, N) of wheel i for the ISO slip angle alpha.
+function hndWheelFy(p: HvParams, i: i32, fz: f64, gamma: f64, alpha: f64, lam: f64, vx: f64) -> f64 {
+    let mir: f64 = if i % 2 == 0 { -1.0 } else { 1.0 }
+    let sc: MfScale = mfScaleMu(p.tire.scale, lam, lam)
+    let f: MfForces = mfSteady(p.tire.mf, 0.0, mir * alpha, mir * gamma, maxd(fz, 1.0), p.coldPressure, vx, sc)
+    return mir * f.fy
+}
+
+# Axle slip angle magnitude (rad) that carries the lateral force demand (N, left positive).
+function hndAxleSlip(p: HvParams, front: bool, demand: f64, fzL: f64, fzR: f64, gL: f64, gR: f64, lam: f64, vx: f64) -> f64 {
+    let i0: i32 = if front { 0 } else { 2 }
+    let mut lo: f64 = -0.35
+    let mut hi: f64 = 0.0
+    for k in 0 to 40 {
+        let mid: f64 = 0.5 * (lo + hi)
+        let f: f64 = hndWheelFy(p, i0, fzL, gL, mid, lam, vx) + hndWheelFy(p, i0 + 1, fzR, gR, mid, lam, vx)
+        if f > demand {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return -0.5 * (lo + hi)
+}
+
+export struct HndBudget {
+    kFit: f64,
+    slipMeasured: f64,
+    kinematic: f64,
+    linear: f64,
+    secantStatic: f64,
+    withTransfer: f64,
+    withMeasured: f64,
+    residual: f64
+}
+
+# All slopes in deg/g over the circle window (0.16 to 0.40 g, t > 8 s).
+export function hndUndersteerBudget(p: HvParams, r: HndRamp, kBicycle: f64) -> HndBudget {
+    let g: f64 = 9.80665
+    let deg: f64 = g * 57.29577951308232
+    let lo: f64 = 0.16 * g
+    let hi: f64 = 0.40 * g
+    let m: f64 = hndMass(p)
+    let l: f64 = p.wheelbase
+    let a: f64 = p.k0.wc0.x
+    let b: f64 = -p.k2.wc0.x
+    let wf: f64 = hndStaticAxleLoad(p, true)
+    let wr: f64 = hndStaticAxleLoad(p, false)
+    let ps: ptr<f64> = nmAlloc(16)
+    for i in 0 to 16 {
+        ps[i] = 0.0
+    }
+    let mut n: f64 = 0.0
+    for k in 0 to r.count {
+        let ay: f64 = hndAt(r, k, 2)
+        if ay >= lo and ay <= hi and hndAt(r, k, 0) > 8.0 {
+            let v: f64 = hndAt(r, k, 1)
+            let lam: f64 = hndAt(r, k, 28)
+            let dF: f64 = m * ay * b / l
+            let dR: f64 = m * ay * a / l
+            let s2: f64 = hndAxleSlip(p, true, dF, 0.5 * wf, 0.5 * wf, 0.0, 0.0, lam, v) - hndAxleSlip(p, false, dR, 0.5 * wr, 0.5 * wr, 0.0, 0.0, lam, v)
+            let tf: f64 = hndTransferClosed(p, true, ay)
+            let tr: f64 = hndTransferClosed(p, false, ay)
+            let s3: f64 = hndAxleSlip(p, true, dF, 0.5 * wf - tf, 0.5 * wf + tf, 0.0, 0.0, lam, v) - hndAxleSlip(p, false, dR, 0.5 * wr - tr, 0.5 * wr + tr, 0.0, 0.0, lam, v)
+            let s4: f64 = hndAxleSlip(p, true, dF, hndAt(r, k, 8), hndAt(r, k, 9), hndAt(r, k, 24), hndAt(r, k, 25), lam, v) - hndAxleSlip(p, false, dR, hndAt(r, k, 10), hndAt(r, k, 11), hndAt(r, k, 26), hndAt(r, k, 27), lam, v)
+            let s1: f64 = kBicycle * ay
+            let s5: f64 = hndAt(r, k, 16) - hndAt(r, k, 17)
+            n = n + 1.0
+            for j in 0 to 5 {
+                let y: f64 = if j == 0 { s1 } else { if j == 1 { s2 } else { if j == 2 { s3 } else { if j == 3 { s4 } else { s5 } } } }
+                ps[j * 2] = ps[j * 2] + y
+                ps[j * 2 + 1] = ps[j * 2 + 1] + y * ay
+            }
+            ps[12] = ps[12] + ay
+            ps[13] = ps[13] + ay * ay
+        }
+    }
+    let den: f64 = n * ps[13] - ps[12] * ps[12]
+    let sl0: f64 = (n * ps[1] - ps[12] * ps[0]) / den
+    let sl1: f64 = (n * ps[3] - ps[12] * ps[2]) / den
+    let sl2: f64 = (n * ps[5] - ps[12] * ps[4]) / den
+    let sl3: f64 = (n * ps[7] - ps[12] * ps[6]) / den
+    let measured: f64 = hndSlopeAlpha(r, lo, hi)
+    let kfit: f64 = hndSlope(r, 2, 22, lo, hi)
+    return HndBudget {
+        kFit: kfit * deg, slipMeasured: measured * deg, kinematic: (kfit - measured) * deg,
+        linear: sl0 * deg, secantStatic: sl1 * deg, withTransfer: sl2 * deg, withMeasured: sl3 * deg,
+        residual: (measured - sl3) * deg
+    }
+}
+
+# Slope of (alpha_front - alpha_rear) against ay over the window.
+function hndSlopeAlpha(r: HndRamp, lo: f64, hi: f64) -> f64 {
+    let mut n: f64 = 0.0
+    let mut sx: f64 = 0.0
+    let mut sy: f64 = 0.0
+    let mut sxx: f64 = 0.0
+    let mut sxy: f64 = 0.0
+    for k in 0 to r.count {
+        let x: f64 = hndAt(r, k, 2)
+        if x >= lo and x <= hi and hndAt(r, k, 0) > 8.0 {
+            let y: f64 = hndAt(r, k, 16) - hndAt(r, k, 17)
+            n = n + 1.0
+            sx = sx + x
+            sy = sy + y
+            sxx = sxx + x * x
+            sxy = sxy + x * y
+        }
+    }
+    return (n * sxy - sx * sy) / (n * sxx - sx * sx)
+}

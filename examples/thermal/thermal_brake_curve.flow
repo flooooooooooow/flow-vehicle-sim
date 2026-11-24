@@ -1,0 +1,87 @@
+# Brake disc temperature against time, CSV to standard output at 10 Hz.
+# Run: flow run examples/thermal/thermal_brake_curve.flow > docs/media/thermal_brake.csv
+# Scenario A (scenario 1): 20 s at 100 km/h, one stop at 8 m/s^2, then the car stands for 60 s.
+# Scenario B (scenario 2): ten stops from 120 km/h to 30 km/h at 8 m/s^2, 20 s at 120 km/h between stops.
+# One front disc, 70 percent front brake bias, vehicle mass 1500 kg, wheel radius 0.33 m, wheel well air 27 C.
+# Columns: scenario, t_s, speed_kmh, brake_power_kW, disc_C, pad_C, fade_factor
+import thermal.brake { BtParams, BtState, bt_params_default, bt_new, bt_step, bt_free, bt_disc_temp, bt_pad_temp, bt_fade }
+
+extern {
+    function printf(fmt: string, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64) -> i32
+}
+
+function row(sc: f64, t: f64, v: f64, pw: f64, s: ptr<BtState>, p: ptr<BtParams>) -> void {
+    printf("%.0f,%.1f,%.2f,%.2f,%.2f,%.2f,%.4f", sc, t, v * 3.6, pw / 1000.0, bt_disc_temp(s) - 273.15, bt_pad_temp(s) - 273.15, bt_fade(p, bt_disc_temp(s)))
+    println("")
+}
+
+function main() -> i32 {
+    println("scenario,t_s,speed_kmh,brake_power_kW,disc_C,pad_C,fade_factor")
+    let mut p: BtParams = bt_params_default()
+    let amb: f64 = 300.15
+    let m: f64 = 1500.0
+    let decel: f64 = 8.0
+    let dt: f64 = 0.01
+    # scenario 1
+    let mut s: BtState = bt_new(&p, amb)
+    let mut t: f64 = 0.0
+    let mut v: f64 = 100.0 / 3.6
+    let mut k: i32 = 0
+    for i in 0 to 2000 {
+        bt_step(&s, &p, 0.0, v, v / 0.33, amb, dt)
+        t = t + dt
+        k = k + 1
+        if k % 10 == 0 {
+            row(1.0, t, v, 0.0, &s, &p)
+        }
+    }
+    while v > 0.0 {
+        let vm: f64 = v - 0.5 * decel * dt
+        let pw: f64 = 0.5 * 0.7 * m * decel * vm
+        bt_step(&s, &p, pw, vm, vm / 0.33, amb, dt)
+        t = t + dt
+        v = v - decel * dt
+        k = k + 1
+        if k % 10 == 0 {
+            row(1.0, t, v, pw, &s, &p)
+        }
+    }
+    v = 0.0
+    for i in 0 to 6000 {
+        bt_step(&s, &p, 0.0, 0.0, 0.0, amb, dt)
+        t = t + dt
+        k = k + 1
+        if k % 10 == 0 {
+            row(1.0, t, 0.0, 0.0, &s, &p)
+        }
+    }
+    bt_free(&s)
+    # scenario 2
+    let mut s2: BtState = bt_new(&p, amb)
+    t = 0.0
+    k = 0
+    for stop in 0 to 10 {
+        v = 120.0 / 3.6
+        while v > 30.0 / 3.6 {
+            let vm: f64 = v - 0.5 * decel * dt
+            let pw: f64 = 0.5 * 0.7 * m * decel * vm
+            bt_step(&s2, &p, pw, vm, vm / 0.33, amb, dt)
+            t = t + dt
+            v = v - decel * dt
+            k = k + 1
+            if k % 10 == 0 {
+                row(2.0, t, v, pw, &s2, &p)
+            }
+        }
+        for i in 0 to 2000 {
+            bt_step(&s2, &p, 0.0, 120.0 / 3.6, 120.0 / 3.6 / 0.33, amb, dt)
+            t = t + dt
+            k = k + 1
+            if k % 10 == 0 {
+                row(2.0, t, 120.0 / 3.6, 0.0, &s2, &p)
+            }
+        }
+    }
+    bt_free(&s2)
+    return 0
+}

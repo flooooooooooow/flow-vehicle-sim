@@ -1,0 +1,74 @@
+# Speed of the cycle simulation and of the map lookup. Wall time uses the processor clock.
+# Run: flow run examples/engine/bench.flow
+
+import engine.eng_util { eng_alloc, eng_clock, eng_rpm_to_rads, eng_open, eng_close }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_engine { EngSys, eng_sys_new, eng_run_cycle, eng_run_steady }
+import engine.eng_map { EngMap, eng_map_alloc, eng_torque_brake }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+    function fprintf(f: ptr<void>, fmt: string, ...) -> i32
+}
+
+function bench(label: string, layout: i32, ncyl: i32, dth: f64, rpm: f64, f: ptr<void>) -> void {
+    let mut pr: EngParams = eng_params_skyactiv()
+    pr.dtheta = dth
+    pr.layout = layout
+    pr.ncyl = ncyl
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    s.throttle = 1.0
+    s.adv = 25.0
+    eng_run_steady(s, rpm, 1.0e-3, 30)
+    let n: i32 = 40
+    let t0: f64 = eng_clock()
+    for i in 0 to n {
+        eng_run_cycle(s)
+    }
+    let wall: f64 = eng_clock() - t0
+    let sim: f64 = (n as f64) * 120.0 / rpm
+    let cps: f64 = (n as f64) / wall
+    let steps: f64 = (n as f64) * 720.0 / dth
+    printf("%s: %.2f deg, %.0f rpm: %.1f cycles/s, %.2f us per crank step, %.2fx real time\n", label, dth, rpm, cps, wall / steps * 1.0e6, sim / wall)
+    fprintf(f, "%s,%.3f,%.0f,%.2f,%.3f,%.3f\n", label, dth, rpm, cps, wall / steps * 1.0e6, sim / wall)
+}
+
+function main() -> i32 {
+    let f: ptr<void> = eng_open_bench()
+    fprintf(f, "engine,dtheta_deg,rpm,cycles_per_s,us_per_crank_step,realtime_factor\n")
+    bench("I4", 4, 4, 2.0, 3000.0, f)
+    bench("I4", 4, 4, 1.0, 3000.0, f)
+    bench("I4", 4, 4, 0.5, 3000.0, f)
+    bench("I4", 4, 4, 0.25, 3000.0, f)
+    bench("I4", 4, 4, 1.0, 6000.0, f)
+    bench("I4", 4, 4, 0.5, 6000.0, f)
+    bench("I4", 4, 4, 0.5, 1000.0, f)
+    bench("I6", 6, 6, 1.0, 3000.0, f)
+    bench("I6", 6, 6, 0.5, 3000.0, f)
+    # Map lookups.
+    let m: EngMap = eng_map_alloc(3, 3)
+    m.rpm[0] = 1000.0
+    m.rpm[1] = 3000.0
+    m.rpm[2] = 6000.0
+    m.thr[0] = 0.0
+    m.thr[1] = 0.5
+    m.thr[2] = 1.0
+    for i in 0 to 9 {
+        m.torque[i] = (i as f64) * 10.0
+    }
+    let t0: f64 = eng_clock()
+    let mut acc: f64 = 0.0
+    let nl: i32 = 2000000
+    for i in 0 to nl {
+        acc = acc + eng_torque_brake(m, 1000.0 + 0.0025 * (i as f64), 0.3 + 0.0000003 * (i as f64))
+    }
+    let w: f64 = eng_clock() - t0
+    printf("map lookup: %.1f million lookups/s (checksum %.1f)\n", (nl as f64) / w / 1.0e6, acc)
+    fprintf(f, "map_lookup,0,0,%.0f,%.4f,0\n", (nl as f64) / w, w / (nl as f64) * 1.0e6)
+    eng_close(f)
+    return 0
+}
+
+function eng_open_bench() -> ptr<void> {
+    return eng_open("examples/engine/data/benchmark.csv")
+}

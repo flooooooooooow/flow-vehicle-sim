@@ -1,0 +1,324 @@
+# @module vehicle.tiremodel
+# Tire model around the MF 6.2 steady-state forces (vehicle.mf62): transient slip with stretch
+# states, a three-node thermal model, inflation pressure from the gas law, rolling resistance,
+# a nonlinear vertical spring with damper, and the effective rolling radius.
+#
+# Sign convention. Everything is in the tire frame of vehicle.mf62 (TYDEX W / ISO 8855): x
+# forward along the wheel plane, y to the left, z up. The caller passes
+#   omega  wheel spin, positive for forward rolling (rad/s)
+#   vx     contact point velocity along the wheel plane (m/s), positive forward
+#   vy     contact point velocity to the left (m/s)
+#   gamma  inclination angle, positive when the top leans to the right (rad)
+#   fz     normal load (N), from tmVertical
+# and receives fx (positive forward), fy (positive to the left), mz, mx, and the rolling
+# resistance moment as a positive number that opposes forward spin.
+# Slip definitions: kappa = -(vx - Re omega) / |vx|, alpha = -atan(vy / |vx|), as in vehicle.mf62.
+#
+# Transient slip (Pacejka 2012, section 8.2, first-order stretch). Two deflection states
+#   du/dt = -Vsx - |vx| u / sigma_k,   dv/dt = -vy - |vx| v / sigma_a
+# with relaxation lengths sigma = (slip stiffness) / (carcass stiffness): sigma_k = Kx / Cfx and
+# sigma_a = |Ky| / Cfy. The slip fed to the Magic Formula is kappa' = u / sigma_k and
+# alpha' = atan(v / sigma_a). In steady rolling u = kappa sigma_k and v = alpha sigma_a. The states
+# integrate the slip velocity, so a force exists at standstill (a spring of stiffness Cfx or Cfy).
+# Each step is the exact solution for constant inputs over dt.
+#
+# Thermal model. Three nodes: surface (tread layer), carcass (belt and body) and inflation gas.
+# A share of the sliding power heats the surface (the rest goes into the road) and the rolling
+# resistance power heats the carcass. Heat moves between the nodes by conduction, to the air by
+# convection with a wind speed term, and to the road through the contact patch. The gas pressure follows p_abs = p_abs_cold Tg / Tg_cold
+# at constant volume. The surface temperature scales the friction coefficients with a bell shape.
+# The thermal parameters are assumptions (see docs/vehicle/tire.md).
+#
+# Prefix tm. The unit is SI with temperatures in degrees Celsius.
+
+import vehicle.mf62 { MfParams, MfScale, MfForces, MfStiff, mfPassenger205, mfScaleOne, mfScaleMu, mfSteady, mfSlipStiffness }
+
+export struct TmParams {
+    mf: MfParams,
+    scale: MfScale,
+    r0: f64,
+    fnomin: f64,
+    nomPressure: f64,
+    rimRadius: f64,
+    verticalStiffness: f64,
+    verticalDamping: f64,
+    qfz1: f64,
+    qfz2: f64,
+    pfz1: f64,
+    bottomOffset: f64,
+    bottomStiffness: f64,
+    qre0: f64,
+    qv1: f64,
+    breff: f64,
+    dreff: f64,
+    freff: f64,
+    longVl: f64,
+    cfx: f64,
+    cfy: f64,
+    slipMax: f64,
+    atmosphere: f64,
+    cSurface: f64,
+    cCarcass: f64,
+    cGas: f64,
+    kSurfaceCarcass: f64,
+    kCarcassGas: f64,
+    kSurfaceRoad: f64,
+    kSurfaceAir0: f64,
+    kSurfaceAir1: f64,
+    kCarcassAir0: f64,
+    kCarcassAir1: f64,
+    kGasAir: f64,
+    slipHeatShare: f64,
+    tempOptimum: f64,
+    tempReference: f64,
+    tempCurvature: f64,
+    muFloor: f64
+}
+
+export struct TmState {
+    u: f64,
+    v: f64,
+    surface: f64,
+    carcass: f64,
+    gas: f64,
+    pressure: f64,
+    coldAbsolute: f64,
+    coldTemperature: f64
+}
+
+export struct TmInput {
+    omega: f64,
+    vx: f64,
+    vy: f64,
+    gamma: f64,
+    fz: f64,
+    ambient: f64,
+    roadTemperature: f64,
+    windSpeed: f64
+}
+
+export struct TmStepOut {
+    state: TmState,
+    fx: f64,
+    fy: f64,
+    mz: f64,
+    mx: f64,
+    rollingMoment: f64,
+    slipPower: f64,
+    rollingPower: f64,
+    heatIn: f64,
+    heatOut: f64,
+    kappa: f64,
+    alpha: f64,
+    kappaKinematic: f64,
+    alphaKinematic: f64,
+    muScale: f64,
+    radius: f64,
+    pressure: f64,
+    sigmaK: f64,
+    sigmaA: f64
+}
+
+function tmAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+function tmClamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+# The 205/60 R15 tire of docs/vehicle/tire.md. Values from TNO_car205_60R15.tir unless the
+# comment says assumption.
+export function tmPassenger205() -> TmParams {
+    let mf: MfParams = mfPassenger205()
+    let cz: f64 = 209651.5
+    let q2: f64 = 15.416
+    let q1: f64 = sqrt((cz * mf.r0 / mf.fnomin) * (cz * mf.r0 / mf.fnomin) - 4.0 * q2)
+    return TmParams {
+        mf: mf, scale: mfScaleOne(),
+        r0: mf.r0, fnomin: mf.fnomin, nomPressure: mf.nomPressure, rimRadius: 0.1905,
+        verticalStiffness: cz, verticalDamping: 500.0, qfz1: q1, qfz2: q2, pfz1: 0.7097,
+        bottomOffset: 0.01, bottomStiffness: 2000000.0,
+        qre0: 0.9974, qv1: 7.724e-4, breff: 8.39, dreff: 0.2587, freff: 0.07355,
+        longVl: mf.longVl, cfx: 381913.4, cfy: 157632.5, slipMax: 1.5,
+        atmosphere: 101325.0,
+        cSurface: 1500.0, cCarcass: 8000.0, cGas: 80.0,
+        kSurfaceCarcass: 120.0, kCarcassGas: 25.0, kSurfaceRoad: 12.0,
+        kSurfaceAir0: 4.0, kSurfaceAir1: 2.5, kCarcassAir0: 3.0, kCarcassAir1: 1.2, kGasAir: 3.0,
+        slipHeatShare: 0.5, tempOptimum: 90.0, tempReference: 40.0, tempCurvature: 2.5e-5, muFloor: 0.5
+    }
+}
+
+# Cold state. pressure is the gauge inflation pressure at the ambient temperature.
+export function tmInit(p: TmParams, ambient: f64, coldPressure: f64) -> TmState {
+    return TmState {
+        u: 0.0, v: 0.0, surface: ambient, carcass: ambient, gas: ambient,
+        pressure: coldPressure, coldAbsolute: coldPressure + p.atmosphere, coldTemperature: ambient
+    }
+}
+
+# Gauge pressure from the gas temperature, ideal gas at constant volume.
+export function tmGasPressure(p: TmParams, s: TmState, gasTemperature: f64) -> f64 {
+    return s.coldAbsolute * (gasTemperature + 273.15) / (s.coldTemperature + 273.15) - p.atmosphere
+}
+
+# Friction scale from the surface temperature: a bell of curvature tempCurvature around
+# tempOptimum, divided by its value at tempReference (the temperature of the measurement).
+export function tmFrictionScale(p: TmParams, surface: f64) -> f64 {
+    let at: f64 = 1.0 - p.tempCurvature * (surface - p.tempOptimum) * (surface - p.tempOptimum)
+    let ref: f64 = 1.0 - p.tempCurvature * (p.tempReference - p.tempOptimum) * (p.tempReference - p.tempOptimum)
+    return tmClamp(at / ref, p.muFloor, 1.5)
+}
+
+# Deflection (m) at which the vertical force equals the bottoming stop starts.
+export function tmBottomDeflection(p: TmParams) -> f64 {
+    return p.r0 - p.rimRadius - p.bottomOffset
+}
+
+# Normal force (N) from the radial deflection (m) and its rate (m/s, positive when compressing).
+# Fz = Fnom (Q_FZ1 x + Q_FZ2 x^2)(1 + PFZ1 dpi) + c rate + bottoming, x = deflection / R0
+# (Pacejka 2012, MF-Tyre 6.2 vertical force). Zero when the tire is not compressed.
+export function tmVertical(p: TmParams, s: TmState, deflection: f64, deflectionRate: f64) -> f64 {
+    if deflection <= 0.0 {
+        return 0.0
+    }
+    let x: f64 = deflection / p.r0
+    let dpi: f64 = (s.pressure - p.nomPressure) / p.nomPressure
+    let mut f: f64 = p.fnomin * (p.qfz1 * x + p.qfz2 * x * x) * (1.0 + p.pfz1 * dpi)
+    let over: f64 = deflection - tmBottomDeflection(p)
+    if over > 0.0 {
+        f = f + p.bottomStiffness * over
+    }
+    f = f + p.verticalDamping * deflectionRate
+    if f < 0.0 {
+        return 0.0
+    }
+    return f
+}
+
+# Elastic energy (J) in the vertical spring at the given deflection (damper excluded).
+export function tmVerticalEnergy(p: TmParams, s: TmState, deflection: f64) -> f64 {
+    if deflection <= 0.0 {
+        return 0.0
+    }
+    let dpi: f64 = (s.pressure - p.nomPressure) / p.nomPressure
+    let x: f64 = deflection / p.r0
+    let mut e: f64 = p.fnomin * p.r0 * (0.5 * p.qfz1 * x * x + p.qfz2 * x * x * x / 3.0) * (1.0 + p.pfz1 * dpi)
+    let over: f64 = deflection - tmBottomDeflection(p)
+    if over > 0.0 {
+        e = e + 0.5 * p.bottomStiffness * over * over
+    }
+    return e
+}
+
+# Effective rolling radius (m): Re = R0 (Q_RE0 + Q_V1 (omega R0 / V0)^2)
+#   - (Fnom / Cz)(D_REFF atan(B_REFF Fz / Fnom) + F_REFF Fz / Fnom)   (Pacejka 2012, MF-Tyre 6.2).
+export function tmEffectiveRadius(p: TmParams, fz: f64, omega: f64) -> f64 {
+    let w: f64 = omega * p.r0 / p.longVl
+    let fn: f64 = fz / p.fnomin
+    return p.r0 * (p.qre0 + p.qv1 * w * w) - (p.fnomin / p.verticalStiffness) * (p.dreff * atan(p.breff * fn) + p.freff * fn)
+}
+
+# Thermal and elastic energy held by the tire in joules, referred to 0 degrees Celsius for the
+# thermal nodes. deflection is the radial deflection for the vertical spring term.
+export function tmEnergy(p: TmParams, s: TmState, deflection: f64) -> f64 {
+    let thermal: f64 = p.cSurface * s.surface + p.cCarcass * s.carcass + p.cGas * s.gas
+    let elastic: f64 = 0.5 * p.cfx * s.u * s.u + 0.5 * p.cfy * s.v * s.v
+    return thermal + elastic + tmVerticalEnergy(p, s, deflection)
+}
+
+# Thermal energy alone (J), for closing the heat ledger.
+export function tmThermalEnergy(p: TmParams, s: TmState) -> f64 {
+    return p.cSurface * s.surface + p.cCarcass * s.carcass + p.cGas * s.gas
+}
+
+# Steady-state slip stiffness pair (N per unit slip) at the given operating point.
+export function tmSlipStiffness(p: TmParams, s: TmState, gamma: f64, fz: f64) -> MfStiff {
+    return mfSlipStiffness(p.mf, gamma, fz, s.pressure, p.scale)
+}
+
+# (1 - exp(-a dt)) / a, with the limit dt as a goes to zero.
+function tmLagGain(a: f64, dt: f64) -> f64 {
+    let x: f64 = a * dt
+    if x < 1.0e-8 {
+        return dt * (1.0 - 0.5 * x)
+    }
+    return (1.0 - exp(-x)) / a
+}
+
+# One step. The deflection states use the slip velocities at the start of the step and the
+# result is exact for constant inputs. The forces come from the end-of-step slip and the
+# start-of-step temperatures. The thermal nodes use explicit Euler with every inter-node heat
+# flow evaluated at the start of the step, so the stored energy changes by exactly heatIn
+# minus heatOut times dt.
+export function tmStep(p: TmParams, s: TmState, i: TmInput, dt: f64) -> TmStepOut {
+    let re: f64 = tmEffectiveRadius(p, i.fz, i.omega)
+    let vsx: f64 = i.vx - re * i.omega
+    let avx: f64 = tmAbs(i.vx)
+    let lam: f64 = tmFrictionScale(p, s.surface)
+    let sc: MfScale = mfScaleMu(p.scale, lam, lam)
+    let gam: f64 = i.gamma
+    let mut fzUse: f64 = i.fz
+    if fzUse < 1.0 {
+        fzUse = 1.0
+    }
+    let st: MfStiff = mfSlipStiffness(p.mf, gam, fzUse, s.pressure, sc)
+    let sigK: f64 = tmClamp(tmAbs(st.kx) / p.cfx, 1.0e-3, 5.0)
+    let sigA: f64 = tmClamp(tmAbs(st.ky) / p.cfy, 1.0e-3, 5.0)
+    let ak: f64 = avx / sigK
+    let aa: f64 = avx / sigA
+    let ex: f64 = exp(-ak * dt)
+    let ey: f64 = exp(-aa * dt)
+    let mut u: f64 = s.u * ex - vsx * tmLagGain(ak, dt)
+    let mut v: f64 = s.v * ey - i.vy * tmLagGain(aa, dt)
+    let slipUMax: f64 = p.slipMax * sigK
+    let slipVMax: f64 = tan(p.slipMax) * sigA
+    u = tmClamp(u, -slipUMax, slipUMax)
+    v = tmClamp(v, -slipVMax, slipVMax)
+    if i.fz <= 0.0 {
+        u = 0.0
+        v = 0.0
+    }
+    let kp: f64 = u / sigK
+    let ap: f64 = atan(v / sigA)
+    let kin: f64 = -vsx / (avx + 0.5)
+    let ain: f64 = -atan(i.vy / (avx + 0.5))
+    let f: MfForces = mfSteady(p.mf, kp, ap, gam, i.fz, s.pressure, avx, sc)
+    # Rolling resistance moment, opposes forward spin. My from the MF is negative for forward rolling.
+    let spinSign: f64 = tanh(i.vx / 0.5)
+    let rollM: f64 = -f.my * spinSign
+    # Heat. Sliding speed at the contact is |vx| slip' (what the elastic deflection does not take up).
+    let slipP: f64 = tmAbs(f.fx) * avx * tmAbs(kp) + tmAbs(f.fy) * avx * tmAbs(tan(ap))
+    let rollP: f64 = tmAbs(rollM * i.omega)
+    let pSurf: f64 = p.slipHeatShare * slipP
+    let pCarc: f64 = rollP
+    let wind: f64 = pow(tmAbs(i.windSpeed), 0.8)
+    let qsc: f64 = p.kSurfaceCarcass * (s.surface - s.carcass)
+    let qcg: f64 = p.kCarcassGas * (s.carcass - s.gas)
+    let qsr: f64 = p.kSurfaceRoad * (s.surface - i.roadTemperature)
+    let qsa: f64 = (p.kSurfaceAir0 + p.kSurfaceAir1 * wind) * (s.surface - i.ambient)
+    let qca: f64 = (p.kCarcassAir0 + p.kCarcassAir1 * wind) * (s.carcass - i.ambient)
+    let qga: f64 = p.kGasAir * (s.gas - i.ambient)
+    let ts: f64 = s.surface + dt * (pSurf - qsc - qsr - qsa) / p.cSurface
+    let tc: f64 = s.carcass + dt * (pCarc + qsc - qcg - qca) / p.cCarcass
+    let tg: f64 = s.gas + dt * (qcg - qga) / p.cGas
+    let next: TmState = TmState {
+        u: u, v: v, surface: ts, carcass: tc, gas: tg,
+        pressure: tmGasPressure(p, s, tg), coldAbsolute: s.coldAbsolute, coldTemperature: s.coldTemperature
+    }
+    return TmStepOut {
+        state: next, fx: f.fx, fy: f.fy, mz: f.mz, mx: f.mx, rollingMoment: rollM,
+        slipPower: slipP, rollingPower: rollP, heatIn: pSurf + pCarc, heatOut: qsr + qsa + qca + qga,
+        kappa: kp, alpha: ap, kappaKinematic: kin, alphaKinematic: ain, muScale: lam, radius: re,
+        pressure: next.pressure, sigmaK: sigK, sigmaA: sigA
+    }
+}

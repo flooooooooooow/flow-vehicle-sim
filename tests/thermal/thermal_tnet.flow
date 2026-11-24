@@ -1,0 +1,313 @@
+# Thermal network solver against closed forms.
+#   1  lumped RC cooling (Incropera 5.1): T = Tinf + (T0 - Tinf) exp(-t/tau), first order in dt
+#   2  two node steady state by hand
+#   3  pin fin with convecting tip (Incropera Table 3.4 case B, eq 3.72 and 3.77)
+#   4  energy balance of the discrete scheme with radiation links and time varying sources
+#   5  stiff network at a step 10^5 times the fast time constant
+#   6  lumped radiation cooling, closed form 1/T^3 = 1/T0^3 + 3 R t / C
+#   7  advective tank and a closed fluid loop (closed form and energy balance)
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import thermal.tnet { TnNet, tn_new, tn_free, tn_node, tn_boundary, tn_link, tn_radiation, tn_set_source, tn_temp, tn_step, tn_steady, tn_stored, tn_boundary_out, tn_source_total, tn_link_flow, tn_set_g, tn_advection }
+
+extern {
+    function exp(x: f64) -> f64
+    function cosh(x: f64) -> f64
+    function sinh(x: f64) -> f64
+    function fabs(x: f64) -> f64
+}
+
+function rc_error(dt: f64) -> f64 {
+    # C = 500 J/K, G = 5 W/K, tau = 100 s. Run to t = 100 s.
+    let mut net: TnNet = tn_new(2, 1)
+    let a: i32 = tn_node(&net, 400.0, 500.0)
+    let b: i32 = tn_boundary(&net, 300.0)
+    tn_link(&net, a, b, 5.0)
+    let n: i32 = (100.0 / dt + 0.5) as i32
+    for i in 0 to n {
+        tn_step(&net, dt)
+    }
+    let exact: f64 = 300.0 + 100.0 * exp(-1.0)
+    let err: f64 = fabs(tn_temp(&net, a) - exact)
+    tn_free(&net)
+    return err
+}
+
+function test_rc() -> void {
+    let e1: f64 = rc_error(1.0)
+    let e2: f64 = rc_error(0.5)
+    let e4: f64 = rc_error(0.25)
+    tk_value("rc error dt=1.0 [K]", e1)
+    tk_value("rc error dt=0.5 [K]", e2)
+    tk_value("rc error dt=0.25 [K]", e4)
+    # Backward Euler is first order: halving dt halves the error.
+    tk_near("rc order 1 (e1/e2)", e1 / e2, 2.0, 0.1)
+    tk_near("rc order 1 (e2/e4)", e2 / e4, 2.0, 0.1)
+    tk_check("rc error below 0.5 K at dt = tau/100", e1 < 0.5)
+}
+
+function test_two_node() -> void {
+    let mut net: TnNet = tn_new(3, 2)
+    let n1: i32 = tn_node(&net, 300.0, 100.0)
+    let n2: i32 = tn_node(&net, 300.0, 100.0)
+    let amb: i32 = tn_boundary(&net, 290.0)
+    tn_link(&net, n1, n2, 4.0)
+    tn_link(&net, n2, amb, 2.0)
+    tn_set_source(&net, n1, 60.0)
+    tn_steady(&net)
+    # T2 = Tamb + Q / G2 = 320, T1 = T2 + Q / G12 = 335
+    tk_near("two node T2 steady", tn_temp(&net, n2), 320.0, 1.0e-9)
+    tk_near("two node T1 steady", tn_temp(&net, n1), 335.0, 1.0e-9)
+    tk_near("two node boundary flow", tn_boundary_out(&net), 60.0, 1.0e-9)
+    # A transient run with large steps reaches the same state.
+    let mut net2: TnNet = tn_new(3, 2)
+    let m1: i32 = tn_node(&net2, 290.0, 100.0)
+    let m2: i32 = tn_node(&net2, 290.0, 100.0)
+    let amb2: i32 = tn_boundary(&net2, 290.0)
+    tn_link(&net2, m1, m2, 4.0)
+    tn_link(&net2, m2, amb2, 2.0)
+    tn_set_source(&net2, m1, 60.0)
+    for i in 0 to 2000 {
+        tn_step(&net2, 5.0)
+    }
+    tk_near("two node transient T1", tn_temp(&net2, m1), 335.0, 1.0e-6)
+    tn_free(&net)
+    tn_free(&net2)
+}
+
+# Pin fin, length l, diameter d, conductivity k, film coefficient h, n cells. Returns tip
+# temperature in slot 0 and base heat rate in slot 1 through the pointer.
+function fin_run(n: i32, out: ptr<f64>) -> void {
+    let l: f64 = 0.1
+    let d: f64 = 0.005
+    let k: f64 = 200.0
+    let h: f64 = 50.0
+    let tb: f64 = 373.15
+    let tinf: f64 = 298.15
+    let pi: f64 = 3.141592653589793
+    let area: f64 = pi * d * d / 4.0
+    let per: f64 = pi * d
+    let dx: f64 = l / (n as f64)
+    let mut net: TnNet = tn_new(n + 2, 2 * n + 3)
+    let base: i32 = tn_boundary(&net, tb)
+    let amb: i32 = tn_boundary(&net, tinf)
+    # Cell centred finite volumes. Cell i spans [(i-1) dx, i dx] and its node sits at its centre.
+    # The base link is half a cell long and the tip face film sits behind half a cell.
+    let mut prev: i32 = base
+    let mut first: i32 = -1
+    let mut last: i32 = base
+    let conv: ptr<i32> = calloc_i(n + 1)
+    for i in 1 to n + 1 {
+        let node: i32 = tn_node(&net, tinf, 1.0)
+        let mut g: f64 = k * area / dx
+        if i == 1 {
+            g = 2.0 * k * area / dx
+        }
+        let l0: i32 = tn_link(&net, prev, node, g)
+        if first < 0 {
+            first = l0
+        }
+        conv[i - 1] = tn_link(&net, node, amb, h * per * dx)
+        prev = node
+        last = node
+    }
+    let gtip: f64 = 1.0 / (dx / (2.0 * k * area) + 1.0 / (h * area))
+    conv[n] = tn_link(&net, last, amb, gtip)
+    tn_steady(&net)
+    # extrapolate the last node to the tip face through the half cell conduction and film in series
+    let tl: f64 = tn_temp(&net, last)
+    out[0] = tinf + (tl - tinf) * (1.0 / (h * area)) / (dx / (2.0 * k * area) + 1.0 / (h * area))
+    # Base heat rate as the sum of the film flows. The flux through the first conduction link is a
+    # one sided difference and is only first order in dx.
+    let mut qsum: f64 = 0.0
+    for i in 0 to n + 1 {
+        qsum = qsum + tn_link_flow(&net, conv[i])
+    }
+    out[1] = qsum
+    out[2] = tn_link_flow(&net, first)
+    tn_free(&net)
+}
+
+function test_fin() -> void {
+    let l: f64 = 0.1
+    let d: f64 = 0.005
+    let k: f64 = 200.0
+    let h: f64 = 50.0
+    let pi: f64 = 3.141592653589793
+    let area: f64 = pi * d * d / 4.0
+    let per: f64 = pi * d
+    let m: f64 = sqrt(h * per / (k * area))
+    let ml: f64 = m * l
+    let r: f64 = h / (m * k)
+    let theta_tip: f64 = 1.0 / (cosh(ml) + r * sinh(ml))
+    let qf: f64 = sqrt(h * per * k * area) * 75.0 * (sinh(ml) + r * cosh(ml)) / (cosh(ml) + r * sinh(ml))
+    let tip_exact: f64 = 298.15 + 75.0 * theta_tip
+    let out: ptr<f64> = calloc_f(3)
+    fin_run(10, out)
+    let e10: f64 = fabs(out[1] - qf)
+    let t10: f64 = fabs(out[0] - tip_exact)
+    fin_run(20, out)
+    let e20: f64 = fabs(out[1] - qf)
+    let t20: f64 = fabs(out[0] - tip_exact)
+    tk_value("fin exact base heat rate [W]", qf)
+    tk_value("fin exact tip temperature [K]", tip_exact)
+    tk_value("fin q error n=10 [W]", e10)
+    tk_value("fin q error n=20 [W]", e20)
+    tk_value("fin tip error n=20 [K]", t20)
+    tk_value("fin base flux through first link, error n=20 [W]", fabs(out[2] - qf))
+    tk_check("fin q relative error under 2e-3 at n=20", e20 / qf < 2.0e-3)
+    tk_check("fin tip error under 0.02 K at n=20", t20 < 0.02)
+    # Second order in dx: halving the cell length quarters the error.
+    tk_near("fin q convergence ratio (n=10 over n=20)", e10 / e20, 4.0, 0.8)
+    tk_near("fin tip convergence ratio", t10 / t20, 4.0, 0.8)
+}
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+function calloc_i(n: i32) -> ptr<i32> {
+    return calloc(n as i64, 4) as ptr<i32>
+}
+function calloc_f(n: i32) -> ptr<f64> {
+    return calloc(n as i64, 8) as ptr<f64>
+}
+
+function test_energy() -> void {
+    let mut net: TnNet = tn_new(8, 12)
+    let a: i32 = tn_node(&net, 350.0, 800.0)
+    let b: i32 = tn_node(&net, 320.0, 2500.0)
+    let c: i32 = tn_node(&net, 500.0, 40.0)
+    let d: i32 = tn_node(&net, 290.0, 6000.0)
+    let env: i32 = tn_boundary(&net, 285.0)
+    let sky: i32 = tn_boundary(&net, 260.0)
+    tn_link(&net, a, b, 12.0)
+    tn_link(&net, b, d, 3.5)
+    tn_link(&net, c, a, 40.0)
+    tn_link(&net, d, env, 8.0)
+    tn_link(&net, a, env, 1.5)
+    tn_radiation(&net, c, sky, 5.0e-9)
+    tn_radiation(&net, a, sky, 2.0e-9)
+    tn_radiation(&net, b, d, 1.0e-9)
+    let e0: f64 = tn_stored(&net)
+    let dt: f64 = 0.5
+    let mut supplied: f64 = 0.0
+    let mut lost: f64 = 0.0
+    for i in 0 to 400 {
+        let t: f64 = (i as f64) * dt
+        tn_set_source(&net, c, 900.0 + 500.0 * sin(0.3 * t))
+        tn_set_source(&net, a, 150.0)
+        tn_step(&net, dt)
+        supplied = supplied + dt * tn_source_total(&net)
+        lost = lost + dt * tn_boundary_out(&net)
+    }
+    let de: f64 = tn_stored(&net) - e0
+    let resid: f64 = fabs(de - (supplied - lost))
+    tk_value("energy stored change [J]", de)
+    tk_value("energy supplied [J]", supplied)
+    tk_value("energy to boundaries [J]", lost)
+    tk_value("energy residual [J]", resid)
+    tk_check("energy residual under 1e-6 of supplied", resid < 1.0e-6 * supplied)
+    tn_free(&net)
+}
+
+function test_stiff() -> void {
+    # Node f has C = 0.01 J/K and G = 100 W/K to the node s: time constant 1e-4 s.
+    # Node s has C = 5000 J/K and leaks 2 W/K to ambient. Step = 10 s.
+    let mut net: TnNet = tn_new(3, 2)
+    let f: i32 = tn_node(&net, 300.0, 0.01)
+    let s: i32 = tn_node(&net, 300.0, 5000.0)
+    let amb: i32 = tn_boundary(&net, 300.0)
+    tn_link(&net, f, s, 100.0)
+    tn_link(&net, s, amb, 2.0)
+    tn_set_source(&net, f, 100.0)
+    let mut ok: bool = true
+    let mut prev: f64 = 300.0
+    for i in 0 to 600 {
+        tn_step(&net, 10.0)
+        let t: f64 = tn_temp(&net, s)
+        if t < prev - 1.0e-12 or t > 350.0 + 1.0e-9 {
+            ok = false
+        }
+        prev = t
+    }
+    tk_check("stiff step monotone and bounded", ok)
+    # Closed form for the slow node, fast node slaved: C_s dT/dt = Q - G (T - Tamb),
+    # T(t) = Tamb + (Q / G)(1 - exp(-G t / C_s)), t = 6000 s.
+    let exact: f64 = 300.0 + 50.0 * (1.0 - exp(-2.0 * 6000.0 / 5000.0))
+    tk_value("stiff slow node [K]", tn_temp(&net, s))
+    tk_value("stiff exact [K]", exact)
+    tk_near("stiff slow node against closed form (step 10 s, tau 2500 s)", tn_temp(&net, s), exact, 0.15)
+    tk_near("stiff fast node slaved to slow node + Q/G", tn_temp(&net, f), tn_temp(&net, s) + 1.0, 1.0e-3)
+    tn_free(&net)
+}
+
+function test_radiation() -> void {
+    let c: f64 = 1000.0
+    let r: f64 = 5.0e-9
+    let t0: f64 = 800.0
+    let mut net: TnNet = tn_new(2, 1)
+    let a: i32 = tn_node(&net, t0, c)
+    let sink: i32 = tn_boundary(&net, 0.0)
+    tn_radiation(&net, a, sink, r)
+    let dt: f64 = 0.05
+    for i in 0 to 2000 {
+        tn_step(&net, dt)
+    }
+    let t: f64 = 100.0
+    let inv3: f64 = 1.0 / (t0 * t0 * t0) + 3.0 * r * t / c
+    let exact: f64 = 1.0 / pow(inv3, 1.0 / 3.0)
+    tk_value("radiation cooling T(100 s) [K]", tn_temp(&net, a))
+    tk_value("radiation closed form [K]", exact)
+    tk_near("radiation cooling against closed form", tn_temp(&net, a), exact, 0.5)
+    tn_free(&net)
+}
+
+function test_advection() -> void {
+    # A tank C = 2000 J/K with inflow capacity rate 50 W/K at 300 K: T = Tin + (T0 - Tin) exp(-m cp t / C).
+    let mut net: TnNet = tn_new(2, 1)
+    let tank: i32 = tn_node(&net, 360.0, 2000.0)
+    let inlet: i32 = tn_boundary(&net, 300.0)
+    tn_advection(&net, inlet, tank, 50.0)
+    for i in 0 to 400 {
+        tn_step(&net, 0.1)
+    }
+    let exact: f64 = 300.0 + 60.0 * exp(-50.0 * 40.0 / 2000.0)
+    tk_value("advective tank at 40 s [K]", tn_temp(&net, tank))
+    tk_value("advective closed form [K]", exact)
+    tk_near("advective tank against closed form (dt 0.1 s)", tn_temp(&net, tank), exact, 0.05)
+    tn_free(&net)
+    # A closed loop of three tanks with equal flow, a source in one and a linear leak from another.
+    # The balance sum C dT = dt (S - leak) must hold to the solver tolerance.
+    let mut loop_net: TnNet = tn_new(4, 6)
+    let a: i32 = tn_node(&loop_net, 300.0, 1500.0)
+    let b: i32 = tn_node(&loop_net, 310.0, 800.0)
+    let c: i32 = tn_node(&loop_net, 295.0, 3000.0)
+    let amb: i32 = tn_boundary(&loop_net, 280.0)
+    tn_advection(&loop_net, a, b, 120.0)
+    tn_advection(&loop_net, b, c, 120.0)
+    tn_advection(&loop_net, c, a, 120.0)
+    tn_link(&loop_net, c, amb, 15.0)
+    let e0: f64 = tn_stored(&loop_net)
+    let mut sup: f64 = 0.0
+    let mut lost: f64 = 0.0
+    for i in 0 to 300 {
+        tn_set_source(&loop_net, a, 2000.0)
+        tn_step(&loop_net, 1.0)
+        sup = sup + tn_source_total(&loop_net)
+        lost = lost + tn_boundary_out(&loop_net)
+    }
+    let resid: f64 = fabs(tn_stored(&loop_net) - e0 - (sup - lost))
+    tk_value("closed loop energy residual [J]", resid)
+    tk_check("closed loop energy residual under 1e-6 of supplied", resid < 1.0e-6 * sup)
+    tn_free(&loop_net)
+}
+
+function main() -> i32 {
+    test_advection()
+    test_rc()
+    test_two_node()
+    test_fin()
+    test_energy()
+    test_stiff()
+    test_radiation()
+    return tk_finish()
+}

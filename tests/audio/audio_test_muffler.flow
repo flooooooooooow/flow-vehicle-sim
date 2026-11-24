@@ -1,0 +1,229 @@
+# Muffler elements against Munjal's closed forms: expansion chamber, Helmholtz resonator,
+# perforated cavity, packed absorber, catalyst resistance.
+import audio.aud_util { AUD_PI, aud_alloc, aud_abs, aut_check, aut_near, aut_rel, aut_finish }
+import audio.aud_air { aud_c_air, aud_rho_air, aud_mu }
+import audio.aud_fft { aud_fft, aud_peak_freq }
+import audio.aud_wg { AudNet, AUD_NB, AUD_NBM, AUD_J_SCATTER, AUD_J_SERIES, aud_net_new, aud_net_add_pipe, aud_net_add_junction, aud_net_connect, aud_net_step, aud_net_set_branch, aud_net_set_lowpass, aud_net_set_alpha, aud_net_set_gas }
+import audio.aud_elements { aud_helm_mass, aud_helm_compliance, aud_helm_freq, aud_neck_leff, aud_branch_tl, aud_chamber_tl, aud_perf_mass, aud_perf_resist, aud_cat_resist, aud_absorber_fit, aud_db_alpha, aud_db_zr, aud_db_cscale, aud_onepole_mag }
+
+const FS: f64 = 44100.0
+const NFFT: i32 = 65536
+
+# Run an impulse through a network and return the magnitude spectra of the wave entering the
+# first junction (incident) and of the wave arriving at the far anechoic end (transmitted).
+function spectra(n: ptr<AudNet>, p_in: i32, p_out: i32, mi: ptr<f64>, mo: ptr<f64>) -> void {
+    let re1: ptr<f64> = aud_alloc(NFFT)
+    let im1: ptr<f64> = aud_alloc(NFFT)
+    let re2: ptr<f64> = aud_alloc(NFFT)
+    let im2: ptr<f64> = aud_alloc(NFFT)
+    n.bf[4080] = 1.0
+    for i in 0 to 32768 {
+        aud_net_step(n)
+        re1[i] = n.arf[p_in]
+        re2[i] = n.arf[p_out]
+    }
+    aud_fft(re1, im1, NFFT)
+    aud_fft(re2, im2, NFFT)
+    for k in 0 to NFFT / 2 + 1 {
+        mi[k] = sqrt(re1[k] * re1[k] + im1[k] * im1[k])
+        mo[k] = sqrt(re2[k] * re2[k] + im2[k] * im2[k])
+    }
+}
+
+function bin_of(f: f64) -> i32 {
+    return (f * (NFFT as f64) / FS + 0.5) as i32
+}
+
+# Expansion chamber TL against the closed form.
+function test_chamber() -> void {
+    let c: f64 = aud_c_air(293.15)
+    let rho: f64 = aud_rho_air(101325.0, 293.15)
+    let s1: f64 = AUD_PI * 0.025 * 0.025
+    let m: f64 = 6.0
+    let lc: f64 = 0.30
+    let n: ptr<AudNet> = aud_net_new(3, 4, FS)
+    let p0: i32 = aud_net_add_pipe(n, 1.0, s1, c, rho)
+    let p1: i32 = aud_net_add_pipe(n, lc, m * s1, c, rho)
+    let p2: i32 = aud_net_add_pipe(n, 1.0, s1, c, rho)
+    let j0: i32 = aud_net_add_junction(n, 5)
+    aud_net_connect(n, j0, p0, 0)
+    let j1: i32 = aud_net_add_junction(n, AUD_J_SCATTER)
+    aud_net_connect(n, j1, p0, 1)
+    aud_net_connect(n, j1, p1, 0)
+    let j2: i32 = aud_net_add_junction(n, AUD_J_SCATTER)
+    aud_net_connect(n, j2, p1, 1)
+    aud_net_connect(n, j2, p2, 0)
+    let j3: i32 = aud_net_add_junction(n, 5)
+    aud_net_connect(n, j3, p2, 1)
+    let mi: ptr<f64> = aud_alloc(NFFT / 2 + 1)
+    let mo: ptr<f64> = aud_alloc(NFFT / 2 + 1)
+    spectra(n, p0, p2, mi, mo)
+    let mut worst: f64 = 0.0
+    let mut f: f64 = 80.0
+    while f < 1300.0 {
+        let k: i32 = bin_of(f)
+        let tl: f64 = 0.0 - 20.0 * log10(mo[k] / mi[k])
+        let want: f64 = aud_chamber_tl(f, c, m, lc)
+        if aud_abs(tl - want) > worst {
+            worst = aud_abs(tl - want)
+        }
+        f = f + 35.0
+    }
+    aut_near("expansion chamber m = 6, L = 0.3 m: worst TL error in dB, 80 to 1300 Hz", worst, 0.0, 0.15)
+    let k1: i32 = bin_of(286.0)
+    aut_near("expansion chamber TL at kL = pi/2 (286 Hz), dB", 0.0 - 20.0 * log10(mo[k1] / mi[k1]), aud_chamber_tl(286.0, c, m, lc), 0.1)
+    let k2: i32 = bin_of(572.0)
+    aut_near("expansion chamber TL at kL = pi (572 Hz), dB", 0.0 - 20.0 * log10(mo[k2] / mi[k2]), aud_chamber_tl(572.0, c, m, lc), 0.1)
+}
+
+function branch_net(m: f64, comp: f64, r: f64, s1: f64, c: f64, rho: f64) -> ptr<AudNet> {
+    let n: ptr<AudNet> = aud_net_new(2, 3, FS)
+    let p0: i32 = aud_net_add_pipe(n, 1.0, s1, c, rho)
+    let p1: i32 = aud_net_add_pipe(n, 1.0, s1, c, rho)
+    let j0: i32 = aud_net_add_junction(n, 5)
+    aud_net_connect(n, j0, p0, 0)
+    let j1: i32 = aud_net_add_junction(n, AUD_J_SCATTER)
+    aud_net_connect(n, j1, p0, 1)
+    aud_net_connect(n, j1, p1, 0)
+    aud_net_set_branch(n, j1, m, comp, r)
+    let j2: i32 = aud_net_add_junction(n, 5)
+    aud_net_connect(n, j2, p1, 1)
+    return n
+}
+
+function branch_check(label: string, n: ptr<AudNet>, s1: f64, c: f64, rho: f64, m: f64, comp: f64, r: f64, tol: f64) -> void {
+    let mi: ptr<f64> = aud_alloc(NFFT / 2 + 1)
+    let mo: ptr<f64> = aud_alloc(NFFT / 2 + 1)
+    spectra(n, 0, 1, mi, mo)
+    let f0: f64 = 1.0 / (2.0 * AUD_PI * sqrt(m * comp))
+    let mut worst: f64 = 0.0
+    let mut best_f: f64 = 0.0
+    let mut best_tl: f64 = 0.0
+    let mut f: f64 = 0.4 * f0
+    while f < 2.5 * f0 {
+        let k: i32 = bin_of(f)
+        let tl: f64 = 0.0 - 20.0 * log10(mo[k] / mi[k])
+        let want: f64 = aud_branch_tl(f, rho, c, s1, m, comp, r)
+        if aud_abs(tl - want) > worst {
+            worst = aud_abs(tl - want)
+        }
+        if tl > best_tl {
+            best_tl = tl
+            best_f = f
+        }
+        f = f + 0.0125 * f0
+    }
+    aut_near(label, worst, 0.0, tol)
+    aut_rel("   notch frequency against the resonance formula", best_f, f0, 0.02)
+}
+
+function test_helmholtz() -> void {
+    let c: f64 = aud_c_air(293.15)
+    let rho: f64 = aud_rho_air(101325.0, 293.15)
+    let s1: f64 = AUD_PI * 0.025 * 0.025
+    let a: f64 = 0.015
+    let aneck: f64 = AUD_PI * a * a
+    let leff: f64 = aud_neck_leff(0.04, a)
+    let vol: f64 = 2.0e-3
+    let m: f64 = aud_helm_mass(rho, leff, aneck)
+    let comp: f64 = aud_helm_compliance(vol, rho, c)
+    let f_formula: f64 = aud_helm_freq(c, aneck, vol, leff)
+    let f_mc: f64 = 1.0 / (2.0 * AUD_PI * sqrt(m * comp))
+    aut_rel("Helmholtz f = c/2pi sqrt(A/(V Leff)) equals 1/(2 pi sqrt(M C))", f_mc, f_formula, 1.0e-12)
+    let r: f64 = 0.3 * rho * c / aneck
+    let n: ptr<AudNet> = branch_net(m, comp, r, s1, c, rho)
+    branch_check("Helmholtz resonator: worst TL error in dB, 0.4 to 2.5 f0", n, s1, c, rho, m, comp, r, 0.25)
+}
+
+function test_perforated() -> void {
+    let c: f64 = aud_c_air(293.15)
+    let rho: f64 = aud_rho_air(101325.0, 293.15)
+    let s1: f64 = AUD_PI * 0.025 * 0.025
+    let dh: f64 = 0.003
+    let tw: f64 = 0.0015
+    let nh: f64 = 60.0
+    let vcav: f64 = AUD_PI * (0.0625 * 0.0625 - 0.03 * 0.03) * 0.15
+    let m: f64 = aud_perf_mass(rho, tw, dh, nh)
+    let comp: f64 = aud_helm_compliance(vcav, rho, c)
+    let ah: f64 = nh * AUD_PI * dh * dh / 4.0
+    let f_formula: f64 = aud_helm_freq(c, ah, vcav, tw + 0.85 * dh)
+    aut_rel("perforated cavity resonance from M and C against the closed form", 1.0 / (2.0 * AUD_PI * sqrt(m * comp)), f_formula, 1.0e-12)
+    let r: f64 = aud_perf_resist(rho, c, dh, nh, 0.5)
+    let n: ptr<AudNet> = branch_net(m, comp, r, s1, c, rho)
+    branch_check("perforated cavity: worst TL error in dB, 0.4 to 2.5 f0", n, s1, c, rho, m, comp, r, 0.25)
+}
+
+# Catalyst: series resistance transmission T = 2 Z / (2 Z + R) at low frequency.
+function test_series() -> void {
+    let c: f64 = aud_c_air(973.15)
+    let rho: f64 = 0.36
+    let s1: f64 = AUD_PI * 0.03 * 0.03
+    let phi: f64 = 0.75
+    let rcat: f64 = aud_cat_resist(aud_mu(973.15), 0.15, 0.001, phi, s1, 28.45)
+    let z: f64 = rho * c / s1
+    let n: ptr<AudNet> = aud_net_new(3, 4, FS)
+    let p0: i32 = aud_net_add_pipe(n, 1.0, s1, c, rho)
+    let p1: i32 = aud_net_add_pipe(n, 1.0, s1, c, rho)
+    let j0: i32 = aud_net_add_junction(n, 5)
+    aud_net_connect(n, j0, p0, 0)
+    let j1: i32 = aud_net_add_junction(n, AUD_J_SERIES)
+    aud_net_connect(n, j1, p0, 1)
+    aud_net_connect(n, j1, p1, 0)
+    n.jq[j1] = rcat
+    let j2: i32 = aud_net_add_junction(n, 5)
+    aud_net_connect(n, j2, p1, 1)
+    let mut s: f64 = 0.0
+    n.bf[4080] = 1.0
+    for i in 0 to 2000 {
+        aud_net_step(n)
+        s = s + n.arf[p1]
+    }
+    aut_near("series resistance (catalyst R) transmission 2 Z / (2 Z + R)", s, 2.0 * z / (2.0 * z + rcat), 1.0e-9)
+    aut_near("   R / Z for a 150 mm, 1 mm channel, 75 percent open monolith at 973 K (informational)", rcat / z, 1.03, 0.05)
+}
+
+function test_absorber() -> void {
+    let c: f64 = aud_c_air(293.15)
+    let rho: f64 = aud_rho_air(101325.0, 293.15)
+    let sigma: f64 = 8000.0
+    let psi: f64 = 0.15
+    let len: f64 = 0.4
+    let g: ptr<f64> = aud_alloc(2)
+    aud_absorber_fit(len, rho, c, sigma, psi, 250.0, 2000.0, FS, g)
+    let want1: f64 = exp(0.0 - psi * aud_db_alpha(rho, c, sigma, 250.0) * len)
+    let want2: f64 = exp(0.0 - psi * aud_db_alpha(rho, c, sigma, 2000.0) * len)
+    let wantm: f64 = exp(0.0 - psi * aud_db_alpha(rho, c, sigma, 700.0) * len)
+    let n: ptr<AudNet> = aud_net_new(1, 2, FS)
+    let s1: f64 = 0.002
+    let p: i32 = aud_net_add_pipe(n, len, s1, c, rho)
+    n.gain[p] = g[0]
+    aud_net_set_lowpass(n, p, g[1])
+    let ja: i32 = aud_net_add_junction(n, 5)
+    aud_net_connect(n, ja, p, 0)
+    let jb: i32 = aud_net_add_junction(n, 5)
+    aud_net_connect(n, jb, p, 1)
+    let re: ptr<f64> = aud_alloc(NFFT)
+    let im: ptr<f64> = aud_alloc(NFFT)
+    n.bf[4080] = 1.0
+    for i in 0 to 8192 {
+        aud_net_step(n)
+        re[i] = n.arf[p]
+    }
+    aud_fft(re, im, NFFT)
+    let k1: i32 = bin_of(250.0)
+    let k2: i32 = bin_of(2000.0)
+    let km: i32 = bin_of(700.0)
+    aut_rel("absorber gain at 250 Hz against Delany-Bazley (fit point)", sqrt(re[k1] * re[k1] + im[k1] * im[k1]), want1, 0.02)
+    aut_rel("absorber gain at 2000 Hz against Delany-Bazley (fit point)", sqrt(re[k2] * re[k2] + im[k2] * im[k2]), want2, 0.02)
+    aut_rel("absorber gain at 700 Hz against Delany-Bazley (between fit points, 0.9 dB off)", sqrt(re[km] * re[km] + im[km] * im[km]), wantm, 0.15)
+    aut_check("Delany-Bazley X in validity range 0.01 to 1 at 250 Hz and 2000 Hz", rho * 250.0 / sigma > 0.01 and rho * 2000.0 / sigma < 1.0)
+}
+
+function main() -> i32 {
+    test_chamber()
+    test_helmholtz()
+    test_perforated()
+    test_series()
+    test_absorber()
+    return aut_finish()
+}

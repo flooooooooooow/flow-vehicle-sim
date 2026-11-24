@@ -1,0 +1,53 @@
+import vehicle.metrics.ride { RidEigen, RidRoad, ridEquilibrium, ridEigen, ridRoadRun }
+import vehicle.metrics.performance { prfPerturb }
+import vehicle.metrics.roadprofile { rdpGenerate, rdpClassGd }
+import vehicle.hifipreset { hpSaloon }
+import vehicle.hifi { HvParams, HvState }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.vmath { absd }
+
+function sens(plus: f64, minus: f64) -> f64 {
+    return log(plus / minus) / log(1.05 / 0.95)
+}
+
+function heave(p: HvParams) -> f64 {
+    return ridEigen(ridEquilibrium(p, 5.0, 0.001), p, 0.001, 1.0e-5).frequency[0]
+}
+
+function main() -> i32 {
+    let p: HvParams = hpSaloon(dtrCombustionSaloon(), false)
+    let cnt: i32 = 14000
+    let l = rdpGenerate(rdpClassGd(1), 0.03, 4.0, cnt, 0.05, 5)
+    println("parameter (0 mass, 1 front spring, 2 damper, 3 tire friction, 4 tire pressure, 5 drag area, 6 rolling resistance)")
+    println("normalised sensitivity of heave natural frequency and weighted rms comfort (class B, 80 km/h, correlated, +-5 percent):")
+    let mut sMass: f64 = 0.0
+    let mut sSpring: f64 = 0.0
+    let mut cDamp: f64 = 0.0
+    let mut fDamp: f64 = 0.0
+    for w in 0 to 7 {
+        let pp: HvParams = prfPerturb(p, w, 1.05)
+        let pm: HvParams = prfPerturb(p, w, 0.95)
+        let hf: f64 = sens(heave(pp), heave(pm))
+        let rp: RidRoad = ridRoadRun(pp, l, l, cnt, 0.05, 22.2222, 30.0, 0.001)
+        let rm: RidRoad = ridRoadRun(pm, l, l, cnt, 0.05, 22.2222, 30.0, 0.001)
+        let cf: f64 = sens(rp.wrmsSeat, rm.wrmsSeat)
+        println(w) println(hf) println(cf)
+        if w == 0 { sMass = hf }
+        if w == 1 { sSpring = hf }
+        if w == 2 {
+            cDamp = cf
+            fDamp = hf
+        }
+    }
+    # Closed form for the heave frequency: f ~ sqrt(K / m_s), so the mass sensitivity is -1/2 when the
+    # ride rate does not depend on the mass. The front spring carries part of K, in series with the tire.
+    println("heave frequency sensitivity to mass (closed form -0.5) and to the front spring rate:")
+    println(sMass) println(sSpring)
+    # The model gives about -0.62 against -0.5: the spring free length stays fixed, so the heavier car settles
+    # lower on a stiffer (progressive) tire and the ride rate rises with the load.
+    if sMass > -0.4 or sMass < -0.75 { println("FAIL heave frequency against mass") return 1 }
+    if sSpring < 0.05 or sSpring > 0.4 { println("FAIL heave frequency against front spring") return 2 }
+    if cDamp < 0.05 { println("FAIL comfort should worsen with damping") return 3 }
+    println("PASS rid_sensitivity")
+    return 0
+}

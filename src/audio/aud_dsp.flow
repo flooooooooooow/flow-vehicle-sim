@@ -1,0 +1,191 @@
+# @module audio.aud_dsp
+# Small DSP blocks used by the source, structure and listener models: variable fractional delay
+# line, two-pole resonator, one-pole low-pass, A-weighting filter.
+#
+# Fractional delay: 4-point Lagrange interpolation (Smith, Physical Audio Signal Processing).
+# Two-pole band-pass resonator: y[n] = g (x[n] - x[n-2]) + 2 r cos(w) y[n-1] - r^2 y[n-2] with pole
+# radius r = exp(-pi f / (Q fs)) and zeros at DC and Nyquist; g normalises the gain to one at the
+# resonance, where the phase is close to zero (Smith, Introduction to Digital Filters, the two-pole
+# resonator with the two-zero numerator).
+# A-weighting: the analogue transfer function of IEC 61672-1 (pole frequencies 20.6, 107.7, 737.9
+# and 12194 Hz), realised as six first-order sections by the bilinear transform and scaled to
+# unit gain at 1 kHz.
+
+import audio.aud_util { AUD_PI, aud_alloc, aud_alloc_i, aud_flush }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+# ---- variable delay line ------------------------------------------------------------------
+export struct AudDL {
+    buf: ptr<f64>,
+    mask: i32,
+    w: i32
+}
+
+# size must be a power of two.
+export function aud_dl_new(size: i32) -> ptr<AudDL> {
+    let d: ptr<AudDL> = calloc(1, sizeof<AudDL>()) as ptr<AudDL>
+    d[0] = AudDL { buf: aud_alloc(size), mask: size - 1, w: 0 }
+    return d
+}
+
+# Write one sample. The sample written at time n can be read with a delay of 3 or more samples
+# at time n + 3 (earlier for integer delays of 1 and 2, which the interpolator does not allow).
+@lifetime(callback)
+export function aud_dl_write(d: ptr<AudDL>, x: f64) -> void {
+    d.buf[d.w & d.mask] = x
+    d.w = d.w + 1
+}
+
+# Read the signal delayed by `delay` samples relative to the latest written sample (delay >= 3
+# counts the latest written sample as delay 1). The delay is clamped to [3, size - 4].
+@lifetime(callback)
+export function aud_dl_read(d: ptr<AudDL>, delay: f64) -> f64 {
+    let mut dl: f64 = delay
+    if dl < 3.0 {
+        dl = 3.0
+    }
+    let mx: f64 = (d.mask - 4) as f64
+    if dl > mx {
+        dl = mx
+    }
+    let di: i32 = dl as i32
+    let g: f64 = dl - (di as f64)
+    # position of x[k], the sample just older than the read point: k = w - 1 - di
+    let k: i32 = d.w - 1 - di
+    let f: f64 = 1.0 - g
+    let h0: f64 = 0.0 - f * (f - 1.0) * (f - 2.0) / 6.0
+    let h1: f64 = (f + 1.0) * (f - 1.0) * (f - 2.0) / 2.0
+    let h2: f64 = 0.0 - (f + 1.0) * f * (f - 2.0) / 2.0
+    let h3: f64 = (f + 1.0) * f * (f - 1.0) / 6.0
+    let m: i32 = d.mask
+    return h0 * d.buf[(k - 1) & m] + h1 * d.buf[k & m] + h2 * d.buf[(k + 1) & m] + h3 * d.buf[(k + 2) & m]
+}
+
+# ---- resonator bank --------------------------------------------------------------------------
+# A bank of n two-pole resonators held in flat arrays: coef (g, a1, a2 per mode) and state (y1,
+# y2 per mode).
+export struct AudBank {
+    n: i32,
+    coef: ptr<f64>,
+    st: ptr<f64>
+}
+
+export function aud_bank_new(n: i32) -> ptr<AudBank> {
+    let b: ptr<AudBank> = calloc(1, sizeof<AudBank>()) as ptr<AudBank>
+    b[0] = AudBank { n: n, coef: aud_alloc(3 * n), st: aud_alloc(4 * n) }
+    return b
+}
+
+export function aud_bank_set(b: ptr<AudBank>, i: i32, f: f64, q: f64, fs: f64) -> void {
+    let r: f64 = exp(0.0 - AUD_PI * f / (q * fs))
+    let w: f64 = 2.0 * AUD_PI * f / fs
+    let a1: f64 = 2.0 * r * cos(w)
+    let a2: f64 = 0.0 - r * r
+    # gain of (1 - e^-2jw) / (1 - a1 e^-jw - a2 e^-2jw) at w: normalise to 1
+    let cr: f64 = 1.0 - a1 * cos(w) - a2 * cos(2.0 * w)
+    let ci: f64 = a1 * sin(w) + a2 * sin(2.0 * w)
+    let nr: f64 = 1.0 - cos(2.0 * w)
+    let ni: f64 = sin(2.0 * w)
+    b.coef[3 * i] = sqrt(cr * cr + ci * ci) / sqrt(nr * nr + ni * ni)
+    b.coef[3 * i + 1] = a1
+    b.coef[3 * i + 2] = a2
+}
+
+# Output of mode i for input x, scaled by weight.
+@lifetime(callback)
+export function aud_bank_tick(b: ptr<AudBank>, i: i32, x: f64) -> f64 {
+    let o: i32 = 4 * i
+    let y: f64 = aud_flush(b.coef[3 * i] * (x - b.st[o + 3]) + b.coef[3 * i + 1] * b.st[o] + b.coef[3 * i + 2] * b.st[o + 1])
+    b.st[o + 1] = b.st[o]
+    b.st[o] = y
+    b.st[o + 3] = b.st[o + 2]
+    b.st[o + 2] = x
+    return y
+}
+
+# ---- one-pole low-pass -------------------------------------------------------------------------
+# State held in a ptr<f64> slot. a is the smoothing coefficient: y += a (x - y).
+@lifetime(callback)
+export function aud_lp_tick(st: ptr<f64>, a: f64, x: f64) -> f64 {
+    let y: f64 = st[0] + a * (x - st[0])
+    st[0] = y
+    return y
+}
+
+export function aud_lp_coef(fc: f64, fs: f64) -> f64 {
+    return 1.0 - exp(0.0 - 2.0 * AUD_PI * fc / fs)
+}
+
+# ---- A-weighting ---------------------------------------------------------------------------
+# Six first-order sections (four high-pass, two low-pass): coef rows (b0, b1, a1) and states
+# x1, y1; plus the overall gain.
+export struct AudAW {
+    coef: ptr<f64>,
+    st: ptr<f64>,
+    gain: f64
+}
+
+function aw_highpass(fc: f64, fs: f64, c: ptr<f64>) -> void {
+    # s / (s + w) with the bilinear transform s = k (1 - z^-1) / (1 + z^-1), k = 2 fs, pre-warped
+    # at fc.
+    let w: f64 = 2.0 * AUD_PI * fc
+    let k: f64 = 2.0 * fs
+    c[0] = k / (k + w)
+    c[1] = 0.0 - k / (k + w)
+    c[2] = (w - k) / (k + w)
+}
+
+function aw_lowpass(fc: f64, fs: f64, c: ptr<f64>) -> void {
+    let w: f64 = 2.0 * AUD_PI * fc
+    let k: f64 = 2.0 * fs
+    c[0] = w / (k + w)
+    c[1] = w / (k + w)
+    c[2] = (w - k) / (k + w)
+}
+
+export function aud_aw_new(fs: f64) -> ptr<AudAW> {
+    let a: ptr<AudAW> = calloc(1, sizeof<AudAW>()) as ptr<AudAW>
+    a[0] = AudAW { coef: aud_alloc(18), st: aud_alloc(12), gain: 1.0 }
+    aw_highpass(20.598997, fs, a.coef)
+    aw_highpass(20.598997, fs, a.coef + 3)
+    aw_highpass(107.65265, fs, a.coef + 6)
+    aw_highpass(737.86223, fs, a.coef + 9)
+    aw_lowpass(12194.217, fs, a.coef + 12)
+    aw_lowpass(12194.217, fs, a.coef + 15)
+    a.gain = 1.0
+    let g: f64 = aud_aw_mag(a, 1000.0, fs)
+    a.gain = 1.0 / g
+    return a
+}
+
+# Magnitude of the weighting filter at f, from the section coefficients.
+export function aud_aw_mag(a: ptr<AudAW>, f: f64, fs: f64) -> f64 {
+    let w: f64 = 2.0 * AUD_PI * f / fs
+    let mut m: f64 = 1.0
+    for s in 0 to 6 {
+        let b0: f64 = a.coef[3 * s]
+        let b1: f64 = a.coef[3 * s + 1]
+        let a1: f64 = a.coef[3 * s + 2]
+        let nr: f64 = b0 + b1 * cos(w)
+        let ni: f64 = 0.0 - b1 * sin(w)
+        let dr: f64 = 1.0 + a1 * cos(w)
+        let di: f64 = 0.0 - a1 * sin(w)
+        m = m * sqrt((nr * nr + ni * ni) / (dr * dr + di * di))
+    }
+    return m * a.gain
+}
+
+export function aud_aw_tick(a: ptr<AudAW>, x: f64) -> f64 {
+    let mut y: f64 = x
+    for s in 0 to 6 {
+        let o: ptr<f64> = a.coef + 3 * s
+        let v: f64 = o[0] * y + o[1] * a.st[2 * s] - o[2] * a.st[2 * s + 1]
+        a.st[2 * s] = y
+        a.st[2 * s + 1] = v
+        y = v
+    }
+    return y * a.gain
+}

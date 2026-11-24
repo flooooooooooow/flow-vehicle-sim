@@ -1,0 +1,52 @@
+# Drive-by with Doppler: the inline four in 4th gear at a constant 20 m/s (72 km/h) and half
+# throttle passes a roadside listener 7.5 m from the line of travel, from 80 m before to 80 m
+# after. The listener model supplies the delay, the Doppler shift, 1/r, air absorption, a ground
+# reflection and the stereo pan. Engine speed follows from the road speed, the wheel radius and the
+# gear ratio of the preset car. Writes examples/audio/out/audio_driveby.wav (stereo, 22.05 kHz).
+# No audio device is opened.
+# Usage (from the repository root): flow run examples/audio/audio_driveby.flow
+import vehicle.vehicle { VehicleParams }
+import vehicle.presets { combustionCar }
+import vehicle.driveline { gearRatio }
+import audio.aud_util { aud_alloc, aud_clock }
+import audio.aud_render { AudState, AudParams, aud_render_block }
+import audio.aud_harness { aud_load_state, aud_new_params, aud_write_clip, aud_laeq2 }
+import audio.aud_spec { AUD_ENG_I4 }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    let car: VehicleParams = combustionCar()
+    let v: f64 = 20.0
+    let ratio: f64 = gearRatio(car.drive, 4)
+    let rpm: f64 = v / car.tire.radius * ratio * 9.549296585513721
+    let st: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    st.lis.ground = 1
+    let p: ptr<AudParams> = aud_new_params()
+    p.rpm = rpm
+    p.throttle = 0.5
+    p.speed = v
+    p.box_ratio = ratio / car.drive.finalDrive
+    p.veh_x = 0.0 - 80.0
+    p.veh_vx = v
+    p.lis_x = 0.0
+    p.lis_y = 7.5
+    p.lis_z = 1.2
+    p.lis_yaw = -1.5707963
+    let nb: i32 = 800
+    let ol: ptr<f64> = aud_alloc(nb * 441)
+    let or_: ptr<f64> = aud_alloc(nb * 441)
+    let t0: f64 = aud_clock()
+    for b in 0 to nb {
+        # the renderer integrates the vehicle position from the block-start values
+        p.veh_x = 0.0 - 80.0 + v * ((b as f64) * 441.0 / 44100.0)
+        aud_render_block(st, p, 441, ol + b * 441, or_ + b * 441)
+    }
+    let el: f64 = aud_clock() - t0
+    printf("drive-by: engine %.0f rpm, 8.0 s of audio in %.3f s\n", rpm, el)
+    printf("closest-approach window LAeq (3.6 to 4.4 s) %.1f dB\n", aud_laeq2(ol, or_, 158760, 194040, 44100.0))
+    aud_write_clip("examples/audio/out/audio_driveby.wav", ol, or_, nb * 441, true)
+    return 0
+}

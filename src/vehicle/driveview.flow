@@ -1,0 +1,184 @@
+# @module vehicle.driveview
+# Window side of the drivable example: reads the keyboard, picks the camera, draws the scene, the
+# HUD and the overlay, and paces the frames. `driveRun` serves the live window and the scripted
+# replay. The two differ in where the key mask and the step count come from.
+
+import "stdlib/gfx.flow"
+import "stdlib/text.flow"
+import "stdlib/render3d.flow"
+import vehicle.vmath { Vec3d, vec, vadd, vscale, qrotate, vdot, absd, maxd }
+import vehicle.terrain { terrainHeight }
+import vehicle.vehicle { VehicleState, getWheelDiag, forwardSpeed }
+import vehicle.steering { SteerAngles, ackermannAngles }
+import vehicle.driveline { drivelineRpm }
+import vehicle.view { ChaseCamera, HudData, chaseInit, chaseStep, viewSetup, viewScene }
+import vehicle.driveinput { DKEY_COUNT, driveKeyCode, maskForKey }
+import vehicle.drivesession { DriveSession, DRIVE_DT, sessionNew, sessionFrame, wheelbase, replaySteps }
+import vehicle.drivescript { SCRIPT_FRAMES, scriptMask }
+
+export const DRIVE_W: i32 = 480
+export const DRIVE_H: i32 = 360
+const TARGET_FPS: i32 = 30
+# Largest number of steps owed to one frame. A slower machine runs the model slower than real time
+# instead of spending longer on each frame.
+const MAX_LIVE_STEPS: i32 = 40
+
+# The key mask from the keyboard, one poll per frame.
+export function liveMask(g: Gfx) -> i32 {
+    let mut m: i32 = 0
+    for i in 0 to DKEY_COUNT {
+        let code: i32 = driveKeyCode(i)
+        if gfx_key_down(g, code) {
+            m = m | maskForKey(code)
+        }
+    }
+    return m
+}
+
+export function cameraName(mode: i32) -> string {
+    if mode == 1 {
+        return "HOOD"
+    }
+    if mode == 2 {
+        return "ORBIT"
+    }
+    return "CHASE"
+}
+
+# The camera for the current mode. `chase` is the smoothed chase state, which is advanced every
+# frame so that switching back to it does not jump.
+function cameraFor(mode: i32, chase: ChaseCamera, ss: DriveSession) -> ChaseCamera {
+    let s: VehicleState = ss.state
+    if mode == 1 {
+        let q = s.orientation
+        let eye: Vec3d = vadd(s.position, qrotate(q, vec(0.55, 0.80, 0.0)))
+        let f: Vec3d = qrotate(q, vec(1.0, 0.0, 0.0))
+        let look: Vec3d = vec(eye.x + f.x * 20.0, eye.y + f.y * 20.0 - 1.2, eye.z + f.z * 20.0)
+        return ChaseCamera { eye: eye, look: look, yaw: chase.yaw }
+    }
+    if mode == 2 {
+        let a: f64 = 0.35 * ss.time
+        let ex: f64 = s.position.x + 10.0 * cos(a)
+        let ez: f64 = s.position.z + 10.0 * sin(a)
+        let ey: f64 = maxd(s.position.y + 3.5, terrainHeight(ss.terrain, ex, ez) + 1.0)
+        return ChaseCamera { eye: vec(ex, ey, ez), look: vec(s.position.x, s.position.y + 0.5, s.position.z), yaw: chase.yaw }
+    }
+    return chase
+}
+
+function hudFor(ss: DriveSession) -> HudData {
+    let s: VehicleState = ss.state
+    let mut label: string = "ICE DRIVE"
+    if ss.electric {
+        label = "EV DRIVE"
+    }
+    let right: Vec3d = qrotate(s.orientation, vec(0.0, 0.0, 1.0))
+    return HudData {
+        speedKmh: absd(forwardSpeed(s)) * 3.6, rpm: drivelineRpm(ss.car.drive, s.drive), gear: s.drive.gear, electric: ss.electric,
+        powerKw: ss.diag.drive.batteryTerminalPower / 1000.0, soc: s.drive.battery.stateOfCharge,
+        load0: getWheelDiag(ss.diag, 0).normal, load1: getWheelDiag(ss.diag, 1).normal,
+        load2: getWheelDiag(ss.diag, 2).normal, load3: getWheelDiag(ss.diag, 3).normal,
+        throttle: ss.inputs.throttle, brake: ss.inputs.brake, time: ss.lap.time, label: label,
+        gLabel: "LAT G", gValue: absd(vdot(s.acceleration, right)) / 9.80665,
+        extraLabel: "STEER DEG", extraValue: s.steer * 57.29577951308232
+    }
+}
+
+function strip(g: Gfx, y: i32, h: i32, w: i32) -> void {
+    gfx_fill_rect(g, 0, y, w, h, 14, 17, 24)
+}
+
+# Lap line, camera and assist state, the controls legend and the reset hint.
+function drawOverlay(g: Gfx, w: i32, h: i32, ss: DriveSession) -> void {
+    strip(g, 20, 12, w)
+    let mut x: i32 = 6
+    x = x + gfx_draw_text(g, x, 23, "LAP ", 1, 150, 155, 170)
+    x = x + gfx_draw_int(g, x, 23, ss.lap.laps + 1, 1, 235, 235, 242)
+    x = x + gfx_draw_text(g, x, 23, "  LAST ", 1, 150, 155, 170)
+    if ss.lap.last > 0.0 {
+        x = x + gfx_draw_fixed(g, x, 23, ss.lap.last, 1, 1, 235, 235, 242)
+    } else {
+        x = x + gfx_draw_text(g, x, 23, "--", 1, 235, 235, 242)
+    }
+    x = x + gfx_draw_text(g, x, 23, "  BEST ", 1, 150, 155, 170)
+    if ss.lap.best > 0.0 {
+        gfx_draw_fixed(g, x, 23, ss.lap.best, 1, 1, 235, 235, 242)
+    } else {
+        gfx_draw_text(g, x, 23, "--", 1, 235, 235, 242)
+    }
+    let mut assist: string = "ABS TC OFF"
+    if ss.assist {
+        assist = "ABS TC ON"
+    }
+    gfx_draw_text_right(g, w - 6, 23, assist, 1, 120, 235, 150)
+    gfx_draw_text_right(g, w - 90, 23, cameraName(ss.camMode), 1, 150, 155, 170)
+    strip(g, h - 70, 12, w)
+    gfx_draw_text(g, 4, h - 67, "W/S THR BRK  A/D STEER  R RESET  C CAMERA  E EV/ICE  TAB ABS+TC  ESC QUIT", 1, 150, 155, 170)
+    if ss.lost {
+        gfx_fill_rect(g, 0, h / 2 - 34, w, 34, 60, 14, 14)
+        gfx_draw_text_centered(g, w / 2, h / 2 - 30, "OFF COURSE OR UPSIDE DOWN", 1, 255, 230, 200)
+        gfx_draw_text_centered(g, w / 2, h / 2 - 18, "PRESS R TO RESET", 2, 255, 255, 255)
+    }
+}
+
+function renderFrame(g: Gfx, ss: DriveSession, chase: ChaseCamera) -> void {
+    let ack: SteerAngles = ackermannAngles(wheelbase(ss.car), ss.car.frontTrack, ss.state.steer)
+    let cam: ChaseCamera = cameraFor(ss.camMode, chase, ss)
+    viewScene(g, DRIVE_W, DRIVE_H, cam, ss.state, ss.car, ss.terrain, ss.path, ss.near, ack.left, ack.right, hudFor(ss))
+    drawOverlay(g, DRIVE_W, DRIVE_H, ss)
+    gfx_present(g)
+}
+
+# Run the session and return the number of frames drawn. live is true for the window: the keys come
+# from the keyboard and the step count follows the wall clock, at most MAX_LIVE_STEPS per frame.
+# Otherwise the keys come from the replay table and frame n advances replaySteps(n) steps. The
+# step is DRIVE_DT in both cases.
+export function driveRun(g: Gfx, live: bool, maxFrames: i32) -> i32 {
+    let mut ss: DriveSession = sessionNew(true)
+    let mut chase: ChaseCamera = chaseInit(ss.state)
+    let mut frame: i32 = 0
+    let mut lastMs: f64 = gfx_time_ms(g)
+    let mut owed: f64 = 0.0
+    while frame < maxFrames {
+        if !gfx_frame_pump(g) {
+            break
+        }
+        let mut mask: i32 = 0
+        let mut steps: i32 = 0
+        if live {
+            mask = liveMask(g)
+            let now: f64 = gfx_time_ms(g)
+            owed = owed + (now - lastMs) / (DRIVE_DT * 1000.0)
+            lastMs = now
+            steps = owed as i32
+            if steps > MAX_LIVE_STEPS {
+                steps = MAX_LIVE_STEPS
+                owed = 0.0
+            } else {
+                owed = owed - (steps as f64)
+            }
+        } else {
+            if frame >= SCRIPT_FRAMES {
+                break
+            }
+            mask = scriptMask(frame)
+            steps = replaySteps(frame)
+        }
+        ss = sessionFrame(ss, mask, steps)
+        chase = chaseStep(chase, ss.state, ss.terrain, 8.0, 2.8, 0.2)
+        renderFrame(g, ss, chase)
+        if live {
+            gfx_wait_frame(g, TARGET_FPS)
+        }
+        frame = frame + 1
+    }
+    return frame
+}
+
+export function driveOpen(title: string) -> Gfx {
+    return gfx_open(DRIVE_W, DRIVE_H, title)
+}
+
+export function driveSetup() -> bool {
+    return viewSetup(DRIVE_W, DRIVE_H)
+}

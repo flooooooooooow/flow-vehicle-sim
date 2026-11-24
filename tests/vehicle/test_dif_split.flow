@@ -1,0 +1,118 @@
+import vehicle.diffs { DifParams, DifOut, difOpen, difLimitedSlip, difTorsen, difWithKind, difSplit, difLoss, difLockingTorque, difAbs, difCoupling }
+
+function rel(a: f64, b: f64) -> f64 {
+    return difAbs(a - b) / difAbs(b)
+}
+
+function main() -> i32 {
+    let tc: f64 = 800.0
+    # 1. Open: equal split at any speed difference, power balance equals the (1 - eta) loss when
+    # tin = tc / eta is supplied.
+    let o: DifOut = difSplit(difOpen(), tc, 120.0, 80.0)
+    println("open t1, t2:")
+    println(o.t1)
+    println(o.t2)
+    if difAbs(o.t1 - 400.0) > 1.0e-9 or difAbs(o.t2 - 400.0) > 1.0e-9 {
+        println("FAIL open split")
+        return 1
+    }
+    # 2. Torque conservation for every kind and several speed differences, and power balance:
+    # loss >= 0 and equal to the slip dissipation Tl d / 2 for the LSD.
+    let kinds: array<i32, 4> = [0, 1, 2, 3]
+    let mut worstSum: f64 = 0.0
+    let mut minLoss: f64 = 1.0e9
+    for k in 0 to 4 {
+        let p: DifParams = difWithKind(difLimitedSlip(), kinds[k])
+        for j in 0 to 7 {
+            let d: f64 = -30.0 + 10.0 * (j as f64)
+            let w1: f64 = 100.0 + 0.5 * d
+            let w2: f64 = 100.0 - 0.5 * d
+            let r: DifOut = difSplit(p, tc, w1, w2)
+            let s: f64 = difAbs(r.t1 + r.t2 - tc)
+            if s > worstSum {
+                worstSum = s
+            }
+            let loss: f64 = difLoss(tc, r, w1, w2)
+            if loss < minLoss {
+                minLoss = loss
+            }
+        }
+    }
+    println("worst |t1 + t2 - tc| (N m) x1e9, min loss (W):")
+    println(worstSum * 1.0e9)
+    println(minLoss)
+    if worstSum > 1.0e-9 or minLoss < -1.0e-9 {
+        println("FAIL torque conservation or negative loss")
+        return 2
+    }
+    # 3. LSD locking torque against the ramp formula at large speed difference.
+    # K = n mu rm / (2 rp tan a). Power: n=6, mu=0.12, rm=0.06, rp=0.05, a=45 deg -> K = 0.432.
+    let lsd: DifParams = difLimitedSlip()
+    let r1: DifOut = difSplit(lsd, tc, 130.0, 70.0)
+    let tlMeasured: f64 = r1.t2 - r1.t1
+    let k: f64 = 6.0 * 0.12 * 0.06 / (2.0 * 0.05 * tan(0.7854))
+    let tlExpected: f64 = 60.0 + k * tc
+    println("LSD power locking torque measured, formula:")
+    println(tlMeasured)
+    println(tlExpected)
+    if rel(tlMeasured, tlExpected) > 1.0e-6 {
+        println("FAIL LSD power locking torque")
+        return 3
+    }
+    # Coast: steeper ramp (70 deg) gives a smaller locking torque, and the formula holds.
+    let r2: DifOut = difSplit(lsd, -tc, 130.0, 70.0)
+    let kc: f64 = 6.0 * 0.12 * 0.06 / (2.0 * 0.05 * tan(1.2217))
+    let tlCoast: f64 = 60.0 + kc * tc
+    println("LSD coast locking torque measured, formula:")
+    println(r2.t2 - r2.t1)
+    println(tlCoast)
+    # on coast the slower output is output 2 and still gains torque: t2 - t1 = +Tl with tc < 0 is
+    # the same sign convention, the bias opposes the speed difference.
+    if rel(r2.t2 - r2.t1, tlCoast) > 1.0e-6 or tlCoast > tlExpected {
+        println("FAIL LSD coast locking torque")
+        return 4
+    }
+    # Preload acts at zero input torque.
+    let r3: DifOut = difSplit(lsd, 0.0, 130.0, 70.0)
+    if difAbs((r3.t2 - r3.t1) - 60.0) > 1.0e-9 {
+        println("FAIL LSD preload")
+        return 5
+    }
+    # 4. Torsen bias ratio at the boundary: slow side torque over fast side torque = TBR.
+    let ts: DifParams = difTorsen()
+    let r4: DifOut = difSplit(ts, tc, 130.0, 70.0)
+    let ratio: f64 = r4.t2 / r4.t1
+    println("Torsen torque ratio at large speed difference (TBR 3):")
+    println(ratio)
+    if rel(ratio, 3.0) > 1.0e-6 {
+        println("FAIL Torsen TBR")
+        return 6
+    }
+    # Torsen is open at zero speed difference.
+    let r5: DifOut = difSplit(ts, tc, 100.0, 100.0)
+    if difAbs(r5.t1 - r5.t2) > 1.0e-9 {
+        println("FAIL Torsen at zero slip")
+        return 7
+    }
+    # 5. Locked: torque restoring term equals lockDamping d, drives the speeds together.
+    let lk: DifParams = difWithKind(difLimitedSlip(), 3)
+    let r6: DifOut = difSplit(lk, tc, 101.0, 99.0)
+    if difAbs((r6.t2 - r6.t1) - 300.0 * 2.0) > 1.0e-9 {
+        println("FAIL locked restoring torque")
+        return 8
+    }
+    # 6. Symmetry: swapping the outputs swaps the torques.
+    let a: DifOut = difSplit(lsd, tc, 110.0, 90.0)
+    let b: DifOut = difSplit(lsd, tc, 90.0, 110.0)
+    if difAbs(a.t1 - b.t2) > 1.0e-9 or difAbs(a.t2 - b.t1) > 1.0e-9 {
+        println("FAIL symmetry")
+        return 9
+    }
+    # 7. Centre coupling is odd in the speed difference.
+    if difAbs(difCoupling(200.0, 1.0, 5.0, 3.0) + difCoupling(200.0, 1.0, 5.0, -3.0)) > 1.0e-12 {
+        println("FAIL coupling oddness")
+        return 10
+    }
+    println("PASS dif split")
+    return 0
+}

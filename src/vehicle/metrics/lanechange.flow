@@ -1,0 +1,284 @@
+# @module vehicle.metrics.lanechange
+# ISO 3888-1 double lane change on vehicle.hifi with a preview path-following driver.
+#
+# Course (ISO 3888-1:2018 as used here), x along the course, z to the right in the world frame, so
+# the offset lane lies to the left (negative z). B is the vehicle width.
+#   section 1  x in [0, 15]     lane width 1.1 B + 0.25, centre z = 0
+#   section 2  x in [15, 45]    transition, no cones
+#   section 3  x in [45, 70]    lane width 1.2 B + 0.25, centre z = -3.5 (offset of the lane centres)
+#   section 4  x in [70, 95]    transition, no cones
+#   section 5  x in [95, 110]   lane width 1.3 B + 0.25, centre z = 0
+# The standard also allows 3 m for the last lane. Here 1.3 B + 0.25 is used, which is 2.59 m for
+# B = 1.8 m. Cones mark the lane edges in sections 1, 3 and 5. A run fails when any corner of the
+# car footprint (4.5 m long, 1.8 m wide, 2.1 m ahead of and 2.4 m behind the centre of mass,
+# assumptions) lies outside the lane while its x is inside section 1, 3 or 5. The lane edges are
+# treated as continuous lines, which is stricter than discrete cones.
+#
+# Driver. A two-point structure after Salvucci and Gray, A two-point visual control model of
+# steering, Perception 33(10), 2004, with the neuromuscular lag and rate limit of MacAdam,
+# Application of an optimal preview control for simulation of closed-loop automobile driving,
+# IEEE Trans. SMC 11(6), 1981. The near point is the car itself and the far point is the lane
+# centre line a preview time ahead:
+#   delta = (L + K V^2) kappa(x + V Tp)                       far point: path curvature ahead
+#         + kh (psi_path(x) - psi)                    near point: heading error
+#         + atan(k e / (V + 1))                       near point: lateral error e (Stanley form,
+#                                                      Hoffmann et al., ACC 2007)
+# followed by a first-order lag tau_n and a steering wheel rate limit. The path is dlcRef. The driver parameters are fixed for all speeds and were chosen once
+# on a 60 km/h run, so the maximum passable speed depends on them as much as on the car.
+# Names carry a dlc prefix.
+
+import vehicle.vmath { absd, maxd, mind, clampd }
+import vehicle.numeric { nmAlloc, nmFree }
+import vehicle.hifi { HvParams, HvState, HvInput, HvResult, hvStep }
+import vehicle.hifipreset { hpAtSpeed }
+import vehicle.roadsurface { RoadSurface }
+import vehicle.metrics.transient { TrnBike, trnBike, trnBikeUndersteer }
+import vehicle.metrics.rig { rgInput, rgSpeedStep, rgSpeed, rgHeading, rgWheelFromRoad, RgSpeed, RgPedals }
+
+export struct DlcCourse {
+    width: f64,
+    offset: f64,
+    w1: f64,
+    w3: f64,
+    w5: f64,
+    front: f64,
+    rear: f64
+}
+
+export function dlcCourse(vehicleWidth: f64) -> DlcCourse {
+    return DlcCourse {
+        width: vehicleWidth, offset: 3.5, w1: 1.1 * vehicleWidth + 0.25, w3: 1.2 * vehicleWidth + 0.25,
+        w5: 1.3 * vehicleWidth + 0.25, front: 2.1, rear: 2.4
+    }
+}
+
+# Centre line of the course at x (the lane centres, used for the cone test).
+export function dlcCentre(c: DlcCourse, x: f64) -> f64 {
+    if x <= 15.0 {
+        return 0.0
+    }
+    if x <= 45.0 {
+        return -c.offset * 0.5 * (1.0 - cos(3.141592653589793 * (x - 15.0) / 30.0))
+    }
+    if x <= 70.0 {
+        return -c.offset
+    }
+    if x <= 95.0 {
+        return -c.offset * 0.5 * (1.0 + cos(3.141592653589793 * (x - 70.0) / 25.0))
+    }
+    return 0.0
+}
+
+# Reference path of the driver for the centre of mass. The car cannot start to leave a lane until
+# its rear corner has left the section, nor finish before its front corner enters the next, so the
+# shifts run from x = 15 + rear to 45 - front and from 70 + rear to 95 - front (the cosine
+# transition of the lane centres would need a lateral acceleration the car cannot give).
+export function dlcRef(c: DlcCourse, x: f64) -> f64 {
+    let a0: f64 = 15.0 + c.rear
+    let a1: f64 = 45.0 - c.front
+    let b0: f64 = 70.0 + c.rear
+    let b1: f64 = 95.0 - c.front
+    if x <= a0 {
+        return 0.0
+    }
+    if x <= a1 {
+        return -c.offset * 0.5 * (1.0 - cos(3.141592653589793 * (x - a0) / (a1 - a0)))
+    }
+    if x <= b0 {
+        return -c.offset
+    }
+    if x <= b1 {
+        return -c.offset * 0.5 * (1.0 + cos(3.141592653589793 * (x - b0) / (b1 - b0)))
+    }
+    return 0.0
+}
+
+# Lane half width at x, or -1 where there are no cones.
+export function dlcHalfWidth(c: DlcCourse, x: f64) -> f64 {
+    if x >= 0.0 and x <= 15.0 {
+        return 0.5 * c.w1
+    }
+    if x >= 45.0 and x <= 70.0 {
+        return 0.5 * c.w3
+    }
+    if x >= 95.0 and x <= 110.0 {
+        return 0.5 * c.w5
+    }
+    return -1.0
+}
+
+# Path heading (left positive) and curvature (left positive) by central differences.
+export function dlcPathHeading(c: DlcCourse, x: f64) -> f64 {
+    return atan2(-(dlcRef(c, x + 0.25) - dlcRef(c, x - 0.25)), 0.5)
+}
+
+export function dlcCurvature(c: DlcCourse, x: f64) -> f64 {
+    return (dlcPathHeading(c, x + 0.5) - dlcPathHeading(c, x - 0.5)) / 1.0
+}
+
+# Largest excursion beyond the lane edge (m, positive means a cone is hit) of the four corners.
+export function dlcExcursion(c: DlcCourse, x: f64, z: f64, heading: f64) -> f64 {
+    let fx: f64 = cos(heading)
+    let fz: f64 = -sin(heading)
+    let rx: f64 = sin(heading)
+    let rz: f64 = cos(heading)
+    let mut worst: f64 = -10.0
+    for i in 0 to 4 {
+        let a: f64 = if i < 2 { c.front } else { -c.rear }
+        let s: f64 = if i % 2 == 0 { -0.5 * c.width } else { 0.5 * c.width }
+        let cx: f64 = x + a * fx + s * rx
+        let cz: f64 = z + a * fz + s * rz
+        let hw: f64 = dlcHalfWidth(c, cx)
+        if hw > 0.0 {
+            let e: f64 = absd(cz - dlcCentre(c, cx)) - hw
+            if e > worst {
+                worst = e
+            }
+        }
+    }
+    return worst
+}
+
+export struct DlcDriver {
+    preview: f64,
+    lag: f64,
+    rateLimit: f64,
+    gain: f64,
+    headingGain: f64
+}
+
+export function dlcDriverDefault() -> DlcDriver {
+    return DlcDriver { preview: 0.25, lag: 0.12, rateLimit: 10.0, gain: 0.15, headingGain: 0.9 }
+}
+
+export struct DlcRun {
+    speed: f64,
+    passed: bool,
+    worstExcursion: f64,
+    maxLateralError: f64,
+    maxAy: f64,
+    maxYawRate: f64,
+    maxSteerWheel: f64,
+    maxSideslip: f64,
+    exitSpeed: f64,
+    completed: bool
+}
+
+# Run the course at the given speed (m/s). The car starts 60 m before the course at the speed, in
+# the gear given. A run stops when the heading passes 1.2 rad, because the tire model assumes
+# forward rolling (vehicle.tiremodel, vx >= 0), and it is then a fail. The speed controller holds the speed through the whole run. data, when not null,
+# receives x, z, heading, steering wheel, ay, speed and the lane centre and half width, 8 columns
+# per sample at 100 Hz, up to maxRows rows; the row count is returned in count[0] when count is not null.
+export function dlcRun(p: HvParams, road: RoadSurface, speed: f64, gear: i32, drv: DlcDriver, dt: f64, data: ptr<f64>, maxRows: i32, count: ptr<f64>) -> DlcRun {
+    let course: DlcCourse = dlcCourse(1.8)
+    let mut s: HvState = hpAtSpeed(p, -60.0, 0.0, 0.0, speed, gear, 20.0)
+    let mut ctl: RgSpeed = RgSpeed { integral: 0.0 }
+    let mut u: HvInput = rgInput()
+    u.absOn = 1
+    let wb: f64 = p.wheelbase
+    let kus: f64 = trnBikeUndersteer(trnBike(p, speed))
+    let mut th: f64 = 0.0
+    let mut worst: f64 = -10.0
+    let mut maxErr: f64 = 0.0
+    let mut maxAy: f64 = 0.0
+    let mut maxR: f64 = 0.0
+    let mut maxTh: f64 = 0.0
+    let mut maxB: f64 = 0.0
+    let mut rows: i32 = 0
+    let mut stride: i32 = (0.01 / dt) as i32
+    let mut step: i32 = 0
+    let nmax: i32 = ((60.0 + 110.0 + 30.0) / speed / dt) as i32 + 4000
+    let mut done: bool = false
+    while not done and step < nmax {
+        let x: f64 = s.position.x
+        let z: f64 = s.position.z
+        let psi: f64 = rgHeading(s)
+        let pd: RgPedals = rgSpeedStep(ctl, speed, rgSpeed(s), dt)
+        ctl = pd.ctl
+        u.throttle = pd.throttle
+        u.brake = pd.brake
+        let xf: f64 = x + speed * drv.preview
+        let kap: f64 = dlcCurvature(course, xf)
+        let ep: f64 = z - dlcRef(course, x)
+        let pe: f64 = dlcPathHeading(course, x) - psi
+        let delta: f64 = (wb + kus * speed * speed) * kap + drv.headingGain * pe + atan(drv.gain * ep / (speed + 1.0))
+        let cmd: f64 = rgWheelFromRoad(p, delta)
+        let rate: f64 = clampd((cmd - th) / drv.lag, -drv.rateLimit, drv.rateLimit)
+        th = th + rate * dt
+        u.steerWheel = th
+        u.steerWheelRate = rate
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        let ex: f64 = dlcExcursion(course, x, z, psi)
+        if ex > worst {
+            worst = ex
+        }
+        let cl: f64 = dlcCentre(course, x)
+        if x > 0.0 and x < 110.0 {
+            maxErr = maxd(maxErr, absd(z - cl))
+        }
+        let ay: f64 = absd(s.acceleration.z)
+        maxAy = maxd(maxAy, ay)
+        maxR = maxd(maxR, absd(s.angularVelocity.y))
+        maxTh = maxd(maxTh, absd(th))
+        maxB = maxd(maxB, absd(atan2(s.velocity.z, absd(s.velocity.x) + 1.0e-9) + psi))
+        if data != null and step % stride == 0 and rows < maxRows {
+            data[rows * 8] = x
+            data[rows * 8 + 1] = z
+            data[rows * 8 + 2] = psi
+            data[rows * 8 + 3] = th
+            data[rows * 8 + 4] = s.acceleration.z
+            data[rows * 8 + 5] = rgSpeed(s)
+            data[rows * 8 + 6] = cl
+            data[rows * 8 + 7] = dlcHalfWidth(course, x)
+            rows = rows + 1
+        }
+        s = r.state
+        step = step + 1
+        if s.position.x > 125.0 or absd(s.position.z) > 20.0 or absd(psi) > 1.2 {
+            done = true
+        }
+    }
+    if count != null {
+        count[0] = (rows as f64)
+    }
+    return DlcRun {
+        speed: speed, passed: worst <= 0.0 and s.position.x > 110.0, worstExcursion: worst, maxLateralError: maxErr,
+        maxAy: maxAy, maxYawRate: maxR, maxSteerWheel: maxTh, maxSideslip: maxB, exitSpeed: rgSpeed(s),
+        completed: s.position.x > 110.0
+    }
+}
+
+# Pass or fail for speeds from lo to hi in steps of step (km/h). Returns the highest speed of the
+# first contiguous run of passes starting at lo, then refines by bisection between that speed and
+# the next to within tol km/h. Returns 0 when even lo fails.
+export function dlcMaxSpeed(p: HvParams, road: RoadSurface, gear: i32, drv: DlcDriver, lo: f64, hi: f64, step: f64, tol: f64, dt: f64) -> f64 {
+    let mut v: f64 = lo
+    let mut lastPass: f64 = 0.0
+    let mut firstFail: f64 = hi + step
+    let mut found: bool = false
+    while v <= hi + 1.0e-9 and not found {
+        let r: DlcRun = dlcRun(p, road, v / 3.6, gear, drv, dt, null, 0, null)
+        if r.passed {
+            lastPass = v
+            v = v + step
+        } else {
+            firstFail = v
+            found = true
+        }
+    }
+    if lastPass <= 0.0 {
+        return 0.0
+    }
+    let mut a: f64 = lastPass
+    let mut b: f64 = firstFail
+    while b - a > tol and found {
+        let m: f64 = 0.5 * (a + b)
+        let r: DlcRun = dlcRun(p, road, m / 3.6, gear, drv, dt, null, 0, null)
+        if r.passed {
+            a = m
+        } else {
+            b = m
+        }
+    }
+    return a
+}

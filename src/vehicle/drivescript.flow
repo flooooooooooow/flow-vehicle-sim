@@ -1,0 +1,40 @@
+# @module vehicle.drivescript
+# Recorded key states for the scripted replay. The table lists (frame, mask) pairs: from that
+# frame on, the key mask holds until the next pair. Frames run at 30 per second. The replay feeds
+# the masks into the same `sessionFrame` that the live window feeds from the keyboard.
+#
+# The table was produced by tools/drive_script_gen.flow, a closed-loop driver that presses the
+# same keys a person would: it holds throttle and steering keys in six-frame decisions and
+# follows the track. It brakes hard from frame 230 to 269. Frame 300 presses R, frame 320 presses
+# E and frame 400 presses Tab. C is pressed at frames 120, 240 and 360, which gives the hood, orbit and chase cameras.
+
+
+
+export const SCRIPT_FRAMES: i32 = 480
+export const SCRIPT_EVENTS: i32 = 74
+
+# Key mask at a frame.
+export function scriptMask(frame: i32) -> i32 {
+    let ev: array<i32, 148> = [
+        0, 0, 12, 1, 42, 9, 48, 5, 54, 9, 60, 5,
+        66, 9, 72, 5, 78, 9, 84, 1, 90, 9, 96, 5,
+        102, 9, 108, 1, 114, 9, 120, 33, 121, 1, 126, 9,
+        138, 5, 144, 9, 150, 1, 156, 9, 162, 1, 168, 9,
+        180, 4, 186, 8, 192, 0, 198, 8, 210, 4, 216, 8,
+        222, 0, 228, 8, 230, 10, 240, 38, 241, 6, 246, 10,
+        252, 2, 258, 10, 264, 6, 270, 9, 276, 1, 282, 9,
+        288, 5, 294, 9, 300, 16, 301, 1, 320, 64, 321, 1,
+        336, 9, 342, 5, 348, 9, 354, 5, 360, 41, 361, 9,
+        366, 5, 372, 9, 378, 1, 384, 9, 390, 1, 396, 9,
+        400, 137, 401, 9, 408, 1, 414, 9, 420, 1, 426, 9,
+        432, 5, 438, 1, 444, 5, 450, 9, 456, 5, 462, 9,
+        468, 4, 474, 8
+    ]
+    let mut mask: i32 = 0
+    for i in 0 to SCRIPT_EVENTS {
+        if ev[2 * i] <= frame {
+            mask = ev[2 * i + 1]
+        }
+    }
+    return mask
+}

@@ -1,0 +1,411 @@
+# @module vehicle.view
+# Rendering helpers for the vehicle examples: terrain window, track markings,
+# trees, the car body and wheels, a chase camera and the heads-up display.
+# Uses stdlib/render3d.flow (software rasteriser). The simulation is f64 and the
+# renderer is f32, so positions are converted here.
+
+import "stdlib/gfx.flow"
+import "stdlib/text.flow"
+import "stdlib/render3d.flow"
+import vehicle.vmath { Vec3d, Quatd, vec, vadd, vsub, vscale, vnorm, vlen, qrotate, qaxis, qmul, clampd, mind, maxd }
+import vehicle.terrain { Terrain, terrainHeight, terrainRoad, terrainNormal }
+import vehicle.driver { Path }
+import vehicle.vehicle { VehicleParams, VehicleState, WheelDiag, cornerX, cornerZ, getCorner, forwardSpeed }
+import vehicle.suspension { CornerState }
+
+function w3(v: Vec3d) -> V3 {
+    return v3(v.x as f32, v.y as f32, v.z as f32)
+}
+
+function hash2(i: i32, j: i32) -> f64 {
+    let mut h: i32 = i * 374761393 + j * 668265263
+    h = (h ^ (h >> 13)) * 1274126177
+    h = h ^ (h >> 16)
+    let m: i32 = h & 65535
+    return (m as f64) / 65536.0
+}
+
+# ---- terrain -------------------------------------------------------------
+
+const WINDOW: i32 = 52
+
+function grassColor(x: f64, z: f64, h: f64) -> Vec3d {
+    let patch: f64 = 0.5
+    let tint: f64 = clampd((h - 2.0) / 12.0, 0.0, 1.0)
+    return vec(0.20 + 0.10 * patch + 0.10 * tint, 0.38 + 0.12 * patch - 0.04 * tint, 0.16 + 0.05 * patch)
+}
+
+function roadColor(x: f64, z: f64, m: f64) -> Vec3d {
+    let wear: f64 = 0.5
+    return vec(0.30 + 0.03 * wear, 0.30 + 0.03 * wear, 0.33 + 0.03 * wear)
+}
+
+function terrainVertexColor(t: Terrain, x: f64, z: f64) -> Vec3d {
+    let m: f64 = terrainRoad(t, x, z)
+    let h: f64 = terrainHeight(t, x, z)
+    let g: Vec3d = grassColor(x, z, h)
+    let r: Vec3d = roadColor(x, z, m)
+    let mut c: Vec3d = vadd(vscale(g, 1.0 - m), vscale(r, m))
+    # Kerb stripe where the mask crosses one half.
+    let edge: f64 = 1.0 - clampd(absLocal(m - 0.5) * 6.0, 0.0, 1.0)
+    if edge > 0.0 {
+        let stripe: f64 = 0.5 + 0.5 * sin(1.3 * (x + z))
+        let kerb: Vec3d = vadd(vscale(vec(0.85, 0.85, 0.85), stripe), vscale(vec(0.75, 0.12, 0.10), 1.0 - stripe))
+        c = vadd(vscale(c, 1.0 - 0.8 * edge), vscale(kerb, 0.8 * edge))
+    }
+    return c
+}
+
+function absLocal(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+# Append a terrain window of WINDOW x WINDOW one-metre cells centred near (cx, cz).
+export function viewTerrain(t: Terrain, cx: f64, cz: f64) -> void {
+    let n: i32 = WINDOW + 1
+    let x0: f64 = floor(cx) - (WINDOW as f64) / 2.0
+    let z0: f64 = floor(cz) - (WINDOW as f64) / 2.0
+    let base: i32 = r3d_mesh_verts()
+    for i in 0 to n {
+        for j in 0 to n {
+            let x: f64 = x0 + (i as f64)
+            let z: f64 = z0 + (j as f64)
+            let h: f64 = terrainHeight(t, x, z)
+            r3d_mesh_vertex(v3(x as f32, h as f32, z as f32), w3(terrainNormal(t, x, z)), w3(terrainVertexColor(t, x, z)))
+        }
+    }
+    for i in 0 to WINDOW {
+        for j in 0 to WINDOW {
+            let a: i32 = base + i * n + j
+            let b: i32 = a + 1
+            let c: i32 = a + n
+            let d: i32 = c + 1
+            # Counter-clockwise seen from above (+Y), x to the right, z toward the viewer.
+            r3d_mesh_tri(a, b, d)
+            r3d_mesh_tri(a, d, c)
+        }
+    }
+}
+
+# Dashed centre line, a quad per dash, near the car.
+export function viewCentreLine(t: Terrain, path: Path, near: i32) -> void {
+    let col: V3 = v3(0.85, 0.85, 0.80)
+    let up: V3 = v3(0.0, 1.0, 0.0)
+    for k in -12 to 40 {
+        let i: i32 = (near + k + path.count * 4) % path.count
+        let j: i32 = (i + 1) % path.count
+        if (i / 2) % 2 == 0 {
+            let dx: f64 = path.x[j] - path.x[i]
+            let dz: f64 = path.z[j] - path.z[i]
+            let len: f64 = sqrt(dx * dx + dz * dz)
+            let nx: f64 = -dz / len * 0.12
+            let nz: f64 = dx / len * 0.12
+            let hi: f64 = terrainHeight(t, path.x[i], path.z[i]) + 0.04
+            let hj: f64 = terrainHeight(t, path.x[j], path.z[j]) + 0.04
+            let a: V3 = v3((path.x[i] - nx) as f32, hi as f32, (path.z[i] - nz) as f32)
+            let b: V3 = v3((path.x[i] + nx) as f32, hi as f32, (path.z[i] + nz) as f32)
+            let c: V3 = v3((path.x[j] + nx) as f32, hj as f32, (path.z[j] + nz) as f32)
+            let d: V3 = v3((path.x[j] - nx) as f32, hj as f32, (path.z[j] - nz) as f32)
+            r3d_mesh_quad(a, b, c, d, col)
+            r3d_mesh_quad(d, c, b, a, col)
+        }
+    }
+}
+
+# Trees on a 14 m lattice with random offsets, skipping road and verge.
+export function viewTrees(t: Terrain, path: Path, cx: f64, cz: f64) -> void {
+    let step: f64 = 14.0
+    let gi0: i32 = floor((cx - 60.0) / step) as i32
+    let gj0: i32 = floor((cz - 60.0) / step) as i32
+    for i in gi0 to gi0 + 10 {
+        for j in gj0 to gj0 + 10 {
+            let r1: f64 = hash2(i, j)
+            if r1 > 0.45 {
+                let x: f64 = ((i as f64) + hash2(i + 7, j)) * step
+                let z: f64 = ((j as f64) + hash2(i, j + 11)) * step
+                let mut best: f64 = 1.0e30
+                for k in 0 to path.count {
+                    let ex: f64 = path.x[k] - x
+                    let ez: f64 = path.z[k] - z
+                    let d: f64 = ex * ex + ez * ez
+                    if d < best {
+                        best = d
+                    }
+                }
+                if best > 100.0 {
+                    let y: f64 = terrainHeight(t, x, z)
+                    let hgt: f64 = 3.0 + 3.0 * hash2(i + 3, j + 5)
+                    r3d_mesh_box(v3(x as f32, (y + 0.9) as f32, z as f32), v3(0.25, 0.9, 0.25), v3(0.30, 0.20, 0.12))
+                    r3d_mesh_box(v3(x as f32, (y + 1.8 + hgt * 0.5) as f32, z as f32), v3(1.2, (hgt * 0.5) as f32, 1.2), v3(0.10, 0.28 + 0.1 * r1 as f32, 0.12))
+                }
+            }
+        }
+    }
+}
+
+# ---- car -----------------------------------------------------------------
+
+function boxCorner(pos: Vec3d, q: Quatd, c: Vec3d, h: Vec3d, sx: f64, sy: f64, sz: f64) -> V3 {
+    return w3(vadd(pos, qrotate(q, vec(c.x + sx * h.x, c.y + sy * h.y, c.z + sz * h.z))))
+}
+
+# Oriented box: centre c and half sizes h in the frame (pos, q).
+function emitBox(pos: Vec3d, q: Quatd, c: Vec3d, h: Vec3d, col: V3) -> void {
+    let p000: V3 = boxCorner(pos, q, c, h, -1.0, -1.0, -1.0)
+    let p100: V3 = boxCorner(pos, q, c, h, 1.0, -1.0, -1.0)
+    let p010: V3 = boxCorner(pos, q, c, h, -1.0, 1.0, -1.0)
+    let p110: V3 = boxCorner(pos, q, c, h, 1.0, 1.0, -1.0)
+    let p001: V3 = boxCorner(pos, q, c, h, -1.0, -1.0, 1.0)
+    let p101: V3 = boxCorner(pos, q, c, h, 1.0, -1.0, 1.0)
+    let p011: V3 = boxCorner(pos, q, c, h, -1.0, 1.0, 1.0)
+    let p111: V3 = boxCorner(pos, q, c, h, 1.0, 1.0, 1.0)
+    r3d_mesh_quad(p001, p101, p111, p011, col)
+    r3d_mesh_quad(p100, p000, p010, p110, col)
+    r3d_mesh_quad(p101, p100, p110, p111, col)
+    r3d_mesh_quad(p000, p001, p011, p010, col)
+    r3d_mesh_quad(p011, p111, p110, p010, col)
+    r3d_mesh_quad(p000, p100, p101, p001, col)
+}
+
+const WHEEL_SIDES: i32 = 14
+
+function wheelPoint(centre: Vec3d, q: Quatd, radius: f64, z: f64, k: i32, spin: f64) -> V3 {
+    let phi: f64 = 6.283185307179586 * (k as f64) / (WHEEL_SIDES as f64) - spin
+    return w3(vadd(centre, qrotate(q, vec(radius * cos(phi), radius * sin(phi), z))))
+}
+
+# A wheel: tread quads and two cap fans. Alternating colours make the spin visible.
+function emitWheel(centre: Vec3d, q: Quatd, radius: f64, halfWidth: f64, spin: f64) -> void {
+    let tread: V3 = v3(0.07, 0.07, 0.08)
+    let tread2: V3 = v3(0.16, 0.16, 0.17)
+    let rimA: V3 = v3(0.80, 0.80, 0.82)
+    let rimB: V3 = v3(0.25, 0.25, 0.28)
+    let capR: f64 = radius * 0.72
+    for k in 0 to WHEEL_SIDES {
+        let p0: V3 = wheelPoint(centre, q, radius, halfWidth, k, spin)
+        let p1: V3 = wheelPoint(centre, q, radius, -halfWidth, k, spin)
+        let p2: V3 = wheelPoint(centre, q, radius, -halfWidth, k + 1, spin)
+        let p3: V3 = wheelPoint(centre, q, radius, halfWidth, k + 1, spin)
+        let mut tc: V3 = tread
+        if k % 2 == 0 {
+            tc = tread2
+        }
+        r3d_mesh_quad(p0, p1, p2, p3, tc)
+        # Outer faces (rim) on both sides, as fans around the hub.
+        let hubR: V3 = w3(vadd(centre, qrotate(q, vec(0.0, 0.0, halfWidth + 0.002))))
+        let hubL: V3 = w3(vadd(centre, qrotate(q, vec(0.0, 0.0, -halfWidth - 0.002))))
+        let a0: V3 = wheelPoint(centre, q, radius * 0.97, halfWidth + 0.002, k, spin)
+        let a1: V3 = wheelPoint(centre, q, radius * 0.97, halfWidth + 0.002, k + 1, spin)
+        let b0: V3 = wheelPoint(centre, q, radius * 0.97, -halfWidth - 0.002, k, spin)
+        let b1: V3 = wheelPoint(centre, q, radius * 0.97, -halfWidth - 0.002, k + 1, spin)
+        let mut rc: V3 = rimB
+        if k % 2 == 0 {
+            rc = rimA
+        }
+        let nR: V3 = v3_face_normal(hubR, a0, a1)
+        let nL: V3 = v3_face_normal(hubL, b1, b0)
+        let i0: i32 = r3d_mesh_vertex(hubR, nR, rc)
+        let i1: i32 = r3d_mesh_vertex(a0, nR, rc)
+        let i2: i32 = r3d_mesh_vertex(a1, nR, rc)
+        r3d_mesh_tri(i0, i1, i2)
+        let j0: i32 = r3d_mesh_vertex(hubL, nL, rc)
+        let j1: i32 = r3d_mesh_vertex(b1, nL, rc)
+        let j2: i32 = r3d_mesh_vertex(b0, nL, rc)
+        r3d_mesh_tri(j0, j1, j2)
+    }
+}
+
+# Body, cabin, lamps and four wheels from the simulated state.
+export function viewCar(s: VehicleState, p: VehicleParams, ackLeft: f64, ackRight: f64) -> void {
+    let q: Quatd = s.orientation
+    let pos: Vec3d = s.position
+    let red: V3 = v3(0.78, 0.12, 0.10)
+    emitBox(pos, q, vec(0.0, 0.02, 0.0), vec(2.25, 0.28, 0.80), red)
+    emitBox(pos, q, vec(-0.25, 0.42, 0.0), vec(1.05, 0.22, 0.68), v3(0.10, 0.13, 0.20))
+    emitBox(pos, q, vec(-0.25, 0.65, 0.0), vec(0.95, 0.04, 0.66), red)
+    emitBox(pos, q, vec(2.26, 0.04, 0.55), vec(0.03, 0.07, 0.17), v3(1.0, 0.95, 0.70))
+    emitBox(pos, q, vec(2.26, 0.04, -0.55), vec(0.03, 0.07, 0.17), v3(1.0, 0.95, 0.70))
+    emitBox(pos, q, vec(-2.26, 0.08, 0.55), vec(0.03, 0.06, 0.20), v3(0.95, 0.05, 0.05))
+    emitBox(pos, q, vec(-2.26, 0.08, -0.55), vec(0.03, 0.06, 0.20), v3(0.95, 0.05, 0.05))
+    emitBox(pos, q, vec(0.0, -0.20, 0.0), vec(2.2, 0.06, 0.74), v3(0.10, 0.10, 0.11))
+    for i in 0 to 4 {
+        let c: CornerState = getCorner(s, i)
+        let r: Vec3d = qrotate(q, vec(cornerX(p, i), p.attachHeight, cornerZ(p, i)))
+        let attach: Vec3d = vadd(pos, r)
+        let hub: Vec3d = vec(attach.x, c.hubHeight, attach.z)
+        let mut steer: f64 = 0.0
+        if i == 0 {
+            steer = ackLeft
+        }
+        if i == 1 {
+            steer = ackRight
+        }
+        let wq: Quatd = qmul(q, qaxis(vec(0.0, 1.0, 0.0), steer))
+        emitWheel(hub, wq, p.tire.radius, 0.13, c.spinAngle)
+    }
+}
+
+# ---- camera --------------------------------------------------------------
+
+export struct ChaseCamera {
+    eye: Vec3d,
+    look: Vec3d,
+    yaw: f64
+}
+
+export function chaseInit(s: VehicleState) -> ChaseCamera {
+    let f: Vec3d = qrotate(s.orientation, vec(1.0, 0.0, 0.0))
+    return ChaseCamera { eye: vadd(s.position, vec(-f.x * 8.0, 3.0, -f.z * 8.0)), look: s.position, yaw: atan2(-f.z, f.x) }
+}
+
+function angleDiff(a: f64, b: f64) -> f64 {
+    let mut d: f64 = b - a
+    while d > 3.141592653589793 {
+        d = d - 6.283185307179586
+    }
+    while d < -3.141592653589793 {
+        d = d + 6.283185307179586
+    }
+    return d
+}
+
+# Smoothed chase camera behind the car's heading. The eye is kept above the terrain.
+# follow in (0, 1] is the fraction of the gap closed per call. Use a larger value when each call covers more simulated time.
+export function chaseStep(c: ChaseCamera, s: VehicleState, t: Terrain, distance: f64, height: f64, follow: f64) -> ChaseCamera {
+    let f: Vec3d = qrotate(s.orientation, vec(1.0, 0.0, 0.0))
+    let heading: f64 = atan2(-f.z, f.x)
+    let yaw: f64 = c.yaw + angleDiff(c.yaw, heading) * 0.45 * follow
+    let bx: f64 = cos(yaw)
+    let bz: f64 = -sin(yaw)
+    let want: Vec3d = vec(s.position.x - bx * distance, s.position.y + height, s.position.z - bz * distance)
+    let gh: f64 = terrainHeight(t, want.x, want.z) + 1.0
+    let wantY: f64 = maxd(want.y, gh)
+    let eye: Vec3d = vec(c.eye.x + (want.x - c.eye.x) * follow, c.eye.y + (wantY - c.eye.y) * follow * 0.7, c.eye.z + (want.z - c.eye.z) * follow)
+    let target: Vec3d = vec(s.position.x + bx * 3.0, s.position.y + 0.3, s.position.z + bz * 3.0)
+    let look: Vec3d = vec(c.look.x + (target.x - c.look.x) * mind(1.0, follow * 1.4), c.look.y + (target.y - c.look.y) * mind(1.0, follow * 1.4), c.look.z + (target.z - c.look.z) * mind(1.0, follow * 1.4))
+    return ChaseCamera { eye: eye, look: look, yaw: yaw }
+}
+
+# ---- HUD -----------------------------------------------------------------
+
+export struct HudData {
+    speedKmh: f64,
+    rpm: f64,
+    gear: i32,
+    electric: bool,
+    powerKw: f64,
+    soc: f64,
+    load0: f64,
+    load1: f64,
+    load2: f64,
+    load3: f64,
+    throttle: f64,
+    brake: f64,
+    time: f64,
+    label: string,
+    gLabel: string,
+    gValue: f64,
+    extraLabel: string,
+    extraValue: f64
+}
+
+function bar(g: Gfx, x: i32, y: i32, w: i32, h: i32, frac: f64, r: i32, gr: i32, b: i32) -> void {
+    gfx_fill_rect(g, x, y, w, h, 34, 38, 48)
+    let fw: i32 = (clampd(frac, 0.0, 1.0) * (w as f64)) as i32
+    if fw > 0 {
+        gfx_fill_rect(g, x, y, fw, h, r, gr, b)
+    }
+}
+
+export function drawHud(g: Gfx, w: i32, h: i32, d: HudData) -> void {
+    gfx_fill_rect(g, 0, 0, w, 20, 14, 17, 24)
+    gfx_fill_rect(g, 0, h - 58, w, 58, 14, 17, 24)
+    gfx_draw_text(g, 6, 5, d.label, 1, 235, 235, 242)
+    gfx_draw_text(g, 110, 5, d.gLabel, 1, 150, 155, 170)
+    gfx_draw_fixed(g, 158, 5, d.gValue, 2, 1, 235, 235, 242)
+    gfx_draw_text(g, 200, 5, d.extraLabel, 1, 150, 155, 170)
+    gfx_draw_fixed(g, 270, 5, d.extraValue, 1, 1, 235, 235, 242)
+    gfx_draw_text(g, w - 96, 5, "TIME", 1, 150, 155, 170)
+    gfx_draw_fixed(g, w - 62, 5, d.time, 1, 1, 235, 235, 242)
+    gfx_draw_text(g, w - 14, 5, "S", 1, 150, 155, 170)
+    # Speed.
+    gfx_draw_int(g, 8, h - 54, d.speedKmh as i32, 3, 245, 245, 250)
+    gfx_draw_text(g, 8, h - 28, "KM/H", 1, 150, 155, 170)
+    # Drive unit: rpm and gear, or power and state of charge.
+    if d.electric {
+        gfx_draw_text(g, 96, h - 54, "POWER KW", 1, 150, 155, 170)
+        gfx_draw_fixed(g, 96, h - 42, d.powerKw, 0, 2, 245, 245, 250)
+        bar(g, 96, h - 22, 100, 8, 0.5 + d.powerKw / 300.0, 240, 190, 70)
+        gfx_draw_text(g, 204, h - 54, "SOC", 1, 150, 155, 170)
+        gfx_draw_fixed(g, 204, h - 42, d.soc * 100.0, 1, 2, 120, 235, 150)
+        bar(g, 204, h - 22, 70, 8, d.soc, 120, 235, 150)
+    } else {
+        gfx_draw_text(g, 96, h - 54, "RPM", 1, 150, 155, 170)
+        gfx_draw_int(g, 96, h - 42, d.rpm as i32, 2, 245, 245, 250)
+        bar(g, 96, h - 22, 100, 8, d.rpm / 7500.0, 240, 190, 70)
+        gfx_draw_text(g, 204, h - 54, "GEAR", 1, 150, 155, 170)
+        gfx_draw_int(g, 204, h - 42, d.gear, 2, 120, 235, 150)
+    }
+    # Pedals.
+    gfx_draw_text(g, 282, h - 54, "THR", 1, 150, 155, 170)
+    bar(g, 288, h - 42, 8, 36, 1.0, 34, 38, 48)
+    gfx_fill_rect(g, 288, h - 42 + 36 - ((clampd(d.throttle, 0.0, 1.0) * 36.0) as i32), 8, (clampd(d.throttle, 0.0, 1.0) * 36.0) as i32, 90, 220, 120)
+    gfx_draw_text(g, 308, h - 54, "BRK", 1, 150, 155, 170)
+    bar(g, 314, h - 42, 8, 36, 1.0, 34, 38, 48)
+    gfx_fill_rect(g, 314, h - 42 + 36 - ((clampd(d.brake, 0.0, 1.0) * 36.0) as i32), 8, (clampd(d.brake, 0.0, 1.0) * 36.0) as i32, 235, 80, 70)
+    # Wheel loads as four bars in car layout: front row, rear row.
+    gfx_draw_text(g, 340, h - 54, "WHEEL LOAD KN", 1, 150, 155, 170)
+    bar(g, 340, h - 42, 56, 8, d.load0 / 6000.0, 110, 170, 250)
+    bar(g, 402, h - 42, 56, 8, d.load1 / 6000.0, 110, 170, 250)
+    bar(g, 340, h - 24, 56, 8, d.load2 / 6000.0, 110, 170, 250)
+    bar(g, 402, h - 24, 56, 8, d.load3 / 6000.0, 110, 170, 250)
+    gfx_draw_fixed(g, 342, h - 32, d.load0 / 1000.0, 1, 1, 235, 235, 242)
+    gfx_draw_fixed(g, 404, h - 32, d.load1 / 1000.0, 1, 1, 235, 235, 242)
+    gfx_draw_fixed(g, 342, h - 14, d.load2 / 1000.0, 1, 1, 235, 235, 242)
+    gfx_draw_fixed(g, 404, h - 14, d.load3 / 1000.0, 1, 1, 235, 235, 242)
+}
+
+# ---- frame ---------------------------------------------------------------
+
+export function viewSetup(w: i32, h: i32) -> bool {
+    if !r3d_init(w, h) {
+        return false
+    }
+    r3d_set_ambient(0.38)
+    r3d_set_fog(true, v3(0.66, 0.72, 0.80), 45.0, 120.0)
+    return true
+}
+
+# Draw one frame: sky, terrain window, centre line, trees, car, then the HUD, and present it.
+export function viewFrame(g: Gfx, w: i32, h: i32, cam: ChaseCamera, s: VehicleState, p: VehicleParams, t: Terrain,
+                          path: Path, near: i32, ackLeft: f64, ackRight: f64, hud: HudData) -> void {
+    viewScene(g, w, h, cam, s, p, t, path, near, ackLeft, ackRight, hud)
+    gfx_present(g)
+}
+
+# The same frame without presenting it, so a caller can draw more on top of the HUD.
+export function viewScene(g: Gfx, w: i32, h: i32, cam: ChaseCamera, s: VehicleState, p: VehicleParams, t: Terrain,
+                          path: Path, near: i32, ackLeft: f64, ackRight: f64, hud: HudData) -> void {
+    let mut proj: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let mut view: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let mut vp: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let model: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let pproj: ptr<f32> = proj
+    let pview: ptr<f32> = view
+    let pvp: ptr<f32> = vp
+    m4_perspective(pproj, r3d_radians(62.0), r3d_aspect(), 0.3, 140.0)
+    m4_look_at(pview, w3(cam.eye), w3(cam.look), v3(0.0, 1.0, 0.0))
+    m4_mul(pvp, proj, view)
+    r3d_mesh_reset()
+    viewTerrain(t, s.position.x, s.position.z)
+    viewCentreLine(t, path, near)
+    viewTrees(t, path, s.position.x, s.position.z)
+    viewCar(s, p, ackLeft, ackRight)
+    r3d_clear_gradient(v3(0.36, 0.52, 0.78), v3(0.70, 0.76, 0.84))
+    r3d_draw_mesh(model, vp, v3(0.45, 0.80, 0.35), R3D_FLAT)
+    r3d_present(g)
+    drawHud(g, w, h, hud)
+}

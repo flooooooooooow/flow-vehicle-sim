@@ -1,0 +1,326 @@
+# @module audio.aud_render
+# The engine sound model: state, per-block update and the sample loop.
+#
+# Real-time structure. aud_state_new allocates everything (prepare phase). The render path
+# (aud_begin_sub, aud_fill_table, aud_finish_sub, aud_render_block) allocates nothing, takes no
+# locks and does no I/O, and is marked @lifetime(callback). A block of any length is processed
+# in sub-blocks of at most AUD_SB samples; at each sub-block start the smoothed parameters, the
+# blended source curve, the duct gas state and the listener geometry are updated (a control-rate
+# update), and the sample loop then runs on fixed arrays.
+#
+# The vehicle position of a block is taken from the parameters at its first sub-block and
+# integrated at the given velocity after that.
+#
+# Parameters are updated per block by the caller (struct AudParams) and smoothed here with
+# one-pole smoothers: engine speed 30 ms, throttle 40 ms, fuel 40 ms, vehicle speed 50 ms,
+# exhaust temperature 500 ms (time constants are assumptions). Within a sub-block the smoothed
+# value ramps linearly.
+#
+# Source modes. Table mode (aud_fill_table) evaluates the precomputed table at the smoothed speed
+# and throttle. Live mode (aud_live.flow) steps the crank-resolved engine simulation in lock
+# step and fills the same arrays.
+#
+# Per sample: crank angle -> per cylinder exhaust and intake valve volume velocity (mean removed,
+# divided by the gas density at the valve) -> exhaust and intake networks -> radiated pressure at
+# 1 m of the tail pipe and the intake mouth; combustion drive, piston slap and valve impacts ->
+# block modal bank; gear whine; tyre and wind noise -> listener model (delay, 1/r, absorption,
+# pan, or the cabin transfer).
+
+import audio.aud_util { AUD_PI, aud_alloc, aud_alloc_i, aud_abs, aud_max, aud_min, aud_clamp, aud_wrap, aud_flush }
+import audio.aud_air { AUD_R_AIR, AUD_R_EXH }
+import audio.aud_spec { AudSpec, aud_spec_new }
+import audio.aud_table { AudTable, AUD_NANG, AUD_NMETA, aud_table_blend, aud_curve_at }
+import audio.aud_wg { AudNet, aud_net_step }
+import audio.aud_duct { AudDuct, aud_exhaust_new, aud_intake_new, aud_duct_update }
+import audio.aud_mech { AudMech, aud_mech_new, aud_mech_block, aud_mech_slap_update, aud_mech_events, aud_mech_whine, aud_mech_tire, aud_mech_wind }
+import audio.aud_listener { AudListener, AUD_NV, aud_listener_new, aud_listener_update, aud_listener_advance, aud_listener_tick, aud_listener_set_vehicle, aud_listener_set_listener }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const AUD_SB: i32 = 128
+export const AUD_FS: f64 = 44100.0
+
+# Per-block inputs.
+export struct AudParams {
+    rpm: f64,
+    throttle: f64,
+    fuel: f64,
+    speed: f64,
+    box_ratio: f64,
+    boost: f64,
+    t_exh: f64,
+    t_amb: f64,
+    veh_x: f64,
+    veh_y: f64,
+    veh_z: f64,
+    veh_vx: f64,
+    veh_vy: f64,
+    veh_vz: f64,
+    yaw: f64,
+    lis_x: f64,
+    lis_y: f64,
+    lis_z: f64,
+    lis_yaw: f64,
+    interior: i32
+}
+
+export function aud_params_default() -> AudParams {
+    return AudParams {
+        rpm: 800.0, throttle: 0.0, fuel: 1.0, speed: 0.0, box_ratio: 0.0, boost: 0.0, t_exh: 0.0, t_amb: 293.15,
+        veh_x: 0.0, veh_y: 0.0, veh_z: 0.0, veh_vx: 0.0, veh_vy: 0.0, veh_vz: 0.0, yaw: 0.0,
+        lis_x: 7.5, lis_y: 0.0, lis_z: 1.2, lis_yaw: 0.0, interior: 0
+    }
+}
+
+export struct AudState {
+    fs: f64,
+    spec: ptr<AudSpec>,
+    tab: ptr<AudTable>,
+    exh: ptr<AudDuct>,
+    indu: ptr<AudDuct>,
+    mech: ptr<AudMech>,
+    lis: ptr<AudListener>,
+    primed: i32,
+    # smoothed parameters
+    rpm_s: f64,
+    thr_s: f64,
+    fuel_s: f64,
+    spd_s: f64,
+    texh_s: f64,
+    box_s: f64,
+    boost_s: f64,
+    phi: f64,
+    # blended curve
+    curve: ptr<f64>,
+    meta: ptr<f64>,
+    work: ptr<f64>,
+    me_mean: f64,
+    mi_mean: f64,
+    rho_e: f64,
+    rho_i: f64,
+    # sub-block arrays
+    rpm_blk: ptr<f64>,
+    thr_blk: ptr<f64>,
+    spd_blk: ptr<f64>,
+    box_blk: ptr<f64>,
+    boost_blk: ptr<f64>,
+    phi_blk: ptr<f64>,
+    qe_blk: ptr<f64>,
+    qi_blk: ptr<f64>,
+    dp_blk: ptr<f64>,
+    # last rendered source pressures, per voice per sample of the last sub-block, and mute flags
+    vsrc: ptr<f64>,
+    mute: ptr<i32>,
+    scratch: ptr<f64>,
+    src1: ptr<f64>,
+    out2: ptr<f64>,
+    ph_prev: ptr<f64>,
+    live: i32,
+    pos_set: i32,
+    # diagnostics
+    ncall: i32
+}
+
+# Prepare. table is the source table of this engine (read with aud_table_read).
+export function aud_state_new(kind: i32, uneven: bool, tab: ptr<AudTable>, fs: f64) -> ptr<AudState> {
+    let st: ptr<AudState> = calloc(1, sizeof<AudState>()) as ptr<AudState>
+    let spec: ptr<AudSpec> = calloc(1, sizeof<AudSpec>()) as ptr<AudSpec>
+    spec[0] = aud_spec_new(kind, uneven)
+    st[0] = AudState {
+        fs: fs, spec: spec, tab: tab, exh: aud_exhaust_new(spec, fs), indu: aud_intake_new(spec, fs),
+        mech: aud_mech_new(fs, spec), lis: aud_listener_new(fs), primed: 0,
+        rpm_s: 800.0, thr_s: 0.0, fuel_s: 1.0, spd_s: 0.0, texh_s: 900.0, box_s: 0.0, boost_s: 0.0, phi: -360.0,
+        curve: aud_alloc(AUD_NANG * 3), meta: aud_alloc(AUD_NMETA), work: aud_alloc(4), me_mean: 0.0, mi_mean: 0.0, rho_e: 0.3, rho_i: 1.1,
+        rpm_blk: aud_alloc(AUD_SB), thr_blk: aud_alloc(AUD_SB), spd_blk: aud_alloc(AUD_SB), box_blk: aud_alloc(AUD_SB), boost_blk: aud_alloc(AUD_SB),
+        phi_blk: aud_alloc(AUD_SB), qe_blk: aud_alloc(8 * AUD_SB), qi_blk: aud_alloc(8 * AUD_SB), dp_blk: aud_alloc(AUD_SB),
+        vsrc: aud_alloc(AUD_NV * AUD_SB), mute: aud_alloc_i(AUD_NV), scratch: aud_alloc(16), src1: aud_alloc(AUD_NV), out2: aud_alloc(2),
+        ph_prev: aud_alloc(8), live: 0, pos_set: 1, ncall: 0
+    }
+    return st
+}
+
+function ramp(x0: f64, x1: f64, i: i32, n: i32) -> f64 {
+    return x0 + (x1 - x0) * ((i + 1) as f64) / (n as f64)
+}
+
+# Control-rate update for a sub-block of n samples (n <= AUD_SB).
+@lifetime(callback)
+export function aud_begin_sub(st: ptr<AudState>, prm: ptr<AudParams>, n: i32) -> void {
+    let fs: f64 = st.fs
+    let nn: f64 = n as f64
+    if st.primed == 0 {
+        st.rpm_s = prm.rpm
+        st.thr_s = prm.throttle
+        st.fuel_s = prm.fuel
+        st.spd_s = prm.speed
+        st.box_s = prm.box_ratio
+        st.boost_s = prm.boost
+        st.texh_s = 0.0
+    }
+    let r0: f64 = st.rpm_s
+    let t0: f64 = st.thr_s
+    let s0: f64 = st.spd_s
+    let b0: f64 = st.box_s
+    let g0: f64 = st.boost_s
+    let a_rpm: f64 = 1.0 - exp(0.0 - nn / (0.015 * fs))
+    let a_thr: f64 = 1.0 - exp(0.0 - nn / (0.040 * fs))
+    let a_spd: f64 = 1.0 - exp(0.0 - nn / (0.050 * fs))
+    st.rpm_s = st.rpm_s + a_rpm * (prm.rpm - st.rpm_s)
+    st.thr_s = st.thr_s + a_thr * (prm.throttle - st.thr_s)
+    st.fuel_s = st.fuel_s + a_thr * (prm.fuel - st.fuel_s)
+    st.spd_s = st.spd_s + a_spd * (prm.speed - st.spd_s)
+    st.box_s = prm.box_ratio
+    st.boost_s = st.boost_s + a_thr * (prm.boost - st.boost_s)
+    for i in 0 to n {
+        st.rpm_blk[i] = ramp(r0, st.rpm_s, i, n)
+        st.thr_blk[i] = ramp(t0, st.thr_s, i, n)
+        st.spd_blk[i] = ramp(s0, st.spd_s, i, n)
+        st.box_blk[i] = st.box_s
+        st.boost_blk[i] = ramp(g0, st.boost_s, i, n)
+    }
+    # blended source curve at the sub-block end values
+    aud_table_blend(st.tab, st.rpm_s, st.thr_s, st.fuel_s, st.curve, st.meta, st.work)
+    st.me_mean = st.meta[3]
+    st.mi_mean = st.meta[4]
+    st.rho_e = st.meta[1] / (AUD_R_EXH * st.meta[0])
+    st.rho_i = st.meta[2] / (AUD_R_AIR * 310.0)
+    if st.rho_i < 0.2 {
+        st.rho_i = 0.2
+    }
+    let mut t_exh: f64 = st.meta[7]
+    if prm.t_exh > 0.0 {
+        t_exh = prm.t_exh
+    }
+    if st.primed == 0 {
+        st.texh_s = t_exh
+    }
+    st.texh_s = st.texh_s + (1.0 - exp(0.0 - nn / (0.5 * fs))) * (t_exh - st.texh_s)
+    aud_duct_update(st.exh, st.texh_s, prm.t_amb, st.me_mean, st.thr_s)
+    aud_duct_update(st.indu, 310.0, prm.t_amb, st.mi_mean, st.thr_s)
+    aud_mech_slap_update(st.mech, st.spec, st.curve, st.rpm_s)
+    let l: ptr<AudListener> = st.lis
+    if st.pos_set == 1 {
+        aud_listener_set_vehicle(l, prm.veh_x, prm.veh_y, prm.veh_z, prm.veh_vx, prm.veh_vy, prm.veh_vz, prm.yaw)
+        st.pos_set = 0
+    } else {
+        # inside a block the position is integrated from the block start values
+        l.vel[0] = prm.veh_vx
+        l.vel[1] = prm.veh_vy
+        l.vel[2] = prm.veh_vz
+        l.yaw = prm.yaw
+    }
+    aud_listener_set_listener(l, prm.lis_x, prm.lis_y, prm.lis_z, prm.lis_yaw)
+    l.interior = prm.interior
+    l.temp = prm.t_amb
+    aud_listener_update(l, n, st.scratch)
+    st.primed = 1
+}
+
+# Table-mode sources for the sub-block: crank angle and the per-cylinder valve volume velocities
+# and the summed pressure derivative.
+@lifetime(callback)
+export function aud_fill_table(st: ptr<AudState>, n: i32) -> void {
+    let spec: ptr<AudSpec> = st.spec
+    let dt: f64 = 1.0 / st.fs
+    let inv_e: f64 = 1.0 / st.rho_e
+    let inv_i: f64 = 1.0 / st.rho_i
+    for i in 0 to n {
+        let rpm: f64 = st.rpm_blk[i]
+        let dphi: f64 = 6.0 * rpm * dt
+        st.phi = st.phi + dphi
+        if st.phi >= 360.0 {
+            st.phi = st.phi - 720.0
+        }
+        st.phi_blk[i] = st.phi
+        let mut dps: f64 = 0.0
+        for k in 0 to spec.ncyl {
+            let mut th: f64 = st.phi - spec.offs[k]
+            if th < -360.0 {
+                th = th + 720.0
+            }
+            if th >= 360.0 {
+                th = th - 720.0
+            }
+            st.qe_blk[k * AUD_SB + i] = (aud_curve_at(st.curve, 1, th) - st.me_mean) * inv_e
+            st.qi_blk[k * AUD_SB + i] = (aud_curve_at(st.curve, 2, th) - st.mi_mean) * inv_i
+            dps = dps + (aud_curve_at(st.curve, 0, th + 0.5) - aud_curve_at(st.curve, 0, th - 0.5))
+        }
+        st.dp_blk[i] = dps * 6.0 * rpm
+    }
+}
+
+# Run the networks and mix for the sub-block whose sources are in the arrays. out_l and out_r are
+# written at index 0..n.
+@lifetime(callback)
+export function aud_finish_sub(st: ptr<AudState>, n: i32, out_l: ptr<f64>, out_r: ptr<f64>) -> void {
+    let spec: ptr<AudSpec> = st.spec
+    let exh: ptr<AudNet> = st.exh.net
+    let inl: ptr<AudNet> = st.indu.net
+    let m: ptr<AudMech> = st.mech
+    let l: ptr<AudListener> = st.lis
+    let dt: f64 = 1.0 / st.fs
+    for i in 0 to n {
+        for k in 0 to spec.ncyl {
+            exh.jq[st.exh.src[k]] = st.qe_blk[k * AUD_SB + i]
+            inl.jq[st.indu.src[k]] = 0.0 - st.qi_blk[k * AUD_SB + i]
+        }
+        aud_net_step(exh)
+        aud_net_step(inl)
+        let rpm: f64 = st.rpm_blk[i]
+        let phi: f64 = st.phi_blk[i]
+        let mut ev: f64 = 0.0
+        for k in 0 to spec.ncyl {
+            let mut th: f64 = phi - spec.offs[k]
+            if th < -360.0 {
+                th = th + 720.0
+            }
+            if th >= 360.0 {
+                th = th - 720.0
+            }
+            if st.ph_prev[k] > -1000.0 {
+                ev = ev + aud_mech_events(m, st.ph_prev[k], th, rpm, st.thr_blk[i])
+            }
+            st.ph_prev[k] = th
+        }
+        let drive: f64 = m.g_comb * st.dp_blk[i] + ev
+        let blk: f64 = aud_mech_block(m, drive)
+        let whine: f64 = aud_mech_whine(m, rpm, st.box_blk[i], st.thr_blk[i], st.boost_blk[i])
+        let tire: f64 = aud_mech_tire(m, st.spd_blk[i])
+        let wind: f64 = aud_mech_wind(m, st.spd_blk[i])
+        st.src1[0] = exh.jout[st.exh.tail]
+        st.src1[1] = inl.jout[st.indu.tail]
+        st.src1[2] = blk
+        st.src1[3] = whine
+        st.src1[4] = tire
+        st.src1[5] = wind
+        for v in 0 to AUD_NV {
+            if st.mute[v] != 0 {
+                st.src1[v] = 0.0
+            }
+            st.vsrc[v * AUD_SB + i] = st.src1[v]
+        }
+        aud_listener_tick(l, st.src1, st.out2)
+        aud_listener_advance(l, dt)
+        out_l[i] = st.out2[0]
+        out_r[i] = st.out2[1]
+    }
+}
+
+# Render n samples (any n) in table mode.
+@lifetime(callback)
+export function aud_render_block(st: ptr<AudState>, prm: ptr<AudParams>, n: i32, out_l: ptr<f64>, out_r: ptr<f64>) -> void {
+    st.pos_set = 1
+    let mut done: i32 = 0
+    while done < n {
+        let mut k: i32 = n - done
+        if k > AUD_SB {
+            k = AUD_SB
+        }
+        aud_begin_sub(st, prm, k)
+        aud_fill_table(st, k)
+        aud_finish_sub(st, k, out_l + done, out_r + done)
+        done = done + k
+    }
+}

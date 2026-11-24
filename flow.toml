@@ -1,0 +1,25 @@
+[package]
+name = "flow-vehicle-sim"
+version = "0.1.0"
+description = "Vehicle dynamics, tires, powertrains, thermal models, aerodynamics and engine sound in Flow"
+license = "MIT"
+
+[paths]
+vehicle = "src/vehicle"
+engine = "src/engine"
+aero = "src/aero"
+electric = "src/electric"
+thermal = "src/thermal"
+friction = "src/friction"
+audio = "src/audio"
+herbie = "third_party/herbie/src"
+# import roots of the dependencies
+physics = "flow_packages/flow-physics/src/physics"
+softbody = "flow_packages/flow-physics/src/softbody"
+structure = "flow_packages/flow-physics/src/structure"
+deform = "flow_packages/flow-physics/src/deform"
+
+[dependencies]
+flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.0" }
+
+[dev-dependencies]

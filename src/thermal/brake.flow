@@ -1,0 +1,115 @@
+# @module thermal.brake
+# Brake disc and pad thermal model on the network. Prefix bt_ and Bt.
+#
+# Nodes: disc (iron), pad, ambient (wheel well air, boundary). Links:
+#   pad to disc contact conduction, pad to air, disc convection to air (film coefficient from
+#   a rotating disc and the vehicle speed combined in quadrature), disc radiation to air.
+# Heat partition. The friction power splits between disc and pad in proportion to the thermal
+# effusivities e = sqrt(k rho c) of the two bodies (equal contact surface temperature of two
+# semi-infinite solids, Carslaw and Jaeger, and Chichinadze for brakes; see Limpert, Brake Design
+# and Safety):  gamma_disc = e_disc / (e_disc + e_pad).
+# Fade. Friction coefficient falls linearly from fadeStart over fadeRange to minFade times its
+# cold value. The default numbers follow vehicle.brakes.BrakeParams in this repository.
+# Parameters are assumptions typical of a 300 mm vented front disc unless a source is given.
+
+import thermal.tnet { TnNet, tn_new, tn_free, tn_node, tn_boundary, tn_link, tn_radiation, tn_set_g, tn_set_source, tn_set_temp, tn_temp, tn_step, tn_link_flow }
+import thermal.tcorr { tc_h_disc, tc_h_plate, tc_sigma, tc_clamp, tc_max }
+
+export struct BtParams {
+    discMass: f64,
+    discCp: f64,
+    discK: f64,
+    discRho: f64,
+    padMass: f64,
+    padCp: f64,
+    padK: f64,
+    padRho: f64,
+    outerRadius: f64,
+    innerRadius: f64,
+    ventFactor: f64,
+    emissivity: f64,
+    gPadDisc: f64,
+    gPadAir: f64,
+    fadeStart: f64,
+    fadeRange: f64,
+    minFade: f64
+}
+
+export struct BtState {
+    net: TnNet,
+    disc: i32,
+    pad: i32,
+    amb: i32,
+    lConv: i32,
+    lRad: i32,
+    lPadDisc: i32,
+    lPadAir: i32,
+    hFilm: f64
+}
+
+export function bt_params_default() -> BtParams {
+    return BtParams {
+        discMass: 8.0, discCp: 450.0, discK: 50.0, discRho: 7200.0,
+        padMass: 0.5, padCp: 1100.0, padK: 1.5, padRho: 2500.0,
+        outerRadius: 0.15, innerRadius: 0.09, ventFactor: 1.6, emissivity: 0.7,
+        gPadDisc: 20.0, gPadAir: 2.0,
+        fadeStart: 623.15, fadeRange: 300.0, minFade: 0.4
+    }
+}
+
+export function bt_disc_area(p: ptr<BtParams>) -> f64 {
+    return 2.0 * 3.141592653589793 * (p.outerRadius * p.outerRadius - p.innerRadius * p.innerRadius)
+}
+
+export function bt_gamma_disc(p: ptr<BtParams>) -> f64 {
+    let ed: f64 = sqrt(p.discK * p.discRho * p.discCp)
+    let ep: f64 = sqrt(p.padK * p.padRho * p.padCp)
+    return ed / (ed + ep)
+}
+
+export function bt_new(p: ptr<BtParams>, t0: f64) -> BtState {
+    let mut net: TnNet = tn_new(3, 4)
+    let disc: i32 = tn_node(&net, t0, p.discMass * p.discCp)
+    let pad: i32 = tn_node(&net, t0, p.padMass * p.padCp)
+    let amb: i32 = tn_boundary(&net, t0)
+    let l_conv: i32 = tn_link(&net, disc, amb, 5.0 * bt_disc_area(p))
+    let sigma_term: f64 = p.emissivity * tc_sigma() * bt_disc_area(p)
+    let l_rad: i32 = tn_radiation(&net, disc, amb, sigma_term)
+    let l_pd: i32 = tn_link(&net, pad, disc, p.gPadDisc)
+    let l_pa: i32 = tn_link(&net, pad, amb, p.gPadAir)
+    return BtState { net: net, disc: disc, pad: pad, amb: amb, lConv: l_conv, lRad: l_rad, lPadDisc: l_pd, lPadAir: l_pa, hFilm: 5.0 }
+}
+
+export function bt_free(s: ptr<BtState>) -> void {
+    tn_free(&s.net)
+}
+
+export function bt_disc_temp(s: ptr<BtState>) -> f64 {
+    return tn_temp(&s.net, s.disc)
+}
+
+export function bt_pad_temp(s: ptr<BtState>) -> f64 {
+    return tn_temp(&s.net, s.pad)
+}
+
+# Friction coefficient multiplier from the pad/disc temperature [K].
+export function bt_fade(p: ptr<BtParams>, t: f64) -> f64 {
+    let x: f64 = tc_clamp((t - p.fadeStart) / p.fadeRange, 0.0, 1.0)
+    return 1.0 - (1.0 - p.minFade) * x
+}
+
+# Advance by dt. power [W] is the friction power on this disc (torque times wheel speed, positive).
+# speed [m/s] is the vehicle speed, omega [rad/s] the wheel speed, ambient [K] the wheel well air.
+export function bt_step(s: ptr<BtState>, p: ptr<BtParams>, power: f64, speed: f64, omega: f64, ambient: f64, dt: f64) -> void {
+    let t_film: f64 = 0.5 * (tn_temp(&s.net, s.disc) + ambient)
+    let h_rot: f64 = tc_h_disc(omega, p.outerRadius, t_film)
+    let h_v: f64 = tc_h_plate(speed, 2.0 * p.outerRadius, t_film)
+    let h: f64 = sqrt(h_rot * h_rot + h_v * h_v)
+    s.hFilm = h
+    tn_set_temp(&s.net, s.amb, ambient)
+    tn_set_g(&s.net, s.lConv, h * bt_disc_area(p) * p.ventFactor)
+    let g: f64 = bt_gamma_disc(p)
+    tn_set_source(&s.net, s.disc, g * power)
+    tn_set_source(&s.net, s.pad, (1.0 - g) * power)
+    tn_step(&s.net, dt)
+}

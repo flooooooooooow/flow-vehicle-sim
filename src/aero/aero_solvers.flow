@@ -1,0 +1,2313 @@
+# @module aero.aero_solvers
+# Aerodynamic solvers in one module (all Flow modules compile into one C namespace, and a program may
+# import at most 128 modules, so the code is kept in a few large modules).
+# Contents, in order: helpers and reporting (aero_core), closed-form references (aero_theory), the
+# vortex lattice method (aero_vlm), the source and doublet panel method (aero_panel), mesh builders
+# (aero_mesh) and the viscous correction layer (aero_viscous). Each section header names its source
+# file of origin in the history and states its own method and limits.
+
+
+
+# ================================================================================
+# from aero_core.flow
+# ================================================================================
+# Shared helpers for the aerodynamics code: memory, dense LU solve, report and CSV output.
+# SI units everywhere. Frame used by every solver in libraries/vehicle-sim/src/aero: x downstream (along the free
+# stream), y to the right looking downstream, z up, right handed. The ground is the plane z = 0.
+# The vehicle frame (+X forward, +Y up, +Z right) is converted in aero_forces.flow only.
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fclose(f: ptr<void>) -> i32
+    function fdopen(fd: i32, mode: string) -> ptr<void>
+    function fflush(f: ptr<void>) -> i32
+    function fputs(s: string, f: ptr<void>) -> i32
+    function fprintf(f: ptr<void>, fmt: string, v: f64) -> i32
+    function printf(fmt: string, v: f64) -> i32
+    function clock() -> i64
+    function atan2(y: f64, x: f64) -> f64
+    function pow(x: f64, y: f64) -> f64
+    function log(x: f64) -> f64
+    function exp(x: f64) -> f64
+    function fabs(x: f64) -> f64
+}
+
+export function aero_pi() -> f64 {
+    return 3.141592653589793
+}
+
+export function aero_abs(x: f64) -> f64 {
+    return fabs(x)
+}
+
+export function aero_min(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+export function aero_max(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+export function aero_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+export function aero_f64s(n: i32) -> ptr<f64> {
+    return calloc((n + 1) as i64, 8) as ptr<f64>
+}
+
+export function aero_i32s(n: i32) -> ptr<i32> {
+    return calloc((n + 1) as i64, 4) as ptr<i32>
+}
+
+# Process CPU time in seconds (single thread).
+export function aero_clock() -> f64 {
+    return (clock() as f64) / 1000000.0
+}
+
+# International Standard Atmosphere density below 11 km, kg/m^3. Source: ISA, troposphere
+# lapse rate 6.5 K/km, sea level 288.15 K, 101325 Pa, R = 287.053 J/(kg K).
+export function aero_isa_density(h: f64) -> f64 {
+    let t: f64 = 288.15 - 0.0065 * h
+    let p: f64 = 101325.0 * pow(t / 288.15, 5.255876)
+    return p / (287.053 * t)
+}
+
+# Sutherland viscosity of air, Pa s (constants as tabulated in White, Viscous Fluid Flow):
+# mu = 1.716e-5 (T/273.15)^1.5 (273.15 + 110.4) / (T + 110.4).
+export function aero_air_viscosity(t: f64) -> f64 {
+    return 1.716e-5 * pow(t / 273.15, 1.5) * (273.15 + 110.4) / (t + 110.4)
+}
+
+# Solve A x = b in place by Gaussian elimination with partial pivoting. A is n by n row major
+# and is destroyed. b is overwritten with x. Returns 0, or 1 when a pivot is zero.
+export function aero_lu_solve(n: i32, a: ptr<f64>, b: ptr<f64>) -> i32 {
+    for k in 0 to n {
+        let mut p: i32 = k
+        let mut mx: f64 = fabs(a[k * n + k])
+        for i in (k + 1) to n {
+            let v: f64 = fabs(a[i * n + k])
+            if v > mx {
+                mx = v
+                p = i
+            }
+        }
+        if mx == 0.0 {
+            return 1
+        }
+        if p != k {
+            for j in 0 to n {
+                let t: f64 = a[k * n + j]
+                a[k * n + j] = a[p * n + j]
+                a[p * n + j] = t
+            }
+            let t2: f64 = b[k]
+            b[k] = b[p]
+            b[p] = t2
+        }
+        let piv: f64 = 1.0 / a[k * n + k]
+        for i in (k + 1) to n {
+            let f: f64 = a[i * n + k] * piv
+            if f != 0.0 {
+                for j in (k + 1) to n {
+                    a[i * n + j] = a[i * n + j] - f * a[k * n + j]
+                }
+                b[i] = b[i] - f * b[k]
+            }
+        }
+    }
+    let mut i: i32 = n - 1
+    while i >= 0 {
+        let mut s: f64 = b[i]
+        for j in (i + 1) to n {
+            s = s - a[i * n + j] * b[j]
+        }
+        b[i] = s / a[i * n + i]
+        i = i - 1
+    }
+    return 0
+}
+
+# ---- Reporting -------------------------------------------------------------------------------
+# Tests print one line per measured quantity: label, computed value, reference, relative error
+# in percent, tolerance in percent and PASS or FAIL. All output goes through one stdio stream.
+
+let mut aero_checks: i32 = 0
+let mut aero_failures: i32 = 0
+
+export function aero_out() -> ptr<void> {
+    return fdopen(1, "w")
+}
+
+export function aero_line(s: string) -> void {
+    let o: ptr<void> = aero_out()
+    fputs(s, o)
+    fputs("\n", o)
+    fflush(o)
+}
+
+export function aero_num(label: string, v: f64) -> void {
+    let o: ptr<void> = aero_out()
+    fputs(label, o)
+    fputs(" ", o)
+    fprintf(o, "%.6g\n", v)
+    fflush(o)
+}
+
+# Compare got to want with a relative tolerance in percent (absolute when |want| < 1e-9).
+export function aero_check_rel(label: string, got: f64, want: f64, tol_pct: f64) -> void {
+    aero_checks = aero_checks + 1
+    let mut err: f64 = 0.0
+    if fabs(want) < 1.0e-9 {
+        err = fabs(got - want) * 100.0
+    } else {
+        err = fabs(got - want) / fabs(want) * 100.0
+    }
+    let ok: bool = err <= tol_pct
+    if not ok {
+        aero_failures = aero_failures + 1
+    }
+    let o: ptr<void> = aero_out()
+    fputs(if ok { "PASS " } else { "FAIL " }, o)
+    fputs(label, o)
+    fputs(" | got ", o)
+    fprintf(o, "%.6g", got)
+    fputs(" | ref ", o)
+    fprintf(o, "%.6g", want)
+    fputs(" | err% ", o)
+    fprintf(o, "%.3g", err)
+    fputs(" | tol% ", o)
+    fprintf(o, "%.3g\n", tol_pct)
+    fflush(o)
+}
+
+# Pass when lo <= v <= hi (published range or bound).
+export function aero_check_range(label: string, v: f64, lo: f64, hi: f64) -> void {
+    aero_checks = aero_checks + 1
+    let ok: bool = v >= lo and v <= hi
+    if not ok {
+        aero_failures = aero_failures + 1
+    }
+    let o: ptr<void> = aero_out()
+    fputs(if ok { "PASS " } else { "FAIL " }, o)
+    fputs(label, o)
+    fputs(" | got ", o)
+    fprintf(o, "%.6g", v)
+    fputs(" | range ", o)
+    fprintf(o, "%.6g to ", lo)
+    fprintf(o, "%.6g\n", hi)
+    fflush(o)
+}
+
+export function aero_check(label: string, ok: bool) -> void {
+    aero_checks = aero_checks + 1
+    if not ok {
+        aero_failures = aero_failures + 1
+    }
+    let o: ptr<void> = aero_out()
+    fputs(if ok { "PASS " } else { "FAIL " }, o)
+    fputs(label, o)
+    fputs("\n", o)
+    fflush(o)
+}
+
+# Prints the totals. Returns 0 when every check passed, else 1.
+export function aero_finish() -> i32 {
+    let o: ptr<void> = aero_out()
+    fprintf(o, "checks %.0f", (aero_checks as f64))
+    fprintf(o, " failures %.0f\n", (aero_failures as f64))
+    fflush(o)
+    if aero_failures > 0 {
+        return 1
+    }
+    return 0
+}
+
+# ---- CSV -------------------------------------------------------------------------------------
+
+export function aero_csv_open(path: string) -> ptr<void> {
+    return fopen(path, "w")
+}
+
+export function aero_csv_text(f: ptr<void>, s: string) -> void {
+    fputs(s, f)
+}
+
+export function aero_csv_num(f: ptr<void>, v: f64) -> void {
+    fprintf(f, "%.9g", v)
+}
+
+export function aero_csv_close(f: ptr<void>) -> void {
+    fclose(f)
+}
+
+
+# ================================================================================
+# from aero_theory.flow
+# ================================================================================
+# Closed-form and series reference results used by the tests and the documentation.
+# Every function names its source.
+
+
+export struct AeroLLT {
+    cl: f64,
+    cdi: f64,
+    e: f64,
+    a1: f64
+}
+
+# Prandtl lifting line, Glauert Fourier series (Anderson, Fundamentals of Aerodynamics, 6th ed.,
+# section 5.3, and the collocation procedure of Katz and Plotkin section 8). Wing with a straight
+# taper: chord c(y) = cr (1 - (1 - taper) |2y/b|), geometric incidence alpha (rad) constant over
+# the span, zero-lift angle alpha_l0 (rad), section lift slope a0 = 2 pi per rad.
+# Unknowns A_n, n = 1, 3, 5, ... (symmetric loading), n_terms of them, collocated at
+# theta_i = i pi / (2 n_terms), i = 1 .. n_terms.
+# Equation: alpha - alpha_l0 = sum A_n sin(n t) (n / sin t + 4 b / (a0 c(t)))
+# CL = pi AR A_1, CDi = pi AR sum n A_n^2, e = CL^2 / (pi AR CDi).
+export function aero_llt(b: f64, cr: f64, taper: f64, alpha: f64, alpha_l0: f64, n_terms: i32) -> AeroLLT {
+    let a0: f64 = 2.0 * aero_pi()
+    let n: i32 = n_terms
+    let m: ptr<f64> = aero_f64s(n * n)
+    let r: ptr<f64> = aero_f64s(n)
+    let s: f64 = 0.5 * b * cr * (1.0 + taper)
+    let ar: f64 = b * b / s
+    for i in 0 to n {
+        let t: f64 = ((i + 1) as f64) * aero_pi() / (2.0 * (n as f64))
+        let c: f64 = cr * (1.0 - (1.0 - taper) * aero_abs(cos(t)))
+        for k in 0 to n {
+            let nn: f64 = (2 * k + 1) as f64
+            m[i * n + k] = sin(nn * t) * (nn / sin(t) + 4.0 * b / (a0 * c))
+        }
+        r[i] = alpha - alpha_l0
+    }
+    aero_lu_solve(n, m, r)
+    let a1: f64 = r[0]
+    let mut sum: f64 = 0.0
+    for k in 0 to n {
+        sum = sum + ((2 * k + 1) as f64) * r[k] * r[k]
+    }
+    let cl: f64 = aero_pi() * ar * a1
+    let cdi: f64 = aero_pi() * ar * sum
+    return AeroLLT { cl: cl, cdi: cdi, e: cl * cl / (aero_pi() * ar * cdi), a1: a1 }
+}
+
+# Elliptic wing, small angle: CL_alpha = a0 / (1 + a0 / (pi AR)) with a0 = 2 pi, that is
+# 2 pi AR / (AR + 2). Anderson, Fundamentals of Aerodynamics, section 5.3 with tau = 0.
+export function aero_cla_elliptic(ar: f64) -> f64 {
+    return 2.0 * aero_pi() * ar / (ar + 2.0)
+}
+
+# Helmbold lift curve slope for an unswept wing, 2 pi AR / (2 + sqrt(AR^2 + 4)) per rad
+# (semi-empirical lifting surface fit; Torenbeek, Synthesis of Subsonic Airplane Design, 1982,
+# and Raymer, Aircraft Design: A Conceptual Approach, the lift curve slope equation at zero Mach number).
+export function aero_cla_helmbold(ar: f64) -> f64 {
+    return 2.0 * aero_pi() * ar / (2.0 + sqrt(ar * ar + 4.0))
+}
+
+# Induced drag coefficient with Oswald factor, CDi = CL^2 / (pi e AR). Anderson, Fundamentals of Aerodynamics, section 5.3.
+export function aero_cdi(cl: f64, ar: f64, e: f64) -> f64 {
+    return cl * cl / (aero_pi() * e * ar)
+}
+
+# Wieselsberger ground effect on induced drag as quoted by McCormick, Aerodynamics, Aeronautics
+# and Flight Mechanics, 2nd ed., chapter 4: CDi(h) / CDi(inf) = (16 h / b)^2 / (1 + (16 h / b)^2),
+# h the height of the wing above the ground. It is an approximation built from a single horseshoe
+# vortex. The test compares it to the vortex lattice and states the difference.
+export function aero_wieselsberger(h: f64, b: f64) -> f64 {
+    let x: f64 = 16.0 * h / b
+    return x * x / (1.0 + x * x)
+}
+
+# Induced drag ratio in ground effect for an exactly elliptic spanwise loading of fixed
+# circulation: D(h)/D(inf) with the image system (opposite sign, mirrored). The drag is the
+# Trefftz plane integral D = -(rho/2) int Gamma w_n ds (K&P section 12.4) with the downwash w
+# of the trailing vortex sheet and its image, evaluated by midpoint quadrature with n strips.
+# This is a quadrature of the continuous model, independent of the lattice discretization.
+export function aero_elliptic_ground_ratio(h_over_b: f64, n: i32) -> f64 {
+    let b: f64 = 1.0
+    let h: f64 = h_over_b * b
+    let ys: ptr<f64> = aero_f64s(n + 1)
+    let gm: ptr<f64> = aero_f64s(n)
+    let gk: ptr<f64> = aero_f64s(n + 1)
+    for k in 0 to (n + 1) {
+        ys[k] = -0.5 * b * cos(aero_pi() * (k as f64) / (n as f64))
+    }
+    for k in 0 to n {
+        let ym: f64 = 0.5 * (ys[k] + ys[k + 1])
+        let u: f64 = 2.0 * ym / b
+        let mut v: f64 = 1.0 - u * u
+        if v < 0.0 {
+            v = 0.0
+        }
+        gm[k] = sqrt(v)
+    }
+    for k in 0 to (n + 1) {
+        let mut gl: f64 = 0.0
+        let mut gr: f64 = 0.0
+        if k > 0 {
+            gl = gm[k - 1]
+        }
+        if k < n {
+            gr = gm[k]
+        }
+        gk[k] = gl - gr
+    }
+    let mut d0: f64 = 0.0
+    let mut d1: f64 = 0.0
+    for s in 0 to n {
+        let ym: f64 = 0.5 * (ys[s] + ys[s + 1])
+        let mut w0: f64 = 0.0
+        let mut w1: f64 = 0.0
+        for t in 0 to (n + 1) {
+            let dy: f64 = ym - ys[t]
+            let r2: f64 = dy * dy
+            if r2 > 1.0e-18 {
+                w0 = w0 + gk[t] * dy / (2.0 * aero_pi() * r2)
+            }
+            let r2i: f64 = dy * dy + 4.0 * h * h
+            w1 = w1 - gk[t] * dy / (2.0 * aero_pi() * r2i)
+        }
+        d0 = d0 - 0.5 * gm[s] * w0 * (ys[s + 1] - ys[s])
+        d1 = d1 - 0.5 * gm[s] * (w0 + w1) * (ys[s + 1] - ys[s])
+    }
+    return d1 / d0
+}
+
+# Thin airfoil theory lift slope 2 pi per rad (Anderson, Fundamentals of Aerodynamics, chapter 4).
+export function aero_thin_airfoil_cl(alpha: f64) -> f64 {
+    return 2.0 * aero_pi() * alpha
+}
+
+# Thin airfoil zero-lift angle of a NACA four digit mean line with maximum camber m and position
+# p: alpha_L0 = -(1/pi) integral_0^pi (dz/dx)(cos t - 1) dt (Anderson, Fundamentals of Aerodynamics, chapter 4), by midpoint
+# integration in theta with n points.
+export function aero_alpha_l0_naca(m: f64, p: f64, n: i32) -> f64 {
+    let mut sum: f64 = 0.0
+    for i in 0 to n {
+        let t: f64 = (((i as f64) + 0.5) / (n as f64)) * aero_pi()
+        let x: f64 = 0.5 * (1.0 - cos(t))
+        let mut dz: f64 = 0.0
+        if x < p {
+            dz = 2.0 * m / (p * p) * (p - x)
+        } else {
+            dz = 2.0 * m / ((1.0 - p) * (1.0 - p)) * (p - x)
+        }
+        sum = sum + dz * (cos(t) - 1.0)
+    }
+    return -(sum / (n as f64))
+}
+
+
+# ================================================================================
+# from aero_vlm.flow
+# ================================================================================
+# Vortex lattice method. Frame: x downstream, y right, z up, free stream along +x, ground z = 0.
+#
+# Method: Katz and Plotkin, Low-Speed Aerodynamics, 2nd ed., section 12.4 (horseshoe vortex
+# lattice). Each panel carries one horseshoe vortex. The bound segment lies on the panel
+# quarter-chord line, the two trailing legs run to infinity along +x, and the boundary
+# condition is applied at the three-quarter-chord point of the panel mid-span. The Kutta
+# condition is satisfied by the placement of the control point. The segment induced velocity is
+# the Biot-Savart law for a straight filament (K&P chapter 2). Semi-infinite legs use the limit
+# of the same law. Forces are Kutta-Joukowski forces on the bound segments, F = rho Gamma V x l
+# (K&P section 12.4, near-field force). Induced drag is also computed in the Trefftz plane
+# (K&P section 12.4, Trefftz plane drag), which is less sensitive to lattice detail.
+# Ground effect uses the method of images: the image of a vortex filament is the mirrored
+# filament with opposite circulation, so the velocity of the image system at P is
+# M V(M P) with M = diag(1, 1, -1) (K&P section 12.4; Katz, Race Car Aerodynamics, ch. 8).
+#
+# Limits: thin lifting surfaces only, no thickness, no viscosity, no separation, wake does not roll
+# up (legs stay straight along x), small camber and incidence. See docs/aero-structure.md.
+
+
+export struct AeroLattice {
+    cnt: ptr<i32>,
+    pa: ptr<f64>,
+    pb: ptr<f64>,
+    pc: ptr<f64>,
+    pn: ptr<f64>,
+    area: ptr<f64>,
+    gam: ptr<f64>,
+    fx: ptr<f64>,
+    fy: ptr<f64>,
+    fz: ptr<f64>,
+    soff: ptr<i32>,
+    snc: ptr<i32>,
+    sns: ptr<i32>,
+    tex: ptr<f64>,
+    tey: ptr<f64>,
+    tez: ptr<f64>,
+    maxp: i32,
+    maxs: i32
+}
+
+export struct AeroLoads {
+    fx: f64,
+    fy: f64,
+    fz: f64,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    cl: f64,
+    cd_nf: f64,
+    cdi: f64,
+    cy: f64,
+    cmx: f64,
+    cmy: f64,
+    cmz: f64,
+    lift: f64,
+    drag_tr: f64,
+    sref: f64
+}
+
+# Capacity: maxp panels, maxs surfaces (each at most 400 spanwise strips).
+export function aero_lat_new(maxp: i32, maxs: i32) -> AeroLattice {
+    return AeroLattice {
+        cnt: aero_i32s(4),
+        pa: aero_f64s(3 * maxp),
+        pb: aero_f64s(3 * maxp),
+        pc: aero_f64s(3 * maxp),
+        pn: aero_f64s(3 * maxp),
+        area: aero_f64s(maxp),
+        gam: aero_f64s(maxp),
+        fx: aero_f64s(maxp),
+        fy: aero_f64s(maxp),
+        fz: aero_f64s(maxp),
+        soff: aero_i32s(maxs),
+        snc: aero_i32s(maxs),
+        sns: aero_i32s(maxs),
+        tex: aero_f64s(401 * maxs),
+        tey: aero_f64s(401 * maxs),
+        tez: aero_f64s(401 * maxs),
+        maxp: maxp,
+        maxs: maxs
+    }
+}
+
+export function aero_lat_npanels(l: AeroLattice) -> i32 {
+    return l.cnt[0]
+}
+
+export function aero_lat_nsurf(l: AeroLattice) -> i32 {
+    return l.cnt[1]
+}
+
+# ---- Biot-Savart -------------------------------------------------------------------------------
+
+# Adds to o[0..2] the velocity at P of a unit-circulation straight filament from A to B.
+export function aero_seg_vel(px: f64, py: f64, pz: f64, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, o: ptr<f64>) -> void {
+    let r1x: f64 = px - ax
+    let r1y: f64 = py - ay
+    let r1z: f64 = pz - az
+    let r2x: f64 = px - bx
+    let r2y: f64 = py - by
+    let r2z: f64 = pz - bz
+    let cx: f64 = r1y * r2z - r1z * r2y
+    let cy: f64 = r1z * r2x - r1x * r2z
+    let cz: f64 = r1x * r2y - r1y * r2x
+    let c2: f64 = cx * cx + cy * cy + cz * cz
+    let r1s: f64 = r1x * r1x + r1y * r1y + r1z * r1z
+    let r2s: f64 = r2x * r2x + r2y * r2y + r2z * r2z
+    if c2 < 1.0e-12 * r1s * r2s {
+        return
+    }
+    if r1s < 1.0e-24 or r2s < 1.0e-24 {
+        return
+    }
+    let r0x: f64 = bx - ax
+    let r0y: f64 = by - ay
+    let r0z: f64 = bz - az
+    let r1n: f64 = sqrt(r1s)
+    let r2n: f64 = sqrt(r2s)
+    let d: f64 = r0x * (r1x / r1n - r2x / r2n) + r0y * (r1y / r1n - r2y / r2n) + r0z * (r1z / r1n - r2z / r2n)
+    let k: f64 = d / (4.0 * 3.141592653589793 * c2)
+    o[0] = o[0] + k * cx
+    o[1] = o[1] + k * cy
+    o[2] = o[2] + k * cz
+}
+
+# Adds the velocity at P of a unit filament from A to infinity along +x. Sign s multiplies it.
+export function aero_inf_vel(px: f64, py: f64, pz: f64, ax: f64, ay: f64, az: f64, s: f64, o: ptr<f64>) -> void {
+    let rx: f64 = px - ax
+    let ry: f64 = py - ay
+    let rz: f64 = pz - az
+    # u = (1,0,0). u x r = (0, -rz, ry).
+    let c2: f64 = ry * ry + rz * rz
+    let rn: f64 = sqrt(rx * rx + ry * ry + rz * rz)
+    if c2 < 1.0e-12 * rn * rn {
+        return
+    }
+    if rn < 1.0e-12 {
+        return
+    }
+    let k: f64 = s * (1.0 + rx / rn) / (4.0 * 3.141592653589793 * c2)
+    o[1] = o[1] - k * rz
+    o[2] = o[2] + k * ry
+}
+
+# Adds the velocity at P of a unit horseshoe: bound A to B, legs from B and A to infinity.
+export function aero_hs_vel(px: f64, py: f64, pz: f64, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, o: ptr<f64>) -> void {
+    aero_seg_vel(px, py, pz, ax, ay, az, bx, by, bz, o)
+    aero_inf_vel(px, py, pz, bx, by, bz, 1.0, o)
+    aero_inf_vel(px, py, pz, ax, ay, az, -1.0, o)
+}
+
+# Adds the velocity at P of a unit horseshoe, with the ground image when ground is 1.
+export function aero_hs_vel_ground(px: f64, py: f64, pz: f64, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, ground: i32, o: ptr<f64>) -> void {
+    aero_hs_vel(px, py, pz, ax, ay, az, bx, by, bz, o)
+    if ground == 1 {
+        let t: ptr<f64> = aero_f64s(3)
+        aero_hs_vel(px, py, -pz, ax, ay, az, bx, by, bz, t)
+        o[0] = o[0] + t[0]
+        o[1] = o[1] + t[1]
+        o[2] = o[2] - t[2]
+    }
+}
+
+# ---- Geometry ----------------------------------------------------------------------------------
+
+# NACA four digit mean camber line, ordinate over chord for x/c in [0,1]. m is the maximum camber
+# over chord, p its chordwise position (Abbott and von Doenhoff, Theory of Wing Sections).
+export function aero_camber(m: f64, p: f64, x: f64) -> f64 {
+    if m == 0.0 or p <= 0.0 {
+        return 0.0
+    }
+    if x < p {
+        return m / (p * p) * (2.0 * p * x - x * x)
+    }
+    return m / ((1.0 - p) * (1.0 - p)) * ((1.0 - 2.0 * p) + 2.0 * p * x - x * x)
+}
+
+# Spanwise spacing blend: 0 is uniform, 1 is full cosine. Cosine spacing makes very narrow tip
+# panels, and a horseshoe panel much narrower than its chord is ill conditioned (the spanwise
+# circulation oscillates and the drag integrals fail to converge). The default is uniform.
+let mut aero_span_blend: f64 = 0.0
+
+export function aero_set_span_blend(b: f64) -> void {
+    aero_span_blend = b
+}
+
+export function aero_span_t(t: f64) -> f64 {
+    return (1.0 - aero_span_blend) * t + aero_span_blend * 0.5 * (1.0 - cos(3.141592653589793 * t))
+}
+
+# Cosine spacing, parameter t in [0,1].
+export function aero_cosine(t: f64) -> f64 {
+    return 0.5 * (1.0 - cos(3.141592653589793 * t))
+}
+
+# Add one lifting surface from nsec sections (sy ascending, left to right). Per section: leading
+# edge x (sx) and z (sz), chord (sc), incidence in rad (st, positive leading edge up), NACA
+# camber m (sm) and position p (sp). Values are linearly interpolated in y. nc chordwise and ns
+# spanwise panels, spaced by aero_span_blend (spanwise) and cosine (chordwise). Returns the
+# surface index.
+export function aero_lat_add_surface(l: AeroLattice, nsec: i32, sy: ptr<f64>, sx: ptr<f64>, sz: ptr<f64>, sc: ptr<f64>, st: ptr<f64>, sm: ptr<f64>, sp: ptr<f64>, nc: i32, ns: i32) -> i32 {
+    let s: i32 = l.cnt[1]
+    let off: i32 = l.cnt[0]
+    l.soff[s] = off
+    l.snc[s] = nc
+    l.sns[s] = ns
+    let nn: i32 = (nc + 1) * (ns + 1)
+    let gx: ptr<f64> = aero_f64s(nn)
+    let gy: ptr<f64> = aero_f64s(nn)
+    let gz: ptr<f64> = aero_f64s(nn)
+    let y0: f64 = sy[0]
+    let y1: f64 = sy[nsec - 1]
+    for j in 0 to (ns + 1) {
+        let y: f64 = y0 + (y1 - y0) * aero_span_t((j as f64) / (ns as f64))
+        let mut k: i32 = 0
+        while k < nsec - 2 and y > sy[k + 1] {
+            k = k + 1
+        }
+        let w: f64 = (y - sy[k]) / (sy[k + 1] - sy[k])
+        let xle: f64 = sx[k] + w * (sx[k + 1] - sx[k])
+        let zle: f64 = sz[k] + w * (sz[k + 1] - sz[k])
+        let ch: f64 = sc[k] + w * (sc[k + 1] - sc[k])
+        let th: f64 = st[k] + w * (st[k + 1] - st[k])
+        let m: f64 = sm[k] + w * (sm[k + 1] - sm[k])
+        let p: f64 = sp[k] + w * (sp[k + 1] - sp[k])
+        for i in 0 to (nc + 1) {
+            let xc: f64 = aero_cosine((i as f64) / (nc as f64))
+            let xl: f64 = xc * ch
+            let zl: f64 = aero_camber(m, p, xc) * ch
+            let id: i32 = i * (ns + 1) + j
+            gx[id] = xle + xl * cos(th) + zl * sin(th)
+            gy[id] = y
+            gz[id] = zle - xl * sin(th) + zl * cos(th)
+        }
+    }
+    for i in 0 to nc {
+        for j in 0 to ns {
+            let i1: i32 = i * (ns + 1) + j
+            let i2: i32 = i * (ns + 1) + j + 1
+            let i3: i32 = (i + 1) * (ns + 1) + j + 1
+            let i4: i32 = (i + 1) * (ns + 1) + j
+            let id: i32 = off + i * ns + j
+            l.pa[3 * id] = gx[i1] + 0.25 * (gx[i4] - gx[i1])
+            l.pa[3 * id + 1] = gy[i1] + 0.25 * (gy[i4] - gy[i1])
+            l.pa[3 * id + 2] = gz[i1] + 0.25 * (gz[i4] - gz[i1])
+            l.pb[3 * id] = gx[i2] + 0.25 * (gx[i3] - gx[i2])
+            l.pb[3 * id + 1] = gy[i2] + 0.25 * (gy[i3] - gy[i2])
+            l.pb[3 * id + 2] = gz[i2] + 0.25 * (gz[i3] - gz[i2])
+            let cxl: f64 = gx[i1] + 0.75 * (gx[i4] - gx[i1])
+            let cyl: f64 = gy[i1] + 0.75 * (gy[i4] - gy[i1])
+            let czl: f64 = gz[i1] + 0.75 * (gz[i4] - gz[i1])
+            let cxr: f64 = gx[i2] + 0.75 * (gx[i3] - gx[i2])
+            let cyr: f64 = gy[i2] + 0.75 * (gy[i3] - gy[i2])
+            let czr: f64 = gz[i2] + 0.75 * (gz[i3] - gz[i2])
+            l.pc[3 * id] = 0.5 * (cxl + cxr)
+            l.pc[3 * id + 1] = 0.5 * (cyl + cyr)
+            l.pc[3 * id + 2] = 0.5 * (czl + czr)
+            # normal from the diagonals: (P4 - P2) x (P3 - P1), up for a flat panel
+            let d1x: f64 = gx[i4] - gx[i2]
+            let d1y: f64 = gy[i4] - gy[i2]
+            let d1z: f64 = gz[i4] - gz[i2]
+            let d2x: f64 = gx[i3] - gx[i1]
+            let d2y: f64 = gy[i3] - gy[i1]
+            let d2z: f64 = gz[i3] - gz[i1]
+            let nx: f64 = d1y * d2z - d1z * d2y
+            let ny: f64 = d1z * d2x - d1x * d2z
+            let nz: f64 = d1x * d2y - d1y * d2x
+            let nl: f64 = sqrt(nx * nx + ny * ny + nz * nz)
+            l.pn[3 * id] = nx / nl
+            l.pn[3 * id + 1] = ny / nl
+            l.pn[3 * id + 2] = nz / nl
+            l.area[id] = 0.5 * nl
+        }
+    }
+    # Trailing edge nodes of the last row, used by the Trefftz plane integral.
+    for j in 0 to (ns + 1) {
+        let id: i32 = nc * (ns + 1) + j
+        l.tex[s * 401 + j] = gx[id]
+        l.tey[s * 401 + j] = gy[id]
+        l.tez[s * 401 + j] = gz[id]
+    }
+    l.cnt[0] = off + nc * ns
+    l.cnt[1] = s + 1
+    return s
+}
+
+# Trapezoidal wing: span b, root chord cr, tip chord ct, leading edge sweep (rad), dihedral (rad),
+# linear twist at the tip (rad, positive leading edge up), incidence of the whole wing (rad),
+# NACA camber m and position p. Leading edge of the root at (xle, 0, zle).
+export function aero_lat_add_trapezoid(l: AeroLattice, b: f64, cr: f64, ct: f64, sweep: f64, dihedral: f64, twist_tip: f64, incid: f64, m: f64, p: f64, xle: f64, zle: f64, nc: i32, ns: i32) -> i32 {
+    let sy: ptr<f64> = aero_f64s(3)
+    let sx: ptr<f64> = aero_f64s(3)
+    let sz: ptr<f64> = aero_f64s(3)
+    let sc: ptr<f64> = aero_f64s(3)
+    let st: ptr<f64> = aero_f64s(3)
+    let sm: ptr<f64> = aero_f64s(3)
+    let sp: ptr<f64> = aero_f64s(3)
+    for k in 0 to 3 {
+        let y: f64 = -0.5 * b + 0.5 * b * (k as f64)
+        let a: f64 = aero_abs(y)
+        sy[k] = y
+        sx[k] = xle + a * tan(sweep)
+        sz[k] = zle + a * tan(dihedral)
+        sc[k] = cr + (ct - cr) * a / (0.5 * b)
+        st[k] = incid + twist_tip * a / (0.5 * b)
+        sm[k] = m
+        sp[k] = p
+    }
+    return aero_lat_add_surface(l, 3, sy, sx, sz, sc, st, sm, sp, nc, ns)
+}
+
+function aero_max_zero(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0
+    }
+    return x
+}
+
+# Elliptic planform with the quarter-chord line straight: chord(y) = c0 sqrt(1 - (2y/b)^2).
+# Built from 41 sections. Root chord c0. Planform area is pi b c0 / 4.
+export function aero_lat_add_ellipse(l: AeroLattice, b: f64, c0: f64, incid: f64, xle_root: f64, zle: f64, nc: i32, ns: i32) -> i32 {
+    let n: i32 = 41
+    let sy: ptr<f64> = aero_f64s(n)
+    let sx: ptr<f64> = aero_f64s(n)
+    let sz: ptr<f64> = aero_f64s(n)
+    let sc: ptr<f64> = aero_f64s(n)
+    let st: ptr<f64> = aero_f64s(n)
+    let sm: ptr<f64> = aero_f64s(n)
+    let sp: ptr<f64> = aero_f64s(n)
+    for k in 0 to n {
+        let t: f64 = (k as f64) / ((n - 1) as f64)
+        let y: f64 = -0.5 * b * cos(3.141592653589793 * t)
+        let u: f64 = 2.0 * y / b
+        let mut ch: f64 = c0 * sqrt(aero_max_zero(1.0 - u * u))
+        if ch < 1.0e-6 * c0 {
+            ch = 1.0e-6 * c0
+        }
+        sy[k] = y
+        sx[k] = xle_root + 0.25 * c0 - 0.25 * ch
+        sz[k] = zle
+        sc[k] = ch
+        st[k] = incid
+        sm[k] = 0.0
+        sp[k] = 0.4
+    }
+    return aero_lat_add_surface(l, n, sy, sx, sz, sc, st, sm, sp, nc, ns)
+}
+
+# Main element plus a slotted flap, as stacked lattices. The main element has chord (1 - cf) c and
+# no camber. The flap starts at the main trailing edge shifted by (gap_x, gap_z) (chord
+# fractions, x positive aft, z positive up) and is deflected by defl (rad, positive trailing edge
+# down). Returns the main surface index. The flap is the next index.
+export function aero_lat_add_flapped(l: AeroLattice, b: f64, c: f64, cf: f64, defl: f64, gap_x: f64, gap_z: f64, incid: f64, xle: f64, zle: f64, nc_main: i32, nc_flap: i32, ns: i32) -> i32 {
+    let sy: ptr<f64> = aero_f64s(2)
+    let sx: ptr<f64> = aero_f64s(2)
+    let sz: ptr<f64> = aero_f64s(2)
+    let sc: ptr<f64> = aero_f64s(2)
+    let st: ptr<f64> = aero_f64s(2)
+    let sm: ptr<f64> = aero_f64s(2)
+    let sp: ptr<f64> = aero_f64s(2)
+    for k in 0 to 2 {
+        sy[k] = -0.5 * b + b * (k as f64)
+        sx[k] = xle
+        sz[k] = zle
+        sc[k] = (1.0 - cf) * c
+        st[k] = incid
+        sm[k] = 0.0
+        sp[k] = 0.4
+    }
+    let main_s: i32 = aero_lat_add_surface(l, 2, sy, sx, sz, sc, st, sm, sp, nc_main, ns)
+    let cm: f64 = (1.0 - cf) * c
+    let fxle: f64 = xle + cm * cos(incid) + gap_x * c
+    let fzle: f64 = zle - cm * sin(incid) + gap_z * c
+    for k in 0 to 2 {
+        sx[k] = fxle
+        sz[k] = fzle
+        sc[k] = cf * c
+        st[k] = incid + defl
+    }
+    aero_lat_add_surface(l, 2, sy, sx, sz, sc, st, sm, sp, nc_flap, ns)
+    return main_s
+}
+
+# Rotate point p about c: roll about x, then pitch about y (positive nose up: the leading edge
+# rises), then yaw about z.
+export function aero_pose_point(c: ptr<f64>, roll: f64, pitch: f64, yaw: f64, p: ptr<f64>) -> void {
+    let dx: f64 = p[0] - c[0]
+    let dy: f64 = p[1] - c[1]
+    let dz: f64 = p[2] - c[2]
+    let y1: f64 = dy * cos(roll) - dz * sin(roll)
+    let z1: f64 = dy * sin(roll) + dz * cos(roll)
+    let x2: f64 = dx * cos(pitch) + z1 * sin(pitch)
+    let z2: f64 = -dx * sin(pitch) + z1 * cos(pitch)
+    let x3: f64 = x2 * cos(yaw) - y1 * sin(yaw)
+    let y3: f64 = x2 * sin(yaw) + y1 * cos(yaw)
+    p[0] = c[0] + x3
+    p[1] = c[1] + y3
+    p[2] = c[2] + z2
+}
+
+# Rigid pose of everything in the lattice about (cx,cy,cz), then a translation (tx,ty,tz).
+export function aero_lat_pose(l: AeroLattice, cx: f64, cy: f64, cz: f64, roll: f64, pitch: f64, yaw: f64, tx: f64, ty: f64, tz: f64) -> void {
+    let c: ptr<f64> = aero_f64s(3)
+    c[0] = cx
+    c[1] = cy
+    c[2] = cz
+    let z: ptr<f64> = aero_f64s(3)
+    let q: ptr<f64> = aero_f64s(3)
+    let n: i32 = l.cnt[0]
+    for i in 0 to n {
+        for k in 0 to 3 {
+            q[k] = l.pa[3 * i + k]
+        }
+        aero_pose_point(c, roll, pitch, yaw, q)
+        l.pa[3 * i] = q[0] + tx
+        l.pa[3 * i + 1] = q[1] + ty
+        l.pa[3 * i + 2] = q[2] + tz
+        for k in 0 to 3 {
+            q[k] = l.pb[3 * i + k]
+        }
+        aero_pose_point(c, roll, pitch, yaw, q)
+        l.pb[3 * i] = q[0] + tx
+        l.pb[3 * i + 1] = q[1] + ty
+        l.pb[3 * i + 2] = q[2] + tz
+        for k in 0 to 3 {
+            q[k] = l.pc[3 * i + k]
+        }
+        aero_pose_point(c, roll, pitch, yaw, q)
+        l.pc[3 * i] = q[0] + tx
+        l.pc[3 * i + 1] = q[1] + ty
+        l.pc[3 * i + 2] = q[2] + tz
+        for k in 0 to 3 {
+            q[k] = l.pn[3 * i + k]
+        }
+        aero_pose_point(z, roll, pitch, yaw, q)
+        l.pn[3 * i] = q[0]
+        l.pn[3 * i + 1] = q[1]
+        l.pn[3 * i + 2] = q[2]
+    }
+    let ns: i32 = l.cnt[1]
+    for s in 0 to ns {
+        for j in 0 to (l.sns[s] + 1) {
+            let id: i32 = s * 401 + j
+            q[0] = l.tex[id]
+            q[1] = l.tey[id]
+            q[2] = l.tez[id]
+            aero_pose_point(c, roll, pitch, yaw, q)
+            l.tex[id] = q[0] + tx
+            l.tey[id] = q[1] + ty
+            l.tez[id] = q[2] + tz
+        }
+    }
+}
+
+# ---- Solve -------------------------------------------------------------------------------------
+
+# Solve for the circulations. ground = 1 adds the image system for the plane z = 0. The free
+# stream is (1,0,0) with unit speed, so gam is Gamma / V_inf in metres. Returns 0 on success.
+export function aero_lat_solve(l: AeroLattice, ground: i32) -> i32 {
+    let n: i32 = l.cnt[0]
+    let a: ptr<f64> = aero_f64s(n * n)
+    let b: ptr<f64> = aero_f64s(n)
+    let v: ptr<f64> = aero_f64s(3)
+    for i in 0 to n {
+        let px: f64 = l.pc[3 * i]
+        let py: f64 = l.pc[3 * i + 1]
+        let pz: f64 = l.pc[3 * i + 2]
+        let nx: f64 = l.pn[3 * i]
+        let ny: f64 = l.pn[3 * i + 1]
+        let nz: f64 = l.pn[3 * i + 2]
+        for j in 0 to n {
+            v[0] = 0.0
+            v[1] = 0.0
+            v[2] = 0.0
+            aero_hs_vel_ground(px, py, pz, l.pa[3 * j], l.pa[3 * j + 1], l.pa[3 * j + 2], l.pb[3 * j], l.pb[3 * j + 1], l.pb[3 * j + 2], ground, v)
+            a[i * n + j] = nx * v[0] + ny * v[1] + nz * v[2]
+        }
+        b[i] = -nx
+    }
+    let st: i32 = aero_lu_solve(n, a, b)
+    for i in 0 to n {
+        l.gam[i] = b[i]
+    }
+    return st
+}
+
+# Induced velocity (per unit free stream speed) at a point, written to o[0..2].
+export function aero_lat_induced(l: AeroLattice, px: f64, py: f64, pz: f64, ground: i32, o: ptr<f64>) -> void {
+    o[0] = 0.0
+    o[1] = 0.0
+    o[2] = 0.0
+    let n: i32 = l.cnt[0]
+    let v: ptr<f64> = aero_f64s(3)
+    for j in 0 to n {
+        v[0] = 0.0
+        v[1] = 0.0
+        v[2] = 0.0
+        aero_hs_vel_ground(px, py, pz, l.pa[3 * j], l.pa[3 * j + 1], l.pa[3 * j + 2], l.pb[3 * j], l.pb[3 * j + 1], l.pb[3 * j + 2], ground, v)
+        o[0] = o[0] + l.gam[j] * v[0]
+        o[1] = o[1] + l.gam[j] * v[1]
+        o[2] = o[2] + l.gam[j] * v[2]
+    }
+}
+
+# Projected planform area (onto z = 0) of all panels.
+export function aero_lat_area(l: AeroLattice) -> f64 {
+    let mut s: f64 = 0.0
+    for i in 0 to l.cnt[0] {
+        s = s + l.area[i] * aero_abs(l.pn[3 * i + 2])
+    }
+    return s
+}
+
+# Forces and moments. rho in kg/m^3, vinf in m/s. Moments are about (xr, yr, zr). The panel force
+# arrays fx, fy, fz (newtons) are left in the lattice for per-surface sums. Lift is the z force,
+# drag the x force, side force the y force. Coefficients use q = rho vinf^2 / 2 and sref (the
+# projected area when sref <= 0) and cref for moments.
+export function aero_lat_loads(l: AeroLattice, ground: i32, rho: f64, vinf: f64, sref: f64, cref: f64, xr: f64, yr: f64, zr: f64) -> AeroLoads {
+    let n: i32 = l.cnt[0]
+    let q: f64 = 0.5 * rho * vinf * vinf
+    let ind: ptr<f64> = aero_f64s(3)
+    let mut fx: f64 = 0.0
+    let mut fy: f64 = 0.0
+    let mut fz: f64 = 0.0
+    let mut mx: f64 = 0.0
+    let mut my: f64 = 0.0
+    let mut mz: f64 = 0.0
+    for j in 0 to n {
+        let mx0: f64 = 0.5 * (l.pa[3 * j] + l.pb[3 * j])
+        let my0: f64 = 0.5 * (l.pa[3 * j + 1] + l.pb[3 * j + 1])
+        let mz0: f64 = 0.5 * (l.pa[3 * j + 2] + l.pb[3 * j + 2])
+        aero_lat_induced(l, mx0, my0, mz0, ground, ind)
+        let vx: f64 = 1.0 + ind[0]
+        let vy: f64 = ind[1]
+        let vz: f64 = ind[2]
+        let lx: f64 = l.pb[3 * j] - l.pa[3 * j]
+        let ly: f64 = l.pb[3 * j + 1] - l.pa[3 * j + 1]
+        let lz: f64 = l.pb[3 * j + 2] - l.pa[3 * j + 2]
+        # F = rho Gamma V x l with Gamma = gam vinf and V = vinf (vx, vy, vz)
+        let k: f64 = rho * vinf * vinf * l.gam[j]
+        let ffx: f64 = k * (vy * lz - vz * ly)
+        let ffy: f64 = k * (vz * lx - vx * lz)
+        let ffz: f64 = k * (vx * ly - vy * lx)
+        l.fx[j] = ffx
+        l.fy[j] = ffy
+        l.fz[j] = ffz
+        fx = fx + ffx
+        fy = fy + ffy
+        fz = fz + ffz
+        let rx: f64 = mx0 - xr
+        let ry: f64 = my0 - yr
+        let rz: f64 = mz0 - zr
+        mx = mx + ry * ffz - rz * ffy
+        my = my + rz * ffx - rx * ffz
+        mz = mz + rx * ffy - ry * ffx
+    }
+    let dtr: f64 = aero_lat_trefftz(l, ground, rho, vinf)
+    let mut sr: f64 = sref
+    if sr <= 0.0 {
+        sr = aero_lat_area(l)
+    }
+    return AeroLoads {
+        fx: fx,
+        fy: fy,
+        fz: fz,
+        mx: mx,
+        my: my,
+        mz: mz,
+        cl: fz / (q * sr),
+        cd_nf: fx / (q * sr),
+        cdi: dtr / (q * sr),
+        cy: fy / (q * sr),
+        cmx: mx / (q * sr * cref),
+        cmy: my / (q * sr * cref),
+        cmz: mz / (q * sr * cref),
+        lift: fz,
+        drag_tr: dtr,
+        sref: sr
+    }
+}
+
+# Trefftz plane induced drag in newtons: D = -(rho/2) sum Gamma_s (w . n_s) l_s over the wake
+# sheet segments of every surface, with w from every trailing vortex line of every surface and,
+# with ground = 1, from their images (opposite sign, mirrored in z = 0). Each surface
+# contributes nodes (y_k, z_k) with line strength g_k = Gamma_{k-1} - Gamma_k, where Gamma_k is
+# the sum of the chordwise circulations of strip k (K&P section 12.4). The trailing lines are
+# taken at the trailing edge nodes of the last chordwise row.
+export function aero_lat_trefftz(l: AeroLattice, ground: i32, rho: f64, vinf: f64) -> f64 {
+    let ns: i32 = l.cnt[1]
+    let mut nt: i32 = 0
+    let mut nstrip: i32 = 0
+    for s in 0 to ns {
+        nt = nt + l.sns[s] + 1
+        nstrip = nstrip + l.sns[s]
+    }
+    let vy: ptr<f64> = aero_f64s(nt)
+    let vz: ptr<f64> = aero_f64s(nt)
+    let vg: ptr<f64> = aero_f64s(nt)
+    let gs: ptr<f64> = aero_f64s(nstrip)
+    let mut k0: i32 = 0
+    let mut idx: i32 = 0
+    for s in 0 to ns {
+        let nj: i32 = l.sns[s]
+        let nc: i32 = l.snc[s]
+        let off: i32 = l.soff[s]
+        for j in 0 to nj {
+            let mut g: f64 = 0.0
+            for i in 0 to nc {
+                g = g + l.gam[off + i * nj + j]
+            }
+            gs[k0 + j] = g
+        }
+        for j in 0 to (nj + 1) {
+            let mut gl: f64 = 0.0
+            let mut gr: f64 = 0.0
+            if j > 0 {
+                gl = gs[k0 + j - 1]
+            }
+            if j < nj {
+                gr = gs[k0 + j]
+            }
+            vy[idx] = l.tey[s * 401 + j]
+            vz[idx] = l.tez[s * 401 + j]
+            vg[idx] = (gl - gr) * vinf
+            idx = idx + 1
+        }
+        k0 = k0 + nj
+    }
+    let mut d: f64 = 0.0
+    let mut sk: i32 = 0
+    for s in 0 to ns {
+        let nj: i32 = l.sns[s]
+        for j in 0 to nj {
+            let ya: f64 = l.tey[s * 401 + j]
+            let za: f64 = l.tez[s * 401 + j]
+            let yb: f64 = l.tey[s * 401 + j + 1]
+            let zb: f64 = l.tez[s * 401 + j + 1]
+            let ym: f64 = 0.5 * (ya + yb)
+            let zm: f64 = 0.5 * (za + zb)
+            let mut wy: f64 = 0.0
+            let mut wz: f64 = 0.0
+            for t in 0 to nt {
+                let dy: f64 = ym - vy[t]
+                let dz: f64 = zm - vz[t]
+                let r2: f64 = dy * dy + dz * dz
+                if r2 > 1.0e-18 {
+                    wy = wy - vg[t] * dz / (2.0 * 3.141592653589793 * r2)
+                    wz = wz + vg[t] * dy / (2.0 * 3.141592653589793 * r2)
+                }
+                if ground == 1 {
+                    let dzi: f64 = zm + vz[t]
+                    let r2i: f64 = dy * dy + dzi * dzi
+                    if r2i > 1.0e-18 {
+                        wy = wy + vg[t] * dzi / (2.0 * 3.141592653589793 * r2i)
+                        wz = wz - vg[t] * dy / (2.0 * 3.141592653589793 * r2i)
+                    }
+                }
+            }
+            # segment tangent (dys, dzs), normal (-dzs, dys): (w . n) l = wy (-dzs) + wz dys
+            let dys: f64 = yb - ya
+            let dzs: f64 = zb - za
+            d = d - 0.5 * rho * gs[sk + j] * vinf * (wy * (-dzs) + wz * dys)
+        }
+        sk = sk + nj
+    }
+    return d
+}
+
+
+# ================================================================================
+# from aero_panel.flow
+# ================================================================================
+# Surface panel method with constant-strength source and doublet panels (Morino Dirichlet
+# formulation) and a Kutta condition through a doublet wake. Katz and Plotkin, Low-Speed
+# Aerodynamics, 2nd ed., chapter 9 (general formulation) and chapter 10 (constant strength
+# source and doublet, section 10.4 and 10.5; wake and Kutta condition section 10.2.3 and 13.2).
+# Frame: x downstream (free stream +x), y right, z up, ground z = 0.
+#
+# Formulation. The perturbation potential inside the body is zero. For a panel j with source
+# strength sigma_j = -V_inf . n_j (n_j outward) and doublet strength mu_j, the potential at a
+# point just inside panel i is
+#   sum_j C_ij mu_j + sum_w W_iw (mu_up(w) - mu_lo(w)) + sum_j B_ij sigma_j = 0
+# with C_ii = +1/2, C_ij = -Omega_ij/(4 pi) (Omega the solid angle subtended by panel j, positive
+# for a point on the +n side), and B_ij = -(1/4 pi) integral_j dS / r. The wake panel strength is
+# mu_w = mu_up - mu_lo at the trailing edge (Morino). On the surface the perturbation potential
+# is -mu, so the tangential velocity is V_inf,t - grad_s mu and Cp = 1 - |V|^2 / V_inf^2.
+# The integral of 1/r over a flat polygon is the closed form of Hess and Smith (1967) as given
+# by Newman, J. Ship Research 30(1), 1986: sum over edges of
+# ((y - y1)(x2 - x1) - (x - x1)(y2 - y1)) / d * ln((r1 + r2 + d) / (r1 + r2 - d)) - z Omega,
+# in the panel frame. The test aero_test_primitives.flow checks it against quadrature.
+# Ground effect: the image of the potential is the potential evaluated at the mirrored field
+# point, phi(x,y,z) + phi(x,y,-z), which has zero normal velocity on z = 0.
+#
+# Limits: inviscid and irrotational, attached flow only (no separation, no wake roll-up), planar
+# or lightly warped panels, tangential velocity from a least-squares gradient of the doublet
+# strength so Cp near sharp edges is less accurate than away from them.
+
+
+export struct AeroMesh {
+    cnt: ptr<i32>,
+    nd: ptr<f64>,
+    pv: ptr<i32>,
+    pc: ptr<f64>,
+    pn: ptr<f64>,
+    pe: ptr<f64>,
+    pa: ptr<f64>,
+    wv: ptr<f64>,
+    wup: ptr<i32>,
+    wlo: ptr<i32>,
+    wta: ptr<i32>,
+    wtb: ptr<i32>,
+    par: ptr<f64>,
+    mu: ptr<f64>,
+    cp: ptr<f64>,
+    nb: ptr<i32>,
+    nbc: ptr<i32>,
+    maxn: i32,
+    maxp: i32,
+    maxw: i32
+}
+
+export function aero_mesh_new(maxn: i32, maxp: i32, maxw: i32) -> AeroMesh {
+    return AeroMesh {
+        cnt: aero_i32s(8),
+        nd: aero_f64s(3 * maxn),
+        pv: aero_i32s(4 * maxp),
+        pc: aero_f64s(3 * maxp),
+        pn: aero_f64s(3 * maxp),
+        pe: aero_f64s(3 * maxp),
+        pa: aero_f64s(maxp),
+        wv: aero_f64s(12 * maxw),
+        wup: aero_i32s(maxw),
+        wlo: aero_i32s(maxw),
+        wta: aero_i32s(maxw),
+        wtb: aero_i32s(maxw),
+        par: aero_f64s(8),
+        mu: aero_f64s(maxp),
+        cp: aero_f64s(maxp),
+        nb: aero_i32s(16 * maxp),
+        nbc: aero_i32s(maxp),
+        maxn: maxn,
+        maxp: maxp,
+        maxw: maxw
+    }
+}
+
+export function aero_mesh_nnodes(m: AeroMesh) -> i32 {
+    return m.cnt[0]
+}
+
+export function aero_mesh_npanels(m: AeroMesh) -> i32 {
+    return m.cnt[1]
+}
+
+export function aero_mesh_nwake(m: AeroMesh) -> i32 {
+    return m.cnt[2]
+}
+
+# Add a node, merging with an existing node closer than 1e-9 m. Returns the node id.
+export function aero_mesh_node(m: AeroMesh, x: f64, y: f64, z: f64) -> i32 {
+    let n: i32 = m.cnt[0]
+    for i in 0 to n {
+        let dx: f64 = m.nd[3 * i] - x
+        let dy: f64 = m.nd[3 * i + 1] - y
+        let dz: f64 = m.nd[3 * i + 2] - z
+        if dx * dx + dy * dy + dz * dz < 1.0e-18 {
+            return i
+        }
+    }
+    m.nd[3 * n] = x
+    m.nd[3 * n + 1] = y
+    m.nd[3 * n + 2] = z
+    m.cnt[0] = n + 1
+    return n
+}
+
+# Add a quadrilateral or, when ids repeat, a triangle. Vertices are counterclockwise seen from
+# the outside only if the caller ordered them so (orientation is fixed globally in finalize).
+export function aero_mesh_poly(m: AeroMesh, a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let v: ptr<i32> = aero_i32s(4)
+    let mut k: i32 = 0
+    v[0] = a
+    v[1] = b
+    v[2] = c
+    v[3] = d
+    let u: ptr<i32> = aero_i32s(4)
+    for i in 0 to 4 {
+        let cur: i32 = v[i]
+        let nxt: i32 = v[(i + 1) % 4]
+        if cur != nxt {
+            u[k] = cur
+            k = k + 1
+        }
+    }
+    if k < 3 {
+        return -1
+    }
+    let p: i32 = m.cnt[1]
+    for i in 0 to 4 {
+        m.pv[4 * p + i] = -1
+    }
+    for i in 0 to k {
+        m.pv[4 * p + i] = u[i]
+    }
+    m.cnt[1] = p + 1
+    return p
+}
+
+# Rigid pose of every node (see aero_vlm.aero_pose_point for the convention).
+export function aero_mesh_pose(m: AeroMesh, cx: f64, cy: f64, cz: f64, roll: f64, pitch: f64, yaw: f64, tx: f64, ty: f64, tz: f64) -> void {
+    for i in 0 to m.cnt[0] {
+        let dx: f64 = m.nd[3 * i] - cx
+        let dy: f64 = m.nd[3 * i + 1] - cy
+        let dz: f64 = m.nd[3 * i + 2] - cz
+        let y1: f64 = dy * cos(roll) - dz * sin(roll)
+        let z1: f64 = dy * sin(roll) + dz * cos(roll)
+        let x2: f64 = dx * cos(pitch) + z1 * sin(pitch)
+        let z2: f64 = -dx * sin(pitch) + z1 * cos(pitch)
+        m.nd[3 * i] = cx + x2 * cos(yaw) - y1 * sin(yaw) + tx
+        m.nd[3 * i + 1] = cy + x2 * sin(yaw) + y1 * cos(yaw) + ty
+        m.nd[3 * i + 2] = cz + z2 + tz
+    }
+}
+
+# Geometry of panel p from its nodes: centroid, outward-pointing normal for counterclockwise
+# vertex order, area, and the in-plane axis e1.
+function aero_mesh_geom(m: AeroMesh, p: i32) -> void {
+    let mut nv: i32 = 3
+    if m.pv[4 * p + 3] >= 0 {
+        nv = 4
+    }
+    let mut cx: f64 = 0.0
+    let mut cy: f64 = 0.0
+    let mut cz: f64 = 0.0
+    for i in 0 to nv {
+        let v: i32 = m.pv[4 * p + i]
+        cx = cx + m.nd[3 * v]
+        cy = cy + m.nd[3 * v + 1]
+        cz = cz + m.nd[3 * v + 2]
+    }
+    cx = cx / (nv as f64)
+    cy = cy / (nv as f64)
+    cz = cz / (nv as f64)
+    let v0: i32 = m.pv[4 * p]
+    let v1: i32 = m.pv[4 * p + 1]
+    let v2: i32 = m.pv[4 * p + 2]
+    let mut ux: f64 = 0.0
+    let mut uy: f64 = 0.0
+    let mut uz: f64 = 0.0
+    let mut wx: f64 = 0.0
+    let mut wy: f64 = 0.0
+    let mut wz: f64 = 0.0
+    if nv == 4 {
+        let v3: i32 = m.pv[4 * p + 3]
+        ux = m.nd[3 * v2] - m.nd[3 * v0]
+        uy = m.nd[3 * v2 + 1] - m.nd[3 * v0 + 1]
+        uz = m.nd[3 * v2 + 2] - m.nd[3 * v0 + 2]
+        wx = m.nd[3 * v3] - m.nd[3 * v1]
+        wy = m.nd[3 * v3 + 1] - m.nd[3 * v1 + 1]
+        wz = m.nd[3 * v3 + 2] - m.nd[3 * v1 + 2]
+    } else {
+        ux = m.nd[3 * v1] - m.nd[3 * v0]
+        uy = m.nd[3 * v1 + 1] - m.nd[3 * v0 + 1]
+        uz = m.nd[3 * v1 + 2] - m.nd[3 * v0 + 2]
+        wx = m.nd[3 * v2] - m.nd[3 * v0]
+        wy = m.nd[3 * v2 + 1] - m.nd[3 * v0 + 1]
+        wz = m.nd[3 * v2 + 2] - m.nd[3 * v0 + 2]
+    }
+    let nx: f64 = uy * wz - uz * wy
+    let ny: f64 = uz * wx - ux * wz
+    let nz: f64 = ux * wy - uy * wx
+    let nl: f64 = sqrt(nx * nx + ny * ny + nz * nz)
+    m.pc[3 * p] = cx
+    m.pc[3 * p + 1] = cy
+    m.pc[3 * p + 2] = cz
+    m.pn[3 * p] = nx / nl
+    m.pn[3 * p + 1] = ny / nl
+    m.pn[3 * p + 2] = nz / nl
+    m.pa[p] = 0.5 * nl
+    # e1: first edge direction made orthogonal to n
+    let ex: f64 = m.nd[3 * v1] - m.nd[3 * v0]
+    let ey: f64 = m.nd[3 * v1 + 1] - m.nd[3 * v0 + 1]
+    let ez: f64 = m.nd[3 * v1 + 2] - m.nd[3 * v0 + 2]
+    let dn: f64 = ex * m.pn[3 * p] + ey * m.pn[3 * p + 1] + ez * m.pn[3 * p + 2]
+    let fx: f64 = ex - dn * m.pn[3 * p]
+    let fy: f64 = ey - dn * m.pn[3 * p + 1]
+    let fz: f64 = ez - dn * m.pn[3 * p + 2]
+    let fl: f64 = sqrt(fx * fx + fy * fy + fz * fz)
+    m.pe[3 * p] = fx / fl
+    m.pe[3 * p + 1] = fy / fl
+    m.pe[3 * p + 2] = fz / fl
+}
+
+# Reverse the vertex order of panel p.
+function aero_mesh_flip(m: AeroMesh, p: i32) -> void {
+    let mut nv: i32 = 3
+    if m.pv[4 * p + 3] >= 0 {
+        nv = 4
+    }
+    for i in 1 to ((nv + 1) / 2) {
+        let j: i32 = nv - i
+        let t: i32 = m.pv[4 * p + i]
+        m.pv[4 * p + i] = m.pv[4 * p + j]
+        m.pv[4 * p + j] = t
+    }
+}
+
+# Fix orientation (outward normals by the sign of the enclosed volume), compute geometry,
+# neighbour lists for the gradient, and wake panels.
+export function aero_mesh_finalize(m: AeroMesh) -> void {
+    let np: i32 = m.cnt[1]
+    for p in 0 to np {
+        aero_mesh_geom(m, p)
+    }
+    # Signed volume by the divergence theorem, V = (1/3) sum (c . n) A. Negative means inward.
+    let mut vol: f64 = 0.0
+    for p in 0 to np {
+        vol = vol + (m.pc[3 * p] * m.pn[3 * p] + m.pc[3 * p + 1] * m.pn[3 * p + 1] + m.pc[3 * p + 2] * m.pn[3 * p + 2]) * m.pa[p]
+    }
+    if vol < 0.0 {
+        for p in 0 to np {
+            aero_mesh_flip(m, p)
+            aero_mesh_geom(m, p)
+        }
+    }
+    # Node to panel adjacency.
+    let nn: i32 = m.cnt[0]
+    let deg: ptr<i32> = aero_i32s(nn)
+    for p in 0 to np {
+        for i in 0 to 4 {
+            if m.pv[4 * p + i] >= 0 {
+                deg[m.pv[4 * p + i]] = deg[m.pv[4 * p + i]] + 1
+            }
+        }
+    }
+    let off: ptr<i32> = aero_i32s(nn + 1)
+    for i in 0 to nn {
+        off[i + 1] = off[i] + deg[i]
+    }
+    let fill: ptr<i32> = aero_i32s(nn)
+    let lst: ptr<i32> = aero_i32s(off[nn])
+    for p in 0 to np {
+        for i in 0 to 4 {
+            let v: i32 = m.pv[4 * p + i]
+            if v >= 0 {
+                lst[off[v] + fill[v]] = p
+                fill[v] = fill[v] + 1
+            }
+        }
+    }
+    for p in 0 to np {
+        let mut c: i32 = 0
+        for i in 0 to 4 {
+            let v: i32 = m.pv[4 * p + i]
+            if v >= 0 {
+                for t in off[v] to off[v + 1] {
+                    let q: i32 = lst[t]
+                    if q != p and c < 16 {
+                        let dot: f64 = m.pn[3 * p] * m.pn[3 * q] + m.pn[3 * p + 1] * m.pn[3 * q + 1] + m.pn[3 * p + 2] * m.pn[3 * q + 2]
+                        let mut seen: bool = false
+                        for s in 0 to c {
+                            if m.nb[16 * p + s] == q {
+                                seen = true
+                            }
+                        }
+                        if dot > 0.5 and not seen {
+                            m.nb[16 * p + c] = q
+                            c = c + 1
+                        }
+                    }
+                }
+            }
+        }
+        m.nbc[p] = c
+    }
+    # Wake panels.
+    let nw: i32 = m.cnt[2]
+    let lw: f64 = m.par[0]
+    for w in 0 to nw {
+        let mut a: i32 = m.wta[w]
+        let mut b: i32 = m.wtb[w]
+        if m.nd[3 * a + 1] > m.nd[3 * b + 1] {
+            let t: i32 = a
+            a = b
+            b = t
+            m.wta[w] = a
+            m.wtb[w] = b
+        }
+        # the upper panel is the one whose normal points more upward
+        let pu: i32 = m.wup[w]
+        let pl: i32 = m.wlo[w]
+        if m.pn[3 * pl + 2] > m.pn[3 * pu + 2] {
+            m.wup[w] = pl
+            m.wlo[w] = pu
+        }
+        let ax: f64 = m.nd[3 * a]
+        let ay: f64 = m.nd[3 * a + 1]
+        let az: f64 = m.nd[3 * a + 2]
+        let bx: f64 = m.nd[3 * b]
+        let by: f64 = m.nd[3 * b + 1]
+        let bz: f64 = m.nd[3 * b + 2]
+        # order that gives an upward normal: a, a+L, b+L, b  (check below)
+        m.wv[12 * w] = ax
+        m.wv[12 * w + 1] = ay
+        m.wv[12 * w + 2] = az
+        m.wv[12 * w + 3] = ax + lw
+        m.wv[12 * w + 4] = ay
+        m.wv[12 * w + 5] = az
+        m.wv[12 * w + 6] = bx + lw
+        m.wv[12 * w + 7] = by
+        m.wv[12 * w + 8] = bz
+        m.wv[12 * w + 9] = bx
+        m.wv[12 * w + 10] = by
+        m.wv[12 * w + 11] = bz
+        # normal (v2 - v0) x (v3 - v1) z component
+        let ux: f64 = bx + lw - ax
+        let uy: f64 = by - ay
+        let wx: f64 = bx - (ax + lw)
+        let wy: f64 = by - ay
+        let nz: f64 = ux * wy - uy * wx
+        if nz < 0.0 {
+            m.wv[12 * w + 3] = bx
+            m.wv[12 * w + 4] = by
+            m.wv[12 * w + 5] = bz
+            m.wv[12 * w + 9] = ax + lw
+            m.wv[12 * w + 10] = ay
+            m.wv[12 * w + 11] = az
+        }
+    }
+}
+
+# ---- Influence coefficients --------------------------------------------------------------------
+
+# Solid angle of a triangle seen from P, positive when P is on the side the counterclockwise
+# vertex order faces. Van Oosterom and Strackee, IEEE Trans. Biomed. Eng. 30(2), 1983.
+export function aero_omega_tri(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64, cx: f64, cy: f64, cz: f64) -> f64 {
+    let la: f64 = sqrt(ax * ax + ay * ay + az * az)
+    let lb: f64 = sqrt(bx * bx + by * by + bz * bz)
+    let lc: f64 = sqrt(cx * cx + cy * cy + cz * cz)
+    let num: f64 = ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
+    let den: f64 = la * lb * lc + (ax * bx + ay * by + az * bz) * lc + (ax * cx + ay * cy + az * cz) * lb + (bx * cx + by * cy + bz * cz) * la
+    return -2.0 * atan2(num, den)
+}
+
+# Solid angle of a polygon (3 or 4 vertices in v, 3 doubles each) seen from P.
+export function aero_omega_poly(v: ptr<f64>, nv: i32, px: f64, py: f64, pz: f64) -> f64 {
+    let mut s: f64 = aero_omega_tri(v[0] - px, v[1] - py, v[2] - pz, v[3] - px, v[4] - py, v[5] - pz, v[6] - px, v[7] - py, v[8] - pz)
+    if nv == 4 {
+        s = s + aero_omega_tri(v[0] - px, v[1] - py, v[2] - pz, v[6] - px, v[7] - py, v[8] - pz, v[9] - px, v[10] - py, v[11] - pz)
+    }
+    return s
+}
+
+# Integral of 1/r over the (planar projection of the) polygon at P. v holds the vertices, e1 and
+# n the panel axes and c the centroid (3 doubles each in o: o[0..2] = c, o[3..5] = e1,
+# o[6..8] = n). omega is the solid angle of the polygon seen from P.
+export function aero_int_inv_r(v: ptr<f64>, nv: i32, o: ptr<f64>, px: f64, py: f64, pz: f64, omega: f64) -> f64 {
+    let e1x: f64 = o[3]
+    let e1y: f64 = o[4]
+    let e1z: f64 = o[5]
+    let nx: f64 = o[6]
+    let ny: f64 = o[7]
+    let nz: f64 = o[8]
+    let e2x: f64 = ny * e1z - nz * e1y
+    let e2y: f64 = nz * e1x - nx * e1z
+    let e2z: f64 = nx * e1y - ny * e1x
+    let rx: f64 = px - o[0]
+    let ry: f64 = py - o[1]
+    let rz: f64 = pz - o[2]
+    let x: f64 = rx * e1x + ry * e1y + rz * e1z
+    let y: f64 = rx * e2x + ry * e2y + rz * e2z
+    let z: f64 = rx * nx + ry * ny + rz * nz
+    let mut s: f64 = 0.0
+    for i in 0 to nv {
+        let j: i32 = (i + 1) % nv
+        let ax: f64 = v[3 * i] - o[0]
+        let ay: f64 = v[3 * i + 1] - o[1]
+        let az: f64 = v[3 * i + 2] - o[2]
+        let bx: f64 = v[3 * j] - o[0]
+        let by: f64 = v[3 * j + 1] - o[1]
+        let bz: f64 = v[3 * j + 2] - o[2]
+        let x1: f64 = ax * e1x + ay * e1y + az * e1z
+        let y1: f64 = ax * e2x + ay * e2y + az * e2z
+        let x2: f64 = bx * e1x + by * e1y + bz * e1z
+        let y2: f64 = bx * e2x + by * e2y + bz * e2z
+        let dx: f64 = x2 - x1
+        let dy: f64 = y2 - y1
+        let d: f64 = sqrt(dx * dx + dy * dy)
+        let r1: f64 = sqrt((x - x1) * (x - x1) + (y - y1) * (y - y1) + z * z)
+        let r2: f64 = sqrt((x - x2) * (x - x2) + (y - y2) * (y - y2) + z * z)
+        let den: f64 = r1 + r2 - d
+        if den > 1.0e-14 * d {
+            s = s + ((y - y1) * dx - (x - x1) * dy) / d * log((r1 + r2 + d) / den)
+        }
+    }
+    return s - z * omega
+}
+
+# Doublet and source coefficients of panel j at P (written to out[0], out[1]):
+# out[0] = -Omega/(4 pi), out[1] = -(1/4 pi) integral dS/r. v and o are scratch (12 and 9).
+export function aero_pan_infl(m: AeroMesh, j: i32, px: f64, py: f64, pz: f64, v: ptr<f64>, o: ptr<f64>, out: ptr<f64>) -> void {
+    let mut nv: i32 = 3
+    if m.pv[4 * j + 3] >= 0 {
+        nv = 4
+    }
+    for i in 0 to nv {
+        let id: i32 = m.pv[4 * j + i]
+        v[3 * i] = m.nd[3 * id]
+        v[3 * i + 1] = m.nd[3 * id + 1]
+        v[3 * i + 2] = m.nd[3 * id + 2]
+    }
+    o[0] = m.pc[3 * j]
+    o[1] = m.pc[3 * j + 1]
+    o[2] = m.pc[3 * j + 2]
+    o[3] = m.pe[3 * j]
+    o[4] = m.pe[3 * j + 1]
+    o[5] = m.pe[3 * j + 2]
+    o[6] = m.pn[3 * j]
+    o[7] = m.pn[3 * j + 1]
+    o[8] = m.pn[3 * j + 2]
+    let om: f64 = aero_omega_poly(v, nv, px, py, pz)
+    out[0] = -om / (4.0 * 3.141592653589793)
+    out[1] = -aero_int_inv_r(v, nv, o, px, py, pz, om) / (4.0 * 3.141592653589793)
+}
+
+# ---- Solve -------------------------------------------------------------------------------------
+
+# Solve the Dirichlet problem for free stream (1,0,0). Fills mu. Returns 0 on success.
+# ground = 1 adds the mirror image of every panel and wake panel.
+export function aero_pan_solve(m: AeroMesh, ground: i32) -> i32 {
+    let n: i32 = m.cnt[1]
+    let nw: i32 = m.cnt[2]
+    let a: ptr<f64> = aero_f64s(n * n)
+    let rhs: ptr<f64> = aero_f64s(n)
+    let v: ptr<f64> = aero_f64s(12)
+    let o: ptr<f64> = aero_f64s(9)
+    let out: ptr<f64> = aero_f64s(2)
+    let om: ptr<f64> = aero_f64s(2)
+    for i in 0 to n {
+        let px: f64 = m.pc[3 * i]
+        let py: f64 = m.pc[3 * i + 1]
+        let pz: f64 = m.pc[3 * i + 2]
+        let mut b: f64 = 0.0
+        for j in 0 to n {
+            let mut cd: f64 = 0.0
+            let mut cs: f64 = 0.0
+            if j == i {
+                cd = 0.5
+                aero_pan_infl(m, j, px, py, pz, v, o, out)
+                cs = out[1]
+            } else {
+                aero_pan_infl(m, j, px, py, pz, v, o, out)
+                cd = out[0]
+                cs = out[1]
+            }
+            if ground == 1 {
+                aero_pan_infl(m, j, px, py, -pz, v, o, out)
+                cd = cd + out[0]
+                cs = cs + out[1]
+            }
+            a[i * n + j] = a[i * n + j] + cd
+            b = b + cs * (-m.pn[3 * j])
+        }
+        for w in 0 to nw {
+            for k in 0 to 12 {
+                v[k] = m.wv[12 * w + k]
+            }
+            let mut cw: f64 = -aero_omega_poly(v, 4, px, py, pz) / (4.0 * 3.141592653589793)
+            if ground == 1 {
+                cw = cw - aero_omega_poly(v, 4, px, py, -pz) / (4.0 * 3.141592653589793)
+            }
+            a[i * n + m.wup[w]] = a[i * n + m.wup[w]] + cw
+            a[i * n + m.wlo[w]] = a[i * n + m.wlo[w]] - cw
+        }
+        rhs[i] = -b
+    }
+    let st: i32 = aero_lu_solve(n, a, rhs)
+    for i in 0 to n {
+        m.mu[i] = rhs[i]
+    }
+    aero_pan_cp(m)
+    return st
+}
+
+# Surface pressure coefficient from the doublet strengths (free stream (1,0,0)).
+export function aero_pan_cp(m: AeroMesh) -> void {
+    let n: i32 = m.cnt[1]
+    for p in 0 to n {
+        let nx: f64 = m.pn[3 * p]
+        let ny: f64 = m.pn[3 * p + 1]
+        let nz: f64 = m.pn[3 * p + 2]
+        let e1x: f64 = m.pe[3 * p]
+        let e1y: f64 = m.pe[3 * p + 1]
+        let e1z: f64 = m.pe[3 * p + 2]
+        let e2x: f64 = ny * e1z - nz * e1y
+        let e2y: f64 = nz * e1x - nx * e1z
+        let e2z: f64 = nx * e1y - ny * e1x
+        let mut sxx: f64 = 0.0
+        let mut sxy: f64 = 0.0
+        let mut syy: f64 = 0.0
+        let mut bx: f64 = 0.0
+        let mut by: f64 = 0.0
+        for t in 0 to m.nbc[p] {
+            let q: i32 = m.nb[16 * p + t]
+            let rx: f64 = m.pc[3 * q] - m.pc[3 * p]
+            let ry: f64 = m.pc[3 * q + 1] - m.pc[3 * p + 1]
+            let rz: f64 = m.pc[3 * q + 2] - m.pc[3 * p + 2]
+            let dx: f64 = rx * e1x + ry * e1y + rz * e1z
+            let dy: f64 = rx * e2x + ry * e2y + rz * e2z
+            let w: f64 = 1.0 / (dx * dx + dy * dy)
+            let dm: f64 = m.mu[q] - m.mu[p]
+            sxx = sxx + w * dx * dx
+            sxy = sxy + w * dx * dy
+            syy = syy + w * dy * dy
+            bx = bx + w * dx * dm
+            by = by + w * dy * dm
+        }
+        let det: f64 = sxx * syy - sxy * sxy
+        let mut g1: f64 = 0.0
+        let mut g2: f64 = 0.0
+        if det > 1.0e-12 * (sxx * syy + 1.0e-30) {
+            g1 = (bx * syy - by * sxy) / det
+            g2 = (by * sxx - bx * sxy) / det
+        }
+        # total tangential velocity: V_inf,t - grad_s mu
+        let vn: f64 = nx
+        let tx: f64 = 1.0 - vn * nx - g1 * e1x - g2 * e2x
+        let ty: f64 = 0.0 - vn * ny - g1 * e1y - g2 * e2y
+        let tz: f64 = 0.0 - vn * nz - g1 * e1z - g2 * e2z
+        m.cp[p] = 1.0 - (tx * tx + ty * ty + tz * tz)
+    }
+}
+
+# Pressure forces and moments about (xr,yr,zr), coefficients with sref and cref, and the Trefftz
+# induced drag of the wake (zero when there is no wake). The pressure drag of a body without a
+# wake should vanish in potential flow (d'Alembert), so cd_nf reports the discretization error.
+export function aero_pan_loads(m: AeroMesh, ground: i32, rho: f64, vinf: f64, sref: f64, cref: f64, xr: f64, yr: f64, zr: f64) -> AeroLoads {
+    let n: i32 = m.cnt[1]
+    let q: f64 = 0.5 * rho * vinf * vinf
+    let mut fx: f64 = 0.0
+    let mut fy: f64 = 0.0
+    let mut fz: f64 = 0.0
+    let mut mx: f64 = 0.0
+    let mut my: f64 = 0.0
+    let mut mz: f64 = 0.0
+    for p in 0 to n {
+        let f: f64 = -q * m.cp[p] * m.pa[p]
+        let ffx: f64 = f * m.pn[3 * p]
+        let ffy: f64 = f * m.pn[3 * p + 1]
+        let ffz: f64 = f * m.pn[3 * p + 2]
+        fx = fx + ffx
+        fy = fy + ffy
+        fz = fz + ffz
+        let rx: f64 = m.pc[3 * p] - xr
+        let ry: f64 = m.pc[3 * p + 1] - yr
+        let rz: f64 = m.pc[3 * p + 2] - zr
+        mx = mx + ry * ffz - rz * ffy
+        my = my + rz * ffx - rx * ffz
+        mz = mz + rx * ffy - ry * ffx
+    }
+    let dtr: f64 = aero_pan_trefftz(m, ground, rho, vinf)
+    return AeroLoads {
+        fx: fx,
+        fy: fy,
+        fz: fz,
+        mx: mx,
+        my: my,
+        mz: mz,
+        cl: fz / (q * sref),
+        cd_nf: fx / (q * sref),
+        cdi: dtr / (q * sref),
+        cy: fy / (q * sref),
+        cmx: mx / (q * sref * cref),
+        cmy: my / (q * sref * cref),
+        cmz: mz / (q * sref * cref),
+        lift: fz,
+        drag_tr: dtr,
+        sref: sref
+    }
+}
+
+# Trefftz plane induced drag from the wake strip strengths Gamma_w = mu_up - mu_lo (times vinf),
+# each strip a sheet segment between its trailing edge nodes with a vortex line of strength
+# +Gamma at the right end and -Gamma at the left end (K&P section 12.4 and 13.2).
+export function aero_pan_trefftz(m: AeroMesh, ground: i32, rho: f64, vinf: f64) -> f64 {
+    let nw: i32 = m.cnt[2]
+    let mut d: f64 = 0.0
+    for s in 0 to nw {
+        let a: i32 = m.wta[s]
+        let b: i32 = m.wtb[s]
+        let ym: f64 = 0.5 * (m.nd[3 * a + 1] + m.nd[3 * b + 1])
+        let zm: f64 = 0.5 * (m.nd[3 * a + 2] + m.nd[3 * b + 2])
+        let mut wy: f64 = 0.0
+        let mut wz: f64 = 0.0
+        for t in 0 to nw {
+            let g: f64 = (m.mu[m.wup[t]] - m.mu[m.wlo[t]]) * vinf
+            let ta: i32 = m.wta[t]
+            let tb: i32 = m.wtb[t]
+            for e in 0 to 2 {
+                let mut id: i32 = ta
+                let mut sg: f64 = -1.0
+                if e == 1 {
+                    id = tb
+                    sg = 1.0
+                }
+                let vy: f64 = m.nd[3 * id + 1]
+                let vz: f64 = m.nd[3 * id + 2]
+                let dy: f64 = ym - vy
+                let dz: f64 = zm - vz
+                let r2: f64 = dy * dy + dz * dz
+                if r2 > 1.0e-18 {
+                    wy = wy - sg * g * dz / (2.0 * 3.141592653589793 * r2)
+                    wz = wz + sg * g * dy / (2.0 * 3.141592653589793 * r2)
+                }
+                if ground == 1 {
+                    let dzi: f64 = zm + vz
+                    let r2i: f64 = dy * dy + dzi * dzi
+                    if r2i > 1.0e-18 {
+                        wy = wy + sg * g * dzi / (2.0 * 3.141592653589793 * r2i)
+                        wz = wz - sg * g * dy / (2.0 * 3.141592653589793 * r2i)
+                    }
+                }
+            }
+        }
+        let dys: f64 = m.nd[3 * b + 1] - m.nd[3 * a + 1]
+        let dzs: f64 = m.nd[3 * b + 2] - m.nd[3 * a + 2]
+        let gs: f64 = (m.mu[m.wup[s]] - m.mu[m.wlo[s]]) * vinf
+        d = d - 0.5 * rho * gs * (wy * (-dzs) + wz * dys)
+    }
+    return d
+}
+
+# Projected frontal area (onto the y-z plane, x normal) of the surface: sum A |n_x| / 2.
+export function aero_mesh_frontal_area(m: AeroMesh) -> f64 {
+    let mut s: f64 = 0.0
+    for p in 0 to m.cnt[1] {
+        s = s + m.pa[p] * aero_abs(m.pn[3 * p])
+    }
+    return 0.5 * s
+}
+
+
+# ================================================================================
+# from aero_mesh.flow
+# ================================================================================
+# Mesh builders for the panel method: sphere and ellipsoid, finite cylinder, lofted wings with a
+# thick NACA section and a Kutta wake, and a parametric road-car body. All meshes are closed
+# surfaces of triangles and quadrilaterals. Orientation is fixed in aero_mesh_finalize, which the
+# caller runs after posing. Frame: x downstream, y right, z up.
+
+
+# Connect a (nsec x nr) grid of node ids. Rows are sections and columns run around the ring.
+# closed = 1 wraps the ring. Returns the index of the first panel added.
+export function aero_mesh_loft(m: AeroMesh, g: ptr<i32>, nsec: i32, nr: i32, closed: i32) -> i32 {
+    let first: i32 = m.cnt[1]
+    let mut nk: i32 = nr - 1
+    if closed == 1 {
+        nk = nr
+    }
+    for s in 0 to (nsec - 1) {
+        for k in 0 to nk {
+            let k2: i32 = (k + 1) % nr
+            aero_mesh_poly(m, g[s * nr + k], g[s * nr + k2], g[(s + 1) * nr + k2], g[(s + 1) * nr + k])
+        }
+    }
+    return first
+}
+
+# Close an end of a loft with a triangle fan about the ring centroid. side 0 is the first
+# section, side 1 the last.
+export function aero_mesh_cap(m: AeroMesh, g: ptr<i32>, row: i32, nr: i32, closed: i32, side: i32) -> void {
+    let mut cx: f64 = 0.0
+    let mut cy: f64 = 0.0
+    let mut cz: f64 = 0.0
+    for k in 0 to nr {
+        let id: i32 = g[row * nr + k]
+        cx = cx + m.nd[3 * id]
+        cy = cy + m.nd[3 * id + 1]
+        cz = cz + m.nd[3 * id + 2]
+    }
+    let c: i32 = aero_mesh_node(m, cx / (nr as f64), cy / (nr as f64), cz / (nr as f64))
+    let mut nk: i32 = nr - 1
+    if closed == 1 {
+        nk = nr
+    }
+    for k in 0 to nk {
+        let a: i32 = g[row * nr + k]
+        let b: i32 = g[row * nr + (k + 1) % nr]
+        if side == 0 {
+            aero_mesh_poly(m, b, a, c, c)
+        } else {
+            aero_mesh_poly(m, a, b, c, c)
+        }
+    }
+}
+
+# Ellipsoid with semi-axes (ra, rb, rc) along x, y, z, centred at (cx,cy,cz). nlat rings from pole
+# to pole about the z axis, nlon panels around. A sphere has ra = rb = rc.
+export function aero_mesh_ellipsoid(m: AeroMesh, cx: f64, cy: f64, cz: f64, ra: f64, rb: f64, rc: f64, nlat: i32, nlon: i32) -> void {
+    let g: ptr<i32> = aero_i32s((nlat + 1) * nlon)
+    for s in 0 to (nlat + 1) {
+        let th: f64 = aero_pi() * (s as f64) / (nlat as f64)
+        for k in 0 to nlon {
+            let ph: f64 = 2.0 * aero_pi() * (k as f64) / (nlon as f64)
+            g[s * nlon + k] = aero_mesh_node(m, cx + ra * sin(th) * cos(ph), cy + rb * sin(th) * sin(ph), cz + rc * cos(th))
+        }
+    }
+    aero_mesh_loft(m, g, nlat + 1, nlon, 1)
+}
+
+export function aero_mesh_sphere(m: AeroMesh, cx: f64, cy: f64, cz: f64, r: f64, nlat: i32, nlon: i32) -> void {
+    aero_mesh_ellipsoid(m, cx, cy, cz, r, r, r, nlat, nlon)
+}
+
+# Finite circular cylinder with its axis along y: radius r, length len, centre (cx,cy,cz), nth
+# panels around, nl along the axis, flat end caps.
+export function aero_mesh_cylinder(m: AeroMesh, cx: f64, cy: f64, cz: f64, r: f64, len: f64, nth: i32, nl: i32) -> void {
+    let g: ptr<i32> = aero_i32s((nl + 1) * nth)
+    for s in 0 to (nl + 1) {
+        let y: f64 = cy - 0.5 * len + len * (s as f64) / (nl as f64)
+        for k in 0 to nth {
+            let ph: f64 = 2.0 * aero_pi() * (k as f64) / (nth as f64)
+            g[s * nth + k] = aero_mesh_node(m, cx + r * cos(ph), y, cz + r * sin(ph))
+        }
+    }
+    aero_mesh_loft(m, g, nl + 1, nth, 1)
+    aero_mesh_cap(m, g, 0, nth, 1, 0)
+    aero_mesh_cap(m, g, nl, nth, 1, 1)
+}
+
+# NACA 4 digit thickness (closed trailing edge form), half thickness over chord at x/c.
+# Abbott and von Doenhoff, Theory of Wing Sections, chapter 6 with the closed trailing edge
+# coefficient -0.1036.
+export function aero_naca_half_thickness(t: f64, x: f64) -> f64 {
+    return 5.0 * t * (0.2969 * sqrt(x) - 0.1260 * x - 0.3516 * x * x + 0.2843 * x * x * x - 0.1036 * x * x * x * x)
+}
+
+# Thick wing. Trapezoidal planform (span b, root chord cr, tip chord ct, leading edge sweep,
+# dihedral, tip twist, incidence), NACA thickness t (fraction of chord) and camber (cm, cp).
+# nsec spanwise panels, nhalf chordwise panels on each of the upper and lower surface, flat
+# tip caps, and a Kutta wake of length wake_len from the trailing edge. Returns nothing; the wake
+# strips are registered in the mesh and built by aero_mesh_finalize.
+export function aero_mesh_wing(m: AeroMesh, b: f64, cr: f64, ct: f64, sweep: f64, dihedral: f64, twist_tip: f64, incid: f64, t: f64, cm: f64, cpos: f64, xle: f64, zle: f64, nsec: i32, nhalf: i32, wake_len: f64) -> void {
+    let nr: i32 = 2 * nhalf + 1
+    let g: ptr<i32> = aero_i32s((nsec + 1) * nr)
+    for s in 0 to (nsec + 1) {
+        let y: f64 = -0.5 * b + b * (s as f64) / (nsec as f64)
+        let a: f64 = aero_abs(y)
+        let ch: f64 = cr + (ct - cr) * a / (0.5 * b)
+        let th: f64 = incid + twist_tip * a / (0.5 * b)
+        let x0: f64 = xle + a * tan(sweep)
+        let z0: f64 = zle + a * tan(dihedral)
+        for k in 0 to nr {
+            let mut i: i32 = 0
+            let mut up: f64 = 1.0
+            if k <= nhalf {
+                i = nhalf - k
+            } else {
+                i = k - nhalf
+                up = -1.0
+            }
+            let xc: f64 = 0.5 * (1.0 - cos(aero_pi() * (i as f64) / (nhalf as f64)))
+            let zc: f64 = aero_camber(cm, cpos, xc)
+            let zt: f64 = aero_naca_half_thickness(t, xc)
+            let xl: f64 = xc * ch
+            let zl: f64 = (zc + up * zt) * ch
+            g[s * nr + k] = aero_mesh_node(m, x0 + xl * cos(th) + zl * sin(th), y, z0 - xl * sin(th) + zl * cos(th))
+        }
+    }
+    let first: i32 = aero_mesh_loft(m, g, nsec + 1, nr, 0)
+    aero_mesh_cap(m, g, 0, nr, 0, 0)
+    aero_mesh_cap(m, g, nsec, nr, 0, 1)
+    m.par[0] = wake_len
+    for s in 0 to nsec {
+        let w: i32 = m.cnt[2]
+        m.wup[w] = first + s * (nr - 1)
+        m.wlo[w] = first + s * (nr - 1) + (nr - 2)
+        m.wta[w] = g[s * nr]
+        m.wtb[w] = g[(s + 1) * nr]
+        m.cnt[2] = w + 1
+    }
+}
+
+# Road-car body, a smooth closed shell. Length len, width wid, height hgt measured from the
+# underbody plane at ground clearance clr, with the body origin at the nose, centre line y = 0.
+# Plan and side profiles are simple smooth functions (no claim to represent a real model):
+#   half width w(x) = (wid/2) r(x),  r = rounded nose over the first 18 percent, rounded tail over the last 30 percent
+#   roof height h(x) = hood + (hgt - hood) smoothstep over [x_a, x_b], falling to rear height
+# Cross sections are superellipses with exponent ne (2 is an ellipse, larger is boxier).
+export function aero_mesh_carbody(m: AeroMesh, len: f64, wid: f64, hgt: f64, clr: f64, ne: f64, nsec: i32, nring: i32) -> void {
+    let g: ptr<i32> = aero_i32s((nsec + 1) * nring)
+    for s in 0 to (nsec + 1) {
+        let u: f64 = (s as f64) / (nsec as f64)
+        let x: f64 = len * (0.5 - 0.5 * cos(aero_pi() * u))
+        let xf: f64 = x / len
+        # end rounding
+        let mut r: f64 = 1.0
+        if xf < 0.18 {
+            let q: f64 = (0.18 - xf) / 0.18
+            r = sqrt(aero_max_z(1.0 - q * q))
+        }
+        if xf > 0.70 {
+            let q: f64 = (xf - 0.70) / 0.30
+            r = sqrt(aero_max_z(1.0 - q * q))
+        }
+        # roof height fraction
+        let hood: f64 = 0.55
+        let mut hf: f64 = hood
+        if xf > 0.28 and xf < 0.45 {
+            let q: f64 = (xf - 0.28) / 0.17
+            hf = hood + (1.0 - hood) * q * q * (3.0 - 2.0 * q)
+        }
+        if xf >= 0.45 and xf <= 0.60 {
+            hf = 1.0
+        }
+        if xf > 0.60 {
+            let q: f64 = (xf - 0.60) / 0.40
+            hf = 1.0 - 0.45 * q * q * (3.0 - 2.0 * q)
+        }
+        let zb: f64 = clr
+        let zt: f64 = clr + hgt * hf
+        let zc: f64 = 0.5 * (zt + zb)
+        let hh: f64 = 0.5 * (zt - zb) * r
+        let ww: f64 = 0.5 * wid * r
+        for k in 0 to nring {
+            let ph: f64 = 2.0 * aero_pi() * (k as f64) / (nring as f64)
+            let c: f64 = cos(ph)
+            let sn: f64 = sin(ph)
+            let y: f64 = ww * aero_sgn(c) * pow(aero_abs(c), 2.0 / ne)
+            let z: f64 = zc + hh * aero_sgn(sn) * pow(aero_abs(sn), 2.0 / ne)
+            g[s * nring + k] = aero_mesh_node(m, x, y, z)
+        }
+    }
+    aero_mesh_loft(m, g, nsec + 1, nring, 1)
+}
+
+function aero_max_z(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0
+    }
+    return x
+}
+
+function aero_sgn(x: f64) -> f64 {
+    if x < 0.0 {
+        return -1.0
+    }
+    return 1.0
+}
+
+extern {
+    function pow(x: f64, y: f64) -> f64
+}
+
+
+# ================================================================================
+# from aero_viscous.flow
+# ================================================================================
+# Reduced-order viscous correction layer for the potential flow solvers. Each function gives its
+# source. These are engineering correlations. They give drag and downforce estimates with the
+# scatter the sources quote, and they cannot capture wake topology, vortex interaction, rotating
+# wheel flow, underbody flow separation or any unsteady effect that CFD or a wind tunnel would.
+#
+# Units: SI. Areas in m^2, speeds in m/s, rho in kg/m^3, mu in Pa s.
+
+
+extern {
+    function log10(x: f64) -> f64
+    function pow(x: f64, y: f64) -> f64
+}
+
+# ---- Flat plate skin friction -----------------------------------------------------------------
+
+# Laminar, Blasius. White, Viscous Fluid Flow, 3rd ed., chapter 4: Cf = 1.328 / sqrt(Re_L).
+export function aero_cf_laminar(re: f64) -> f64 {
+    return 1.328 / sqrt(re)
+}
+
+# Turbulent, Prandtl-Schlichting power-law fit. Schlichting and Gersten, Boundary-Layer Theory,
+# 8th ed., chapter 21: Cf = 0.455 / (log10 Re_L)^2.58, valid 1e6 < Re < 1e9.
+export function aero_cf_turbulent(re: f64) -> f64 {
+    return 0.455 / pow(log10(re), 2.58)
+}
+
+# Transition from laminar to turbulent at Re_x,crit (Schlichting): turbulent value minus A/Re_L,
+# A = Re_crit (0.074 Re^(-1/5)-based) tabulated: 1050 for Re_crit 3e5, 1700 for 5e5, 3300 for 1e6.
+# This function uses the linear interpolation in Re_crit over that table.
+export function aero_cf_mixed(re: f64, re_crit: f64) -> f64 {
+    let mut a: f64 = 1700.0
+    if re_crit <= 3.0e5 {
+        a = 1050.0
+    } else {
+        if re_crit <= 5.0e5 {
+            a = 1050.0 + (1700.0 - 1050.0) * (re_crit - 3.0e5) / 2.0e5
+        } else {
+            if re_crit <= 1.0e6 {
+                a = 1700.0 + (3300.0 - 1700.0) * (re_crit - 5.0e5) / 5.0e5
+            } else {
+                a = 3300.0
+            }
+        }
+    }
+    let cf: f64 = aero_cf_turbulent(re) - a / re
+    return aero_max(cf, aero_cf_laminar(re) * 0.0 + 1.0e-5)
+}
+
+# Form factor of a streamlined body of fineness ratio l/d, applied to the flat plate friction on
+# the wetted area: FF = 1 + 1.5 (d/l)^1.5 + 7 (d/l)^3. Hoerner, Fluid-Dynamic Drag, 1965, ch. 6.
+export function aero_ff_body(l_over_d: f64) -> f64 {
+    let x: f64 = 1.0 / l_over_d
+    return 1.0 + 1.5 * pow(x, 1.5) + 7.0 * x * x * x
+}
+
+# Form factor of a wing or fin section of thickness ratio t/c: FF = 1 + 2 t/c + 60 (t/c)^4.
+# Hoerner, Fluid-Dynamic Drag, 1965, ch. 6 (the 2 (t/c) term for the thickness pressure drag).
+export function aero_ff_wing(tc: f64) -> f64 {
+    return 1.0 + 2.0 * tc + 60.0 * tc * tc * tc * tc
+}
+
+# Friction drag area, m^2: CdA = Cf FF S_wet for a surface of wetted area s_wet and reference
+# length l (the length of flow run), speed v.
+export function aero_friction_cda(s_wet: f64, l: f64, v: f64, rho: f64, mu: f64, ff: f64, re_crit: f64) -> f64 {
+    let re: f64 = rho * v * l / mu
+    return aero_cf_mixed(re, re_crit) * ff * s_wet
+}
+
+# Wetted area of a mesh, m^2.
+export function aero_mesh_wetted_area(m: AeroMesh) -> f64 {
+    let mut s: f64 = 0.0
+    for p in 0 to m.cnt[1] {
+        s = s + m.pa[p]
+    }
+    return s
+}
+
+# ---- Bluff features and wheels ----------------------------------------------------------------
+
+# Drag coefficients of simple bluff shapes, based on projected frontal area (Hoerner, Fluid-Dynamic
+# Drag, 1965, ch. 3: sphere 0.47 subcritical, long cylinder normal to flow 1.2 subcritical,
+# flat plate normal to flow 1.17 for a square plate, hemisphere with the convex side to the flow
+# 0.42, 0.38 for a smooth dome on a plane, a mirror housing is between a dome and a rectangular
+# block).
+export function aero_cd_sphere() -> f64 {
+    return 0.47
+}
+
+export function aero_cd_dome() -> f64 {
+    return 0.42
+}
+
+export function aero_cd_plate_normal() -> f64 {
+    return 1.17
+}
+
+# Drag area of a bluff feature, m^2.
+export function aero_bluff_cda(cd: f64, area: f64) -> f64 {
+    return cd * area
+}
+
+# Exposed rotating wheel on the ground, drag coefficient on the wheel frontal area (width times
+# diameter). Fackrell and Harvey, 1973 and 1975, isolated rotating wheel, CD about 0.58, as
+# quoted in Hucho, Aerodynamics of Road Vehicles, 4th ed., ch. 4, and Katz, Race Car
+# Aerodynamics, 2nd ed., ch. 6. The value is recalled from those sources and is the rotating
+# wheel with a contact patch at Re of order 5e5 to 1e6.
+export function aero_cd_wheel_exposed() -> f64 {
+    return 0.58
+}
+
+# Lift coefficient of the same exposed rotating wheel (up positive), Fackrell and Harvey: about
+# +0.44 based on the same frontal area (as quoted by Katz ch. 6).
+export function aero_cl_wheel_exposed() -> f64 {
+    return 0.44
+}
+
+# Shielding factor applied to the exposed wheel drag for a wheel in a wheel house of a road car
+# (a fraction of the exposed value). ASSUMPTION: 0.45, chosen so that wheels and wheel houses
+# make about a quarter of the drag of a passenger car, which Hucho ch. 4 and Wiedemann quote as
+# 20 to 30 percent. It is an input, and is varied in the test to show the sensitivity.
+export function aero_wheel_shield_road() -> f64 {
+    return 0.45
+}
+
+# Wheel drag area, m^2, for n wheels of width w and diameter d.
+export function aero_wheel_cda(n: f64, w: f64, d: f64, cd: f64, shield: f64) -> f64 {
+    return n * w * d * cd * shield
+}
+
+# ---- Separation heuristic ---------------------------------------------------------------------
+
+# Stratford's separation criterion for a turbulent boundary layer in an adverse pressure
+# gradient from the potential Cp: with Cp* = 1 - (U/Umax)^2 measured from the pressure minimum
+# (Cp*_ = (Cp - Cp_min) / (1 - Cp_min)), separation is predicted when
+#   Cp* sqrt(x dCp*/dx) = 0.35 (1e-6 Re_x)^(1/10)      for dCp*/dx > 0 and Cp* > 0.4
+# (Stratford, J. Fluid Mech. 5, 1959; White, Viscous Fluid Flow, 3rd ed., chapter 4 and
+# Schetz, Foundations of Boundary Layer Theory). x is the distance run from the stagnation
+# point along the streamline, here the centre line arc length. Re_x = rho v x / mu. Returns the
+# index at which separation is first predicted after the pressure minimum, or n when none.
+# xs ascending (arc length), cps the Cp there.
+export function aero_stratford(xs: ptr<f64>, cps: ptr<f64>, n: i32, rho: f64, v: f64, mu: f64) -> i32 {
+    let mut imin: i32 = 0
+    for i in 0 to n {
+        if cps[i] < cps[imin] {
+            imin = i
+        }
+    }
+    let cpm: f64 = cps[imin]
+    for i in (imin + 2) to (n - 1) {
+        let cs: f64 = (cps[i] - cpm) / (1.0 - cpm)
+        # centred difference
+        let dc: f64 = ((cps[i + 1] - cps[i - 1]) / (1.0 - cpm)) / (xs[i + 1] - xs[i - 1])
+        if dc > 0.0 and cs > 0.4 {
+            let re: f64 = rho * v * xs[i] / mu
+            let lhs: f64 = cs * sqrt(xs[i] * dc)
+            let rhs: f64 = 0.35 * pow(1.0e-6 * re, 0.1)
+            if lhs >= rhs {
+                return i
+            }
+        }
+    }
+    return n
+}
+
+# Base pressure replacement. Panels whose centroid is aft of x_sep and that face the rear
+# (n_x > 0.05) or sit on the upper surface (n_z > 0.05, for the roof and rear window) have their
+# potential Cp replaced by cp_base. Returns the extra force in the free stream direction and
+# vertical direction as (dFx, dFz) in newtons in out[0], out[1], the swept area in out[2] and
+# the force-weighted centroid (x, z) in out[3], out[4].
+# F_x gain = q sum (Cp_pot - Cp_base) n_x A on rear facing panels. The vertical change uses the
+# same replacement on n_z. The base pressure coefficient is an input. Hucho ch. 4 and Hoerner
+# ch. 3 give Cp_base between -0.1 and -0.3 for the rear of road vehicles.
+export function aero_base_replace(m: AeroMesh, x_sep: f64, cp_base: f64, q: f64, out: ptr<f64>) -> void {
+    let mut dfx: f64 = 0.0
+    let mut dfz: f64 = 0.0
+    let mut a: f64 = 0.0
+    let mut wx: f64 = 0.0
+    let mut wz: f64 = 0.0
+    let mut ws: f64 = 0.0
+    for p in 0 to m.cnt[1] {
+        if m.pc[3 * p] > x_sep {
+            let nx: f64 = m.pn[3 * p]
+            let nz: f64 = m.pn[3 * p + 2]
+            if nx > 0.05 or nz > 0.05 {
+                let d: f64 = (m.cp[p] - cp_base) * q * m.pa[p]
+                if m.cp[p] > cp_base {
+                    dfx = dfx + d * nx
+                    dfz = dfz + d * nz
+                    a = a + m.pa[p] * aero_abs(nx)
+                    let w: f64 = aero_abs(d)
+                    wx = wx + w * m.pc[3 * p]
+                    wz = wz + w * m.pc[3 * p + 2]
+                    ws = ws + w
+                }
+            }
+        }
+    }
+    out[0] = dfx
+    out[1] = dfz
+    out[2] = a
+    if ws > 0.0 {
+        out[3] = wx / ws
+        out[4] = wz / ws
+    } else {
+        out[3] = x_sep
+        out[4] = 0.0
+    }
+}
+
+# Centre line arc length and Cp on the upper surface of a body mesh built by aero_mesh_carbody:
+# the panels with |y| below ymax and n_z > 0, sorted by x. Writes up to nmax points, returns the
+# count. Arc length from the nose is the x distance plus the vertical rise (polyline length).
+export function aero_centerline(m: AeroMesh, ymax: f64, nmax: i32, xs: ptr<f64>, cps: ptr<f64>, xraw: ptr<f64>) -> i32 {
+    let n: i32 = m.cnt[1]
+    let idx: ptr<i32> = aero_i32_local(n)
+    let mut c: i32 = 0
+    for p in 0 to n {
+        if aero_abs(m.pc[3 * p + 1]) < ymax and m.pn[3 * p + 2] > 0.0 and c < nmax {
+            idx[c] = p
+            c = c + 1
+        }
+    }
+    # insertion sort by x
+    for i in 1 to c {
+        let t: i32 = idx[i]
+        let mut j: i32 = i - 1
+        while j >= 0 and m.pc[3 * idx[j]] > m.pc[3 * t] {
+            idx[j + 1] = idx[j]
+            j = j - 1
+        }
+        idx[j + 1] = t
+    }
+    let mut s: f64 = 0.0
+    for i in 0 to c {
+        let p: i32 = idx[i]
+        if i > 0 {
+            let q: i32 = idx[i - 1]
+            let dx: f64 = m.pc[3 * p] - m.pc[3 * q]
+            let dz: f64 = m.pc[3 * p + 2] - m.pc[3 * q + 2]
+            s = s + sqrt(dx * dx + dz * dz)
+        } else {
+            s = m.pc[3 * p] - m.nd[0]
+        }
+        xs[i] = s
+        cps[i] = m.cp[p]
+        xraw[i] = m.pc[3 * p]
+    }
+    return c
+}
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+function aero_i32_local(n: i32) -> ptr<i32> {
+    return calloc((n + 1) as i64, 4) as ptr<i32>
+}
+
+# Body-fixed variants, used when the mesh has been posed (rolled, pitched, yawed, heaved). The
+# separation search and the choice of panels to replace use the undisturbed geometry (pc0, pn0:
+# centroids and normals recorded before the pose), so that the heuristic does not change with
+# the pose. The forces use the posed normals.
+
+# Centre line Cp and arc length along the top of a mesh built by aero_mesh_carbody: the two panels
+# either side of the top centre line (ring indices k1 and k1 + 1) in each of the nsec sections.
+# xs: arc length from the nose, cps: mean Cp, x0: undisturbed x of the section. Returns nsec.
+export function aero_centerline_body(m: AeroMesh, pc0: ptr<f64>, nsec: i32, nring: i32, k1: i32, xs: ptr<f64>, cps: ptr<f64>, x0: ptr<f64>) -> i32 {
+    let mut s: f64 = 0.0
+    for i in 0 to nsec {
+        let p1: i32 = i * nring + k1
+        let p2: i32 = i * nring + k1 + 1
+        let cx: f64 = 0.5 * (pc0[3 * p1] + pc0[3 * p2])
+        let cz: f64 = 0.5 * (pc0[3 * p1 + 2] + pc0[3 * p2 + 2])
+        if i > 0 {
+            let q1: i32 = (i - 1) * nring + k1
+            let q2: i32 = (i - 1) * nring + k1 + 1
+            let dx: f64 = cx - 0.5 * (pc0[3 * q1] + pc0[3 * q2])
+            let dz: f64 = cz - 0.5 * (pc0[3 * q1 + 2] + pc0[3 * q2 + 2])
+            s = s + sqrt(dx * dx + dz * dz)
+        } else {
+            s = cx
+        }
+        xs[i] = s
+        cps[i] = 0.5 * (m.cp[p1] + m.cp[p2])
+        x0[i] = cx
+    }
+    return nsec
+}
+
+# Base pressure replacement with the selection made on the undisturbed geometry. Same outputs as
+# aero_base_replace; the centroid in out[3], out[4] is the posed one.
+export function aero_base_replace0(m: AeroMesh, pc0: ptr<f64>, pn0: ptr<f64>, x_sep0: f64, cp_base: f64, q: f64, out: ptr<f64>) -> void {
+    let mut dfx: f64 = 0.0
+    let mut dfz: f64 = 0.0
+    let mut a: f64 = 0.0
+    let mut wx: f64 = 0.0
+    let mut wz: f64 = 0.0
+    let mut ws: f64 = 0.0
+    for p in 0 to m.cnt[1] {
+        if pc0[3 * p] > x_sep0 {
+            if pn0[3 * p] > 0.05 or pn0[3 * p + 2] > 0.05 {
+                if m.cp[p] > cp_base {
+                    let d: f64 = (m.cp[p] - cp_base) * q * m.pa[p]
+                    dfx = dfx + d * m.pn[3 * p]
+                    dfz = dfz + d * m.pn[3 * p + 2]
+                    a = a + m.pa[p] * aero_abs(m.pn[3 * p])
+                    wx = wx + d * m.pc[3 * p]
+                    wz = wz + d * m.pc[3 * p + 2]
+                    ws = ws + d
+                }
+            }
+        }
+    }
+    out[0] = dfx
+    out[1] = dfz
+    out[2] = a
+    if ws > 0.0 {
+        out[3] = wx / ws
+        out[4] = wz / ws
+    } else {
+        out[3] = x_sep0
+        out[4] = 0.0
+    }
+}
+
+# Yaw side force of a body in ground effect from slender-wing theory. The side projection is a
+# low aspect ratio wing of span H (height above the ground) with the ground as its symmetry
+# plane. Jones's slender wing theory gives a normal force slope of (pi/2) AR on the planform
+# area, so the force on a wing of span b at incidence beta is q (pi/2) b^2 sin(beta) cos(beta)
+# (R. T. Jones, NACA TR 835, 1946; Katz and Plotkin, Low-Speed Aerodynamics, 2nd ed., chapter 8,
+# low aspect ratio wings). A body with the ground as a symmetry plane has a span of its height
+# H and a force k_g q (pi/2) H^2 sin cos; k_g = 1 is used (an assumption: the doubling by the
+# ground image would give k_g = 2). Positive result is the magnitude; the caller applies the
+# sign. This replaces the zero side force that potential flow gives for a closed body.
+export function aero_slender_side_area(h_total: f64, beta: f64, k_g: f64) -> f64 {
+    return k_g * 1.5707963267948966 * h_total * h_total * sin(beta) * cos(beta)
+}

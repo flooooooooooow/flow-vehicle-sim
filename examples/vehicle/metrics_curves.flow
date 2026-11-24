@@ -1,0 +1,93 @@
+# Tire force curves and suspension kinematic curves, written as CSV for the report figures.
+#   docs/media/data/tire_fy.csv        Fy against slip angle at four loads (steady state, MF 6.2)
+#   docs/media/data/tire_fx.csv        Fx against slip ratio at four loads
+#   docs/media/data/tire_ellipse.csv   Combined slip: Fx and Fy over a sweep of slip ratio and angle at 4 kN
+#   docs/media/data/susp_front.csv     Front double wishbone: camber, toe, roll centre, motion ratio against travel
+#   docs/media/data/susp_rear.csv      The same for the rear
+# Run from the repository root: flow run examples/vehicle/metrics_curves.flow
+import vehicle.numeric { nmAlloc }
+import vehicle.metrics.csvout { CsvOut, csvOpen, csvRow, csvClose }
+import vehicle.mf62 { MfParams, MfScale, MfForces, mfPassenger205, mfScaleOne, mfSteady }
+import vehicle.tiremodel { TmParams, tmPassenger205 }
+import vehicle.kinematics { KinSpec, KinMetrics, kinMetrics }
+import vehicle.kinpresets { kpFrontDoubleWishbone, kpRearDoubleWishbone }
+
+function tireFy(p: TmParams) -> void {
+    let row: ptr<f64> = nmAlloc(5)
+    let mut o: CsvOut = csvOpen("docs/media/data/tire_fy.csv", "alpha_deg,fy_2000_n,fy_4000_n,fy_6000_n,fy_8000_n", 5)
+    for i in 0 to 161 {
+        let a: f64 = (-16.0 + 0.2 * (i as f64)) * 0.017453292519943295
+        row[0] = a * 57.29577951308232
+        for j in 0 to 4 {
+            let fz: f64 = 2000.0 + 2000.0 * (j as f64)
+            let f: MfForces = mfSteady(p.mf, 0.0, a, 0.0, fz, p.nomPressure, 20.0, p.scale)
+            row[1 + j] = f.fy
+        }
+        csvRow(&o, row)
+    }
+    csvClose(&o)
+}
+
+function tireFx(p: TmParams) -> void {
+    let row: ptr<f64> = nmAlloc(5)
+    let mut o: CsvOut = csvOpen("docs/media/data/tire_fx.csv", "kappa,fx_2000_n,fx_4000_n,fx_6000_n,fx_8000_n", 5)
+    for i in 0 to 201 {
+        let k: f64 = -0.5 + 0.005 * (i as f64)
+        row[0] = k
+        for j in 0 to 4 {
+            let fz: f64 = 2000.0 + 2000.0 * (j as f64)
+            let f: MfForces = mfSteady(p.mf, k, 0.0, 0.0, fz, p.nomPressure, 20.0, p.scale)
+            row[1 + j] = f.fx
+        }
+        csvRow(&o, row)
+    }
+    csvClose(&o)
+}
+
+function tireEllipse(p: TmParams) -> void {
+    let row: ptr<f64> = nmAlloc(4)
+    let mut o: CsvOut = csvOpen("docs/media/data/tire_ellipse.csv", "alpha_deg,kappa,fx_n,fy_n", 4)
+    for i in 0 to 9 {
+        let a: f64 = (2.0 * (i as f64)) * 0.017453292519943295
+        for j in 0 to 81 {
+            let k: f64 = -0.4 + 0.01 * (j as f64)
+            let f: MfForces = mfSteady(p.mf, k, a, 0.0, 4000.0, p.nomPressure, 20.0, p.scale)
+            row[0] = a * 57.29577951308232
+            row[1] = k
+            row[2] = f.fx
+            row[3] = f.fy
+            csvRow(&o, row)
+        }
+    }
+    csvClose(&o)
+}
+
+function suspension(spec: KinSpec, path: string) -> void {
+    let row: ptr<f64> = nmAlloc(8)
+    let mut o: CsvOut = csvOpen(path, "travel_mm,camber_deg,toe_deg,caster_deg,kpi_deg,roll_centre_mm,motion_ratio,scrub_mm", 8)
+    for i in 0 to 41 {
+        let q: f64 = -0.1 + 0.005 * (i as f64)
+        let m: KinMetrics = kinMetrics(spec, q, 0.0)
+        row[0] = q * 1000.0
+        row[1] = m.camber
+        row[2] = m.toe
+        row[3] = m.caster
+        row[4] = m.kpi
+        row[5] = m.rcHeight * 1000.0
+        row[6] = m.motionRatio
+        row[7] = m.scrub * 1000.0
+        csvRow(&o, row)
+    }
+    csvClose(&o)
+}
+
+function main() -> i32 {
+    let p: TmParams = tmPassenger205()
+    tireFy(p)
+    tireFx(p)
+    tireEllipse(p)
+    suspension(kpFrontDoubleWishbone(-1.0), "docs/media/data/susp_front.csv")
+    suspension(kpRearDoubleWishbone(-1.0), "docs/media/data/susp_rear.csv")
+    println("wrote tire and suspension curves")
+    return 0
+}

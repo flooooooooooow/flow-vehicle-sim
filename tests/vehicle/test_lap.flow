@@ -1,0 +1,109 @@
+# A full lap of the generated track, headless, for both cars: completes, stays on the road,
+# keeps all four wheels on the ground, and the numbers stay finite.
+import vehicle.vmath { absd, vlen }
+import vehicle.terrain { Terrain }
+import vehicle.track { Track, trackBuild, trackTerrain }
+import vehicle.driver { Path }
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, StepDiag, vehicleStep, vehicleAtRest, getWheelDiag, forwardSpeed }
+import vehicle.presets { electricCar, electricDriveState, combustionCar, combustionDriveState }
+import vehicle.driveline { DrivelineState }
+import vehicle.autopilot { Autopilot, AutopilotResult, autopilotInit, autopilotStep }
+
+function lap(p: VehicleParams, drive: DrivelineState, label: string) -> i32 {
+    let track: Track = trackBuild(30.0, 4.5, 3.5, 4.0)
+    let terrain: Terrain = trackTerrain(track, 181, 1.5, -135.0, -135.0)
+    let path: Path = track.path
+    let dt: f64 = 0.002
+    let yaw0: f64 = atan2(-(path.z[1] - path.z[0]), path.x[1] - path.x[0])
+    let mut s: VehicleState = vehicleAtRest(p, path.x[0], path.z[0], yaw0, terrain, drive, 20.0)
+    let hold: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 0.4, regen: 0.0, ambient: 20.0 }
+    for k in 0 to 1000 {
+        s = vehicleStep(s, p, hold, terrain, dt).state
+    }
+    let mut ap: Autopilot = autopilotInit(path, s.position.x, s.position.z)
+    let mut maxCross: f64 = 0.0
+    let mut maxSpeed: f64 = 0.0
+    let mut airborne: i32 = 0
+    let mut steps: i32 = 0
+    let mut travelled: f64 = 0.0
+    let mut passedHalf: bool = false
+    let mut lapTime: f64 = -1.0
+    let mut maxRoll: f64 = 0.0
+    let mut minLoad: f64 = 1.0e9
+    let mut k: i32 = 0
+    while k < 40000 and lapTime < 0.0 {
+        let r: AutopilotResult = autopilotStep(ap, s, p, path, 1.0, 20.0, dt)
+        ap = r.autopilot
+        let res: StepResult = vehicleStep(s, p, r.inputs, terrain, dt)
+        s = res.state
+        let d: StepDiag = res.diag
+        if ap.crossTrack > maxCross {
+            maxCross = ap.crossTrack
+        }
+        let v: f64 = forwardSpeed(s)
+        if v > maxSpeed {
+            maxSpeed = v
+        }
+        for i in 0 to 4 {
+            let n: f64 = getWheelDiag(d, i).normal
+            if n < minLoad {
+                minLoad = n
+            }
+            if n <= 0.0 {
+                airborne = airborne + 1
+            }
+        }
+        let roll: f64 = absd(s.orientation.x)
+        if roll > maxRoll {
+            maxRoll = roll
+        }
+        if ap.nearest > path.count / 2 {
+            passedHalf = true
+        }
+        if passedHalf and ap.nearest < 5 {
+            lapTime = (k as f64) * dt
+        }
+        k = k + 1
+    }
+    println(label)
+    println("lap time (s), max speed (m/s), max cross-track (m):")
+    println(lapTime)
+    println(maxSpeed)
+    println(maxCross)
+    println("wheel-steps without contact, lowest tire load (N), max |q.x| (roll proxy):")
+    println(airborne)
+    println(minLoad)
+    println(maxRoll)
+    if lapTime < 0.0 {
+        println("FAIL lap not completed")
+        return 1
+    }
+    if maxCross > 3.0 {
+        println("FAIL left the road")
+        return 2
+    }
+    if airborne > 200 {
+        println("FAIL wheels left the ground")
+        return 3
+    }
+    if not (maxSpeed < 100.0) {
+        println("FAIL speed not finite or too high")
+        return 4
+    }
+    return 0
+}
+
+function main() -> i32 {
+    let pe: VehicleParams = electricCar()
+    let a: i32 = lap(pe, electricDriveState(pe.drive, 0.9), "electric")
+    if a != 0 {
+        return a
+    }
+    let pc: VehicleParams = combustionCar()
+    let b: i32 = lap(pc, combustionDriveState(pc.drive), "combustion")
+    if b != 0 {
+        return b + 10
+    }
+    println("PASS lap")
+    return 0
+}

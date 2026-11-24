@@ -1,0 +1,220 @@
+# @module audio.aud_table
+# Precomputed acoustic source table of one engine: for each operating point (speed, throttle,
+# fuelled or fuel cut) the crank-angle resolved cylinder pressure, exhaust valve mass flow and
+# intake valve mass flow of one cylinder over a 720 degree cycle, at 1 degree resolution. The
+# table is written by examples/audio/audio_gen_tables.flow from the crank-resolved engine
+# simulation (libraries/vehicle-sim/src/engine). All cylinders of a steady, evenly firing engine see the same cycle
+# shifted by their firing offset, so one cylinder describes the engine.
+#
+# Angle convention: table index i is the crank angle of the cylinder in degrees after firing
+# top dead centre, i = 0 at -360 (start of the intake stroke), 720 entries.
+# Channels per entry: cylinder pressure (Pa, at the start of the 1 degree bin), exhaust valve
+# mass flow (kg/s, positive out of the cylinder, mean over the bin) and intake valve mass flow
+# (kg/s, positive into the cylinder, mean over the bin).
+# Meta per curve: 0 exhaust gas temperature (K, mass-weighted at the valve), 1 mean exhaust
+# plenum pressure (Pa), 2 mean intake plenum pressure (Pa), 3 mean exhaust flow per cylinder
+# (kg/s), 4 mean intake flow per cylinder (kg/s), 5 brake torque (N m), 6 peak cylinder
+# pressure (Pa), 7 mean exhaust plenum temperature (K).
+#
+# File format (CSV): "AUDTAB,1,ncyl,nrpm,nthr,nang", "RPM,..", "THR,..", then for each curve a
+# "M,fuel,rpm,thr,meta0..meta7" line and nang lines "p_Pa,mdot_e_kg_s,mdot_i_kg_s". Fired
+# curves come first, speed-major (index ir * nthr + it), then one fuel-cut curve per speed.
+
+import audio.aud_util { aud_alloc, aud_clamp, aud_max, aud_min }
+
+@unsafe extern {
+    function sscanf(s: ptr<u8>, fmt: string, ...) -> i32
+}
+
+extern {
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fgets(buf: ptr<u8>, n: i32, f: ptr<void>) -> ptr<u8>
+    function fclose(f: ptr<void>) -> i32
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const AUD_NANG: i32 = 720
+export const AUD_NMETA: i32 = 8
+
+export struct AudTable {
+    ok: bool,
+    ncyl: i32,
+    nrpm: i32,
+    nthr: i32,
+    ncurves: i32,
+    rpm: ptr<f64>,
+    thr: ptr<f64>,
+    meta: ptr<f64>,
+    data: ptr<f64>
+}
+
+export function aud_table_empty() -> AudTable {
+    return AudTable { ok: false, ncyl: 0, nrpm: 0, nthr: 0, ncurves: 0, rpm: null, thr: null, meta: null, data: null }
+}
+
+export function aud_table_alloc(ncyl: i32, nrpm: i32, nthr: i32) -> AudTable {
+    let nc: i32 = nrpm * nthr + nrpm
+    return AudTable { ok: true, ncyl: ncyl, nrpm: nrpm, nthr: nthr, ncurves: nc, rpm: aud_alloc(nrpm), thr: aud_alloc(nthr), meta: aud_alloc(nc * AUD_NMETA), data: aud_alloc(nc * AUD_NANG * 3) }
+}
+
+# Read a table file. ok is false when the file is missing or malformed.
+export function aud_table_read(path: string) -> AudTable {
+    let f: ptr<void> = fopen(path, "rb")
+    if f == null {
+        return aud_table_empty()
+    }
+    let buf: ptr<u8> = calloc(4096, 1) as ptr<u8>
+    let ni: ptr<i32> = calloc(8, 4) as ptr<i32>
+    let nn: ptr<f64> = aud_alloc(16)
+    fgets(buf, 4096, f)
+    if sscanf(buf, "AUDTAB,1,%d,%d,%d,%d", ni, ni + 1, ni + 2, ni + 3) != 4 {
+        fclose(f)
+        return aud_table_empty()
+    }
+    if ni[3] != AUD_NANG {
+        fclose(f)
+        return aud_table_empty()
+    }
+    let t: AudTable = aud_table_alloc(ni[0], ni[1], ni[2])
+    # Axis lines: values are read one by one with the "%lf%n" idiom.
+    fgets(buf, 4096, f)
+    aud_read_axis(buf, 3, t.rpm, t.nrpm)
+    fgets(buf, 4096, f)
+    aud_read_axis(buf, 3, t.thr, t.nthr)
+    for c in 0 to t.ncurves {
+        fgets(buf, 4096, f)
+        let got: i32 = sscanf(buf, "M,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", nn, nn + 1, nn + 2, nn + 3, nn + 4, nn + 5, nn + 6, nn + 7, nn + 8, nn + 9, nn + 10)
+        if got != 11 {
+            fclose(f)
+            return aud_table_empty()
+        }
+        for q in 0 to AUD_NMETA {
+            t.meta[c * AUD_NMETA + q] = nn[3 + q]
+        }
+        for a in 0 to AUD_NANG {
+            fgets(buf, 4096, f)
+            if sscanf(buf, "%lf,%lf,%lf", nn, nn + 1, nn + 2) != 3 {
+                fclose(f)
+                return aud_table_empty()
+            }
+            let o: i32 = (c * AUD_NANG + a) * 3
+            t.data[o] = nn[0]
+            t.data[o + 1] = nn[1] * 1.0e-3
+            t.data[o + 2] = nn[2] * 1.0e-3
+        }
+    }
+    fclose(f)
+    return t
+}
+
+# Parse "TAG,v0,v1,..." into out[0..n). The tag occupies the first `skip` characters.
+function aud_read_axis(buf: ptr<u8>, skip: i32, out: ptr<f64>, n: i32) -> void {
+    let mut pos: i32 = skip
+    let tmp: ptr<f64> = aud_alloc(1)
+    let used: ptr<i32> = calloc(1, 4) as ptr<i32>
+    for i in 0 to n {
+        sscanf(buf + pos, ",%lf%n", tmp, used)
+        out[i] = tmp[0]
+        pos = pos + used[0]
+    }
+}
+
+# Index of the lower axis point and the weight of the upper one, clamped.
+function aud_axis_pos(ax: ptr<f64>, n: i32, x: f64, out: ptr<f64>) -> void {
+    if n < 2 or x <= ax[0] {
+        out[0] = 0.0
+        out[1] = 0.0
+        return
+    }
+    if x >= ax[n - 1] {
+        out[0] = (n - 2) as f64
+        out[1] = 1.0
+        return
+    }
+    let mut i: i32 = 0
+    while i + 2 < n and x > ax[i + 1] {
+        i = i + 1
+    }
+    out[0] = i as f64
+    out[1] = (x - ax[i]) / (ax[i + 1] - ax[i])
+}
+
+# Blend the table to the operating point. out receives AUD_NANG * 3 values and meta receives
+# AUD_NMETA values. fuel is 1 for fired operation and 0 for fuel cut (overrun); values between
+# crossfade the two curves. work is a 4 element scratch array.
+export function aud_table_blend(t: ptr<AudTable>, rpm: f64, thr: f64, fuel: f64, out: ptr<f64>, meta: ptr<f64>, work: ptr<f64>) -> void {
+    aud_axis_pos(t.rpm, t.nrpm, rpm, work)
+    let ir: i32 = work[0] as i32
+    let fr: f64 = work[1]
+    aud_axis_pos(t.thr, t.nthr, thr, work + 2)
+    let it: i32 = work[2] as i32
+    let ft: f64 = work[3]
+    let nd: i32 = AUD_NANG * 3
+    for q in 0 to nd {
+        out[q] = 0.0
+    }
+    for q in 0 to AUD_NMETA {
+        meta[q] = 0.0
+    }
+    let wf: f64 = aud_clamp(fuel, 0.0, 1.0)
+    if wf > 0.0 {
+        for a in 0 to 2 {
+            for b in 0 to 2 {
+                let mut w: f64 = (1.0 - fr)
+                if a == 1 {
+                    w = fr
+                }
+                if b == 1 {
+                    w = w * ft
+                } else {
+                    w = w * (1.0 - ft)
+                }
+                w = w * wf
+                if w > 0.0 {
+                    let c: i32 = (ir + a) * t.nthr + (it + b)
+                    for q in 0 to nd {
+                        out[q] = out[q] + w * t.data[c * nd + q]
+                    }
+                    for q in 0 to AUD_NMETA {
+                        meta[q] = meta[q] + w * t.meta[c * AUD_NMETA + q]
+                    }
+                }
+            }
+        }
+    }
+    let wo: f64 = 1.0 - wf
+    if wo > 0.0 {
+        for a in 0 to 2 {
+            let mut w: f64 = (1.0 - fr)
+            if a == 1 {
+                w = fr
+            }
+            w = w * wo
+            if w > 0.0 {
+                let c: i32 = t.nrpm * t.nthr + ir + a
+                for q in 0 to nd {
+                    out[q] = out[q] + w * t.data[c * nd + q]
+                }
+                for q in 0 to AUD_NMETA {
+                    meta[q] = meta[q] + w * t.meta[c * AUD_NMETA + q]
+                }
+            }
+        }
+    }
+}
+
+# Linear interpolation of channel ch (0 pressure, 1 exhaust flow, 2 intake flow) of a blended
+# curve at crank angle theta (degrees after firing TDC, any value; wrapped to the cycle).
+export function aud_curve_at(curve: ptr<f64>, ch: i32, theta: f64) -> f64 {
+    let mut x: f64 = theta + 360.0
+    if x >= 720.0 or x < 0.0 {
+        x = x - 720.0 * floor(x / 720.0)
+    }
+    let i: i32 = x as i32
+    let fr: f64 = x - (i as f64)
+    let mut j: i32 = i + 1
+    if j >= AUD_NANG {
+        j = 0
+    }
+    return curve[i * 3 + ch] * (1.0 - fr) + curve[j * 3 + ch] * fr
+}

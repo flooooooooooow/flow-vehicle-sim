@@ -1,0 +1,107 @@
+# Checks of the panel influence primitives against independent evaluations.
+import aero.aero_solvers { aero_pi, aero_check_rel, aero_check_range, aero_check, aero_finish, aero_line, aero_num, aero_f64s, aero_abs }
+import aero.aero_solvers { AeroMesh, aero_mesh_new, aero_mesh_finalize, aero_omega_poly, aero_int_inv_r, aero_pan_infl }
+import aero.aero_solvers { aero_mesh_sphere }
+
+# Midpoint quadrature of integral dS / r over the unit square [0,1]^2 in z = 0 and of the
+# doublet kernel z / r^3, n by n cells.
+function quad_inv_r(px: f64, py: f64, pz: f64, n: i32) -> f64 {
+    let mut s: f64 = 0.0
+    let h: f64 = 1.0 / (n as f64)
+    for i in 0 to n {
+        for j in 0 to n {
+            let x: f64 = (((i as f64) + 0.5)) * h
+            let y: f64 = (((j as f64) + 0.5)) * h
+            let r: f64 = sqrt((px - x) * (px - x) + (py - y) * (py - y) + pz * pz)
+            s = s + h * h / r
+        }
+    }
+    return s
+}
+
+function quad_omega(px: f64, py: f64, pz: f64, n: i32) -> f64 {
+    let mut s: f64 = 0.0
+    let h: f64 = 1.0 / (n as f64)
+    for i in 0 to n {
+        for j in 0 to n {
+            let x: f64 = (((i as f64) + 0.5)) * h
+            let y: f64 = (((j as f64) + 0.5)) * h
+            let r: f64 = sqrt((px - x) * (px - x) + (py - y) * (py - y) + pz * pz)
+            s = s + h * h * pz / (r * r * r)
+        }
+    }
+    return s
+}
+
+function main() -> i32 {
+    # Unit square in the plane z = 0, counterclockwise seen from +z, normal +z, e1 = +x.
+    let v: ptr<f64> = aero_f64s(12)
+    v[0] = 0.0
+    v[1] = 0.0
+    v[3] = 1.0
+    v[4] = 0.0
+    v[6] = 1.0
+    v[7] = 1.0
+    v[9] = 0.0
+    v[10] = 1.0
+    let o: ptr<f64> = aero_f64s(9)
+    o[0] = 0.5
+    o[1] = 0.5
+    o[3] = 1.0
+    o[8] = 1.0
+    aero_line("== Solid angle of a unit square")
+    # Cube face seen from the cube centre: 4 pi / 6.
+    aero_check_rel("cube face from centre (4 pi / 6)", aero_omega_poly(v, 4, 0.5, 0.5, 0.5), 4.0 * aero_pi() / 6.0, 1.0e-9)
+    aero_check_rel("same point below the face has the opposite sign", aero_omega_poly(v, 4, 0.5, 0.5, -0.5), -4.0 * aero_pi() / 6.0, 1.0e-9)
+    aero_check_rel("far field, Omega = A z / r^3", aero_omega_poly(v, 4, 0.5, 0.5, 200.0), 1.0 / (200.0 * 200.0), 0.01)
+    aero_check_rel("approach to the panel, Omega -> 2 pi", aero_omega_poly(v, 4, 0.5, 0.5, 1.0e-7), 2.0 * aero_pi(), 1.0e-3)
+    aero_check_rel("off to the side, in the plane, Omega = 0", aero_omega_poly(v, 4, 3.0, 0.5, 0.0) + 1.0, 1.0, 1.0e-9)
+    aero_line("== Omega against midpoint quadrature of z / r^3 (200 x 200 cells)")
+    aero_check_rel("point (0.3, 0.8, 0.4)", aero_omega_poly(v, 4, 0.3, 0.8, 0.4), quad_omega(0.3, 0.8, 0.4, 200), 0.01)
+    aero_check_rel("point (1.7, -0.4, 0.9)", aero_omega_poly(v, 4, 1.7, -0.4, 0.9), quad_omega(1.7, -0.4, 0.9, 200), 0.01)
+    aero_check_rel("point (0.6, 0.2, -0.3)", aero_omega_poly(v, 4, 0.6, 0.2, -0.3), quad_omega(0.6, 0.2, -0.3, 200), 0.01)
+    aero_line("== Integral of 1/r over the panel against midpoint quadrature (400 x 400 cells)")
+    aero_check_rel("centre, in plane (4 ln(1 + sqrt 2) = 3.5255)", aero_int_inv_r(v, 4, o, 0.5, 0.5, 0.0, 0.0), 4.0 * log(1.0 + sqrt(2.0)), 1.0e-9)
+    aero_check_rel("point (0.3, 0.8, 0.4)", aero_int_inv_r(v, 4, o, 0.3, 0.8, 0.4, aero_omega_poly(v, 4, 0.3, 0.8, 0.4)), quad_inv_r(0.3, 0.8, 0.4, 400), 0.01)
+    aero_check_rel("point (1.7, -0.4, 0.9)", aero_int_inv_r(v, 4, o, 1.7, -0.4, 0.9, aero_omega_poly(v, 4, 1.7, -0.4, 0.9)), quad_inv_r(1.7, -0.4, 0.9, 400), 0.01)
+    aero_check_rel("point (0.6, 0.2, -0.3)", aero_int_inv_r(v, 4, o, 0.6, 0.2, -0.3, aero_omega_poly(v, 4, 0.6, 0.2, -0.3)), quad_inv_r(0.6, 0.2, -0.3, 400), 0.01)
+    aero_check_rel("point (2.5, 0.5, 0.0), outside in plane", aero_int_inv_r(v, 4, o, 2.5, 0.5, 0.0, 0.0), quad_inv_r(2.5, 0.5, 0.0, 400), 0.01)
+    aero_line("== Sphere mesh orientation and geometry")
+    let m: AeroMesh = aero_mesh_new(2000, 2000, 1)
+    aero_mesh_sphere(m, 0.0, 0.0, 0.0, 1.0, 16, 32)
+    aero_mesh_finalize(m)
+    let n: i32 = m.cnt[1]
+    let mut area: f64 = 0.0
+    let mut vol: f64 = 0.0
+    let mut worst: f64 = 1.0
+    for p in 0 to n {
+        area = area + m.pa[p]
+        vol = vol + (m.pc[3 * p] * m.pn[3 * p] + m.pc[3 * p + 1] * m.pn[3 * p + 1] + m.pc[3 * p + 2] * m.pn[3 * p + 2]) * m.pa[p] / 3.0
+        let rr: f64 = sqrt(m.pc[3 * p] * m.pc[3 * p] + m.pc[3 * p + 1] * m.pc[3 * p + 1] + m.pc[3 * p + 2] * m.pc[3 * p + 2])
+        let d: f64 = (m.pc[3 * p] * m.pn[3 * p] + m.pc[3 * p + 1] * m.pn[3 * p + 1] + m.pc[3 * p + 2] * m.pn[3 * p + 2]) / rr
+        if d < worst {
+            worst = d
+        }
+    }
+    aero_num("panels", n as f64)
+    aero_check_rel("sphere area vs 4 pi", area, 4.0 * aero_pi(), 2.0)
+    aero_check_rel("sphere volume vs 4 pi / 3", vol, 4.0 * aero_pi() / 3.0, 2.0)
+    aero_check_range("every normal points outward (min n . r_hat)", worst, 0.9, 1.0001)
+    aero_line("== Closed-surface identity: uniform doublet on a closed body gives potential +1 inside and 0 outside")
+    let vv: ptr<f64> = aero_f64s(12)
+    let oo: ptr<f64> = aero_f64s(9)
+    let out: ptr<f64> = aero_f64s(2)
+    let mut tot: f64 = 0.0
+    for p in 0 to n {
+        aero_pan_infl(m, p, 0.1, -0.2, 0.3, vv, oo, out)
+        tot = tot + out[0]
+    }
+    aero_check_rel("sum of -Omega/(4 pi) inside the body", tot, 1.0, 1.0e-6)
+    let mut tot2: f64 = 0.0
+    for p in 0 to n {
+        aero_pan_infl(m, p, 3.0, 1.0, -2.0, vv, oo, out)
+        tot2 = tot2 + out[0]
+    }
+    aero_check_range("sum of -Omega/(4 pi) outside the body", tot2, -1.0e-6, 1.0e-6)
+    return aero_finish()
+}

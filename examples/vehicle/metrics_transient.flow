@@ -1,0 +1,111 @@
+# Writes the transient maneuver data to docs/media/data/ (run from the repository root):
+#   flow run examples/vehicle/metrics_transient.flow
+#   step_steer.csv    time series of the 4 m/s^2 step steer at 100 km/h, with the bicycle model response
+#   swd.csv           sine with dwell, ESC off and on, amplitude factors 1.5 to 4.5 of the 0.3 g steering angle
+#   bode.csv          yaw rate, lateral acceleration and roll rate over steering, with the bicycle model
+#   dlc_traj.csv      double lane change trajectory at the maximum passable speed
+#   dlc_summary.csv   pass or fail by speed
+
+import vehicle.metrics.csvout { CsvOut, csvOpen, csvRow, csvClose }
+import vehicle.metrics.transient { TrnStep, TrnSwd, TrnBike, trnStepSteer, trnFindAmplitude, trnSineDwell, trnBode, trnBodeColumns, trnBodeHeader, trnBike, trnBikeRun }
+import vehicle.metrics.lanechange { DlcRun, dlcRun, dlcMaxSpeed, dlcDriverDefault, dlcCourse, dlcCentre, dlcHalfWidth }
+import vehicle.numeric { nmAlloc }
+import vehicle.hifipreset { hpSaloon }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.roadsurface { rsfFlat }
+
+function main() -> i32 {
+    let p = hpSaloon(dtrCombustionSaloon(), false)
+    let road = rsfFlat()
+    let dt: f64 = 0.001
+    # Step steer.
+    let v: f64 = 100.0 / 3.6
+    let amp: f64 = trnFindAmplitude(p, road, v, 5, 4.0, dt)
+    let n: i32 = 7000
+    let data: ptr<f64> = nmAlloc(n * 6)
+    let st: TrnStep = trnStepSteer(p, road, v, 5, amp, 0.15, dt, data)
+    let k: TrnBike = trnBike(p, v)
+    let del: ptr<f64> = nmAlloc(n)
+    let bb: ptr<f64> = nmAlloc(n)
+    let br: ptr<f64> = nmAlloc(n)
+    let ba: ptr<f64> = nmAlloc(n)
+    let d0: f64 = data[500 * 6 + 1]
+    for i in 0 to n {
+        del[i] = data[i * 6 + 1] - d0
+    }
+    trnBikeRun(k, del, n, dt, bb, br, ba)
+    let mut o: CsvOut = csvOpen("docs/media/data/step_steer.csv", "time_s,road_wheel_rad,yaw_rate_rads,ay_ms2,sideslip_rad,roll_rad,bike_yaw_rate_rads,bike_ay_ms2,bike_sideslip_rad", 9)
+    let row: ptr<f64> = nmAlloc(9)
+    for i in 0 to n {
+        if i % 10 == 0 {
+            row[0] = data[i * 6]
+            row[1] = data[i * 6 + 1]
+            row[2] = data[i * 6 + 2]
+            row[3] = data[i * 6 + 3]
+            row[4] = data[i * 6 + 4]
+            row[5] = data[i * 6 + 5]
+            row[6] = br[i]
+            row[7] = ba[i]
+            row[8] = bb[i]
+            csvRow(&o, row)
+        }
+    }
+    csvClose(&o)
+    # Sine with dwell.
+    let v80: f64 = 80.0 / 3.6
+    let a03: f64 = trnFindAmplitude(p, road, v80, 5, 2.943, dt)
+    let mut os: CsvOut = csvOpen("docs/media/data/swd.csv", "factor,amplitude_rad,esc,yaw_ratio_1_0s,yaw_ratio_1_75s,lateral_disp_1_07s_m,max_ay_ms2,peak_yaw_rate_rads", 8)
+    let rs: ptr<f64> = nmAlloc(8)
+    for q in 0 to 7 {
+        let f: f64 = 1.5 + 0.5 * (q as f64)
+        for e in 0 to 2 {
+            let r: TrnSwd = trnSineDwell(p, road, v80, 5, f * a03, e, dt)
+            rs[0] = f
+            rs[1] = f * a03
+            rs[2] = (e as f64)
+            rs[3] = r.ratio1
+            rs[4] = r.ratio175
+            rs[5] = r.disp107
+            rs[6] = r.maxAy
+            rs[7] = r.peakYaw
+            csvRow(&os, rs)
+        }
+    }
+    csvClose(&os)
+    # Bode.
+    let bo: ptr<f64> = nmAlloc(88)
+    trnBode(p, road, v80, 5, 0.012, dt, bo)
+    let mut ob: CsvOut = csvOpen("docs/media/data/bode.csv", trnBodeHeader(), trnBodeColumns())
+    for q in 0 to 8 {
+        csvRow(&ob, bo + q * 11)
+    }
+    csvClose(&ob)
+    # Double lane change.
+    let drv = dlcDriverDefault()
+    let vmax: f64 = dlcMaxSpeed(p, road, 4, drv, 50.0, 120.0, 10.0, 2.0, dt)
+    println("maximum passable speed km/h:")
+    println(vmax)
+    let mut od: CsvOut = csvOpen("docs/media/data/dlc_summary.csv", "speed_kmh,passed,worst_excursion_m,max_lateral_error_m,max_ay_ms2", 5)
+    let rd: ptr<f64> = nmAlloc(5)
+    for q in 0 to 8 {
+        let sp: f64 = 50.0 + 10.0 * (q as f64)
+        let r: DlcRun = dlcRun(p, road, sp / 3.6, if sp < 80.0 { 4 } else { 5 }, drv, dt, null, 0, null)
+        rd[0] = sp
+        rd[1] = if r.passed { 1.0 } else { 0.0 }
+        rd[2] = r.worstExcursion
+        rd[3] = r.maxLateralError
+        rd[4] = r.maxAy
+        csvRow(&od, rd)
+    }
+    csvClose(&od)
+    let tr: ptr<f64> = nmAlloc(8 * 3000)
+    let cnt: ptr<f64> = nmAlloc(1)
+    let rr: DlcRun = dlcRun(p, road, vmax / 3.6, if vmax < 80.0 { 4 } else { 5 }, drv, dt, tr, 3000, cnt)
+    let mut ot: CsvOut = csvOpen("docs/media/data/dlc_traj.csv", "x_m,z_m,heading_rad,steer_wheel_rad,az_ms2,speed_ms,lane_centre_m,lane_half_width_m", 8)
+    for i in 0 to (cnt[0] as i32) {
+        csvRow(&ot, tr + i * 8)
+    }
+    csvClose(&ot)
+    println("done")
+    return 0
+}

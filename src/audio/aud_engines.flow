@@ -1,0 +1,55 @@
+# @module audio.aud_engines
+# Engine definitions for the audio model: simulation parameters and firing patterns of the
+# inline four, inline six and V6.
+#
+# Inline four and inline six are the engine simulation's own layouts (libraries/vehicle-sim/src/engine/eng_geom.flow,
+# firing orders 1-3-4-2 and 1-5-3-6-2-4). The inline four is the reference 2.0 L engine. The
+# inline six is six of its cylinders (3.0 L). The simulation has no V6 layout. The V6 here is the
+# inline-six simulation with a larger bore and a shorter stroke (3.46 L), so its cylinder pressure
+# and valve flow cycles come from six identical cylinders sharing one exhaust and one intake
+# volume. Only the firing offsets and the two-bank exhaust differ from the inline six, and those
+# are applied in the audio layer (aud_spec, aud_duct). Displacement-dependent volumes are scaled
+# from the reference 2.0 L engine in proportion to displacement (assumption).
+
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import audio.aud_spec { AudSpec, aud_spec_new, AUD_ENG_I4, AUD_ENG_I6, AUD_ENG_V6 }
+
+export function aud_engine_params(kind: i32) -> EngParams {
+    let mut p: EngParams = eng_params_skyactiv()
+    let vd0: f64 = 3.14159265358979 / 4.0 * p.bore * p.bore * p.stroke * 4.0
+    if kind == AUD_ENG_I6 {
+        p.ncyl = 6
+        p.layout = 6
+    }
+    if kind == AUD_ENG_V6 {
+        p.ncyl = 6
+        p.layout = 6
+        p.bore = 0.0940
+        p.stroke = 0.0830
+        p.rod = 0.1500
+        p.rc = 11.0
+    }
+    let vd: f64 = 3.14159265358979 / 4.0 * p.bore * p.bore * p.stroke * (p.ncyl as f64)
+    let sc: f64 = vd / vd0
+    p.v_im = p.v_im * sc
+    p.v_em = p.v_em * sc
+    p.a_out = p.a_out * sc
+    p.a_leak = p.a_leak * sc
+    p.d_th = p.d_th * sqrt(sc)
+    p.j_eng = p.j_eng * sc
+    if kind == AUD_ENG_V6 {
+        p.dv_i = 0.40 * p.bore
+        p.dv_e = 0.33 * p.bore
+    }
+    return p
+}
+
+export function aud_engine_name(kind: i32) -> string {
+    if kind == AUD_ENG_I6 {
+        return "examples/audio/data/aud_src_i6.csv"
+    }
+    if kind == AUD_ENG_V6 {
+        return "examples/audio/data/aud_src_v6.csv"
+    }
+    return "examples/audio/data/aud_src_i4.csv"
+}

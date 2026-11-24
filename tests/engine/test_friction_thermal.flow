@@ -1,0 +1,100 @@
+# Friction mean effective pressure, oil viscosity, and the lumped thermal model against its
+# closed forms; cold-start friction penalty.
+import engine.eng_util { eng_abs, eng_rpm_to_rads }
+import engine.eng_testkit { etk_check, etk_near, etk_rel, etk_finish }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_engine { EngThermalT, eng_fmep, eng_oil_visc, eng_thermal_step, eng_thermostat, EngSys, eng_sys_new, eng_run_cycle, eng_run_steady }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    let pr: EngParams = eng_params_skyactiv()
+    # Walther viscosity passes through its two defining points.
+    etk_near("viscosity at 40 C (cSt)", eng_oil_visc(313.15), 62.0, 1.0e-9)
+    etk_near("viscosity at 100 C (cSt)", eng_oil_visc(373.15), 10.5, 1.0e-9)
+    etk_check("viscosity falls with temperature", eng_oil_visc(293.15) > eng_oil_visc(333.15) and eng_oil_visc(333.15) > eng_oil_visc(363.15))
+    # Friction polynomial at warm oil: 0.97 + 0.15 n + 0.05 n^2 bar.
+    etk_near("FMEP at 1000 rpm, 90 C (bar)", eng_fmep(pr, 1000.0, 363.15) / 1.0e5, 0.97 + 0.15 + 0.05, 1.0e-9)
+    etk_near("FMEP at 3000 rpm, 90 C (bar)", eng_fmep(pr, 3000.0, 363.15) / 1.0e5, 0.97 + 0.45 + 0.45, 1.0e-9)
+    etk_near("FMEP at 6000 rpm, 90 C (bar)", eng_fmep(pr, 6000.0, 363.15) / 1.0e5, 0.97 + 0.9 + 1.8, 1.0e-9)
+    let cold: f64 = eng_fmep(pr, 2000.0, 293.15)
+    let hot: f64 = eng_fmep(pr, 2000.0, 363.15)
+    printf("FMEP at 2000 rpm: 20 C oil %.3f bar, 90 C oil %.3f bar, ratio %.3f\n", cold / 1.0e5, hot / 1.0e5, cold / hot)
+    etk_check("cold oil raises friction by 20 to 80 percent", cold / hot > 1.2 and cold / hot < 1.8)
+
+    # Thermal model, closed form. No radiator (thermostat shut), no oil coupling:
+    #   C dT/dt = P - h (T - Tamb)  ->  T(t) = Tamb + P/h + (T0 - Tamb - P/h) exp(-h t / C).
+    let mut q: EngParams = pr
+    q.ha_oil = 0.0
+    q.ha_rad = 0.0
+    q.f_cool_ht = 1.0
+    q.f_oil_fr = 1.0
+    let p_w: f64 = 8000.0
+    let t0: f64 = 290.0
+    let mut t: f64 = t0
+    let mut to: f64 = 290.0
+    let dt: f64 = 0.5
+    let nsteps: i32 = 600
+    for i in 0 to nsteps {
+        let r: EngThermalT = eng_thermal_step(q, t, to, p_w, 0.0, dt)
+        t = r.t_cool
+        to = r.t_oil
+    }
+    let tt: f64 = dt * (nsteps as f64)
+    let teq: f64 = q.t_amb + p_w / q.ha_pass
+    let exact: f64 = teq + (t0 - teq) * exp(0.0 - q.ha_pass * tt / q.c_block)
+    printf("block temperature after %.0f s with %.0f W: simulated %.4f K, closed form %.4f K\n", tt, p_w, t, exact)
+    etk_near("thermal Euler step vs exponential closed form (K)", t, exact, 0.02)
+    # Oil with no friction heat and no coupling stays put.
+    etk_near("oil unchanged without friction heat or coupling", to, 290.0, 1.0e-12)
+    # Thermostat.
+    etk_near("thermostat closed below t_stat", eng_thermostat(pr, pr.t_stat - 5.0), 0.0, 1.0e-12)
+    etk_near("thermostat fully open 10 K above", eng_thermostat(pr, pr.t_stat + 10.0), 1.0, 1.0e-12)
+    # Steady state with the radiator: heat balance P = (s ha_rad + ha_pass)(T - Tamb) is met at the
+    # temperature the integration converges to.
+    let mut tc: f64 = 300.0
+    let mut tg: f64 = 300.0
+    for i in 0 to 20000 {
+        let r: EngThermalT = eng_thermal_step(pr, tc, tg, 20000.0, 6000.0, 1.0)
+        tc = r.t_cool
+        tg = r.t_oil
+    }
+    let sr: f64 = eng_thermostat(pr, tc)
+    let p_in: f64 = pr.f_cool_ht * 20000.0 + (1.0 - pr.f_oil_fr) * 6000.0 + pr.f_oil_fr * 6000.0
+    let p_out: f64 = (sr * pr.ha_rad + pr.ha_pass) * (tc - pr.t_amb)
+    printf("warm steady state: coolant %.2f K, oil %.2f K, input %.1f W, output %.1f W\n", tc, tg, p_in, p_out)
+    etk_check("heat in equals heat out at the warm steady state (1 W)", eng_abs(p_in - p_out) < 1.0)
+    etk_check("thermostat regulates the coolant between 88 and 100 C", tc > 361.0 and tc < 373.15)
+
+    # Engine cold start: friction and thermal state evolve over cycles with time acceleration.
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    s.th_on = 1
+    s.th_accel = 40.0
+    s.t_cool = 290.0
+    s.t_oil = 290.0
+    s.throttle = 0.3
+    s.adv = 25.0
+    s.omega = eng_rpm_to_rads(2000.0)
+    let mut first_fm: f64 = 0.0
+    let mut first_bmep: f64 = 0.0
+    let mut mono: bool = true
+    let mut prev_t: f64 = 290.0
+    for k in 0 to 300 {
+        eng_run_cycle(s)
+        if k == 5 {
+            first_fm = s.last.fmep
+            first_bmep = s.last.bmep
+        }
+        if s.t_cool < prev_t - 1.0e-9 {
+            mono = false
+        }
+        prev_t = s.t_cool
+    }
+    printf("warm-up (time factor 40): coolant 290 -> %.1f K, oil -> %.1f K; FMEP %.3f -> %.3f bar; BMEP %.3f -> %.3f bar\n", s.t_cool, s.t_oil, first_fm / 1.0e5, s.last.fmep / 1.0e5, first_bmep / 1.0e5, s.last.bmep / 1.0e5)
+    etk_check("coolant warms monotonically", mono)
+    etk_check("FMEP falls as the oil warms", s.last.fmep < first_fm * 0.9)
+    etk_check("BMEP rises as friction falls", s.last.bmep > first_bmep)
+    return etk_finish()
+}

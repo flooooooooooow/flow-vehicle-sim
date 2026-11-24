@@ -1,0 +1,72 @@
+import vehicle.metrics.performance { PrfDual, PrfBrake, prfTopSpeedDual, prfPerturb, prfTime100, prfBrake, prfTerminalSpeed, prfDragArea }
+import vehicle.brakesys { BksState }
+import vehicle.hifipreset { hpSaloon, hpAtRest }
+import vehicle.hifi { HvParams }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.vmath { absd }
+
+# The 0-100 time has a cliff: at -4 percent tire friction or +6 percent mass the launch changes regime
+# and the time moves by about 1 s, so +-5 percent differences are not local derivatives. +-2 percent is used.
+# Normalised sensitivity d ln(metric) / d ln(parameter) by a central difference on +-2 percent.
+function sens(plus: f64, minus: f64) -> f64 {
+    return log(plus / minus) / log(1.02 / 0.98)
+}
+
+function main() -> i32 {
+    let p: HvParams = hpSaloon(dtrCombustionSaloon(), false)
+    let b0: BksState = hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1).brakes
+    println("parameter (0 mass, 1 front spring, 2 damper, 3 tire friction, 4 tire pressure, 5 drag area, 6 rolling resistance)")
+    println("normalised sensitivities of: 0-100 km/h time, ABS stop distance from 100 km/h, top speed (power balance):")
+    let mut s0: f64 = 0.0
+    let mut s1: f64 = 0.0
+    let mut s2: f64 = 0.0
+    let mut s3: f64 = 0.0
+    let mut s4: f64 = 0.0
+    let mut s5: f64 = 0.0
+    let mut s6: f64 = 0.0
+    let mut b3: f64 = 0.0
+    let mut tm: f64 = 0.0
+    let mut c5: f64 = 0.0
+    let mut c6: f64 = 0.0
+    for w in 0 to 7 {
+        let pp: HvParams = prfPerturb(p, w, 1.02)
+        let pm: HvParams = prfPerturb(p, w, 0.98)
+        let tp: f64 = prfTime100(pp, 0.002)
+        let tmn: f64 = prfTime100(pm, 0.002)
+        let bp: f64 = prfBrake(pp, 27.78, 1.0, 1, b0, 0.002).distance
+        let bm: f64 = prfBrake(pm, 27.78, 1.0, 1, b0, 0.002).distance
+        let vp: f64 = prfTopSpeedDual(pp, 1.0).speed
+        let vm: f64 = prfTopSpeedDual(pm, 1.0).speed
+        println(w) println(sens(tp, tmn)) println(sens(bp, bm)) println(sens(vp, vm))
+        if w == 0 { s0 = sens(tp, tmn) }
+        if w == 3 {
+            b3 = sens(bp, bm)
+            s3 = sens(tp, tmn)
+        }
+        if w == 5 { c5 = sens(vp, vm) }
+        if w == 6 { c6 = sens(vp, vm) }
+        if w == 0 { tm = sens(vp, vm) }
+    }
+    # Drag area: dual-number derivative against central differences of the same solve and of the full model.
+    let d0: PrfDual = prfTopSpeedDual(p, 1.0)
+    let dp: PrfDual = prfTopSpeedDual(p, 1.001)
+    let dm: PrfDual = prfTopSpeedDual(p, 0.999)
+    let cda: f64 = prfDragArea(p)
+    let fd: f64 = (dp.speed - dm.speed) / (0.002 * cda)
+    println("top speed: Newton solve with NmDual derivative d v / d CdA (m/s per m^2), central difference of the same solve:")
+    println(d0.dSpeedDCda) println(fd) println((d0.dSpeedDCda / fd - 1.0) * 100.0)
+    let sDual: f64 = d0.dSpeedDCda * cda / d0.speed
+    let vSimP: f64 = prfTerminalSpeed(prfPerturb(p, 5, 1.025), 60.0, 6, 120.0, 0.002)
+    let vSimM: f64 = prfTerminalSpeed(prfPerturb(p, 5, 0.975), 60.0, 6, 120.0, 0.002)
+    let sSim: f64 = log(vSimP / vSimM) / log(1.025 / 0.975)
+    println("normalised top speed sensitivity to drag area: dual, full model (+-2.5 percent terminal speeds), power balance +-2 percent:")
+    println(sDual) println(sSim) println(c5)
+    if absd(d0.dSpeedDCda / fd - 1.0) > 0.02 { println("FAIL dual derivative") return 1 }
+    if absd(sSim - sDual) > 0.1 { println("FAIL full model against dual sensitivity") return 2 }
+    if s0 < 0.2 or s0 > 0.9 { println("FAIL 0-100 sensitivity to mass") return 3 }
+    if b3 > -0.5 or b3 < -1.3 { println("FAIL stop distance sensitivity to friction") return 4 }
+    if sDual > -0.15 or sDual < -0.45 { println("FAIL top speed sensitivity to drag area") return 5 }
+    if s3 > 0.0 { println("FAIL 0-100 should not slow with more friction") return 6 }
+    println("PASS prf_sensitivity")
+    return 0
+}

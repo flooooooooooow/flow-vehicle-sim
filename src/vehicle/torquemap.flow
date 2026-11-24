@@ -1,0 +1,51 @@
+# @module vehicle.torquemap
+# Engine source interface for the drivetrain. A drivetrain asks an engine for one record per step
+# and receives one record back. The default implementation evaluates the Herbie mapped engine
+# (herbie.engine.mappedEngineStep with a zero time step, so only its torque map, friction and fuel
+# model are used and the drivetrain integrates the crank speed). A crank-resolved engine plugs in
+# by filling the same TqOut from its own state: see docs/vehicle/drivetrain.md, "Engine adapter".
+#
+# Sign: torque is positive when the engine drives the crank forward.
+
+import herbie.engine { MappedEngineParameters, MappedEngineState, MappedEngineResult, mappedEngineStep }
+import herbie.maps { Table2D }
+
+export struct TqIn {
+    crankSpeed: f64,
+    throttle: f64,
+    crankAngle: f64,
+    dt: f64
+}
+
+export struct TqOut {
+    torque: f64,
+    grossTorque: f64,
+    frictionTorque: f64,
+    inertia: f64,
+    fuelRate: f64,
+    fuelPower: f64,
+    frictionPower: f64
+}
+
+export struct TqEngine {
+    params: MappedEngineParameters,
+    torqueMap: Table2D
+}
+
+# Default Herbie-backed engine. torque is the net shaft torque (gross minus friction), the quantity
+# that accelerates the crank. fuelPower is chemical power, fuelRate times the lower heating value.
+export function tqEvaluate(e: TqEngine, i: TqIn) -> TqOut {
+    let r: MappedEngineResult = mappedEngineStep(
+        MappedEngineState { angularVelocity: i.crankSpeed, cumulativeFuelKg: 0.0 },
+        e.params, e.torqueMap, i.throttle, 0.0, 0.0)
+    let friction: f64 = r.grossTorque - r.netShaftTorque
+    return TqOut {
+        torque: r.netShaftTorque,
+        grossTorque: r.grossTorque,
+        frictionTorque: friction,
+        inertia: e.params.crankInertia,
+        fuelRate: r.fuelMassFlow,
+        fuelPower: r.fuelMassFlow * e.params.fuelLowerHeatingValue,
+        frictionPower: friction * i.crankSpeed
+    }
+}

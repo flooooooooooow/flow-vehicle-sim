@@ -1,0 +1,52 @@
+import vehicle.inertia { InertiaResult, inePartTable, inePartSet, ineCompute, ineSaloonParts }
+import vehicle.vmath { absd, mdet }
+
+function main() -> i32 {
+    # 1. One box: I = m/12 (b^2 + c^2) about each axis, CG at its centre.
+    let t: ptr<f64> = inePartTable(1)
+    inePartSet(t, 0, 12.0, 1.0, 2.0, 3.0, 2.0, 3.0, 4.0)
+    let r: InertiaResult = ineCompute(t, 1)
+    if absd(r.tensor.a - (9.0 + 16.0)) > 1.0e-12 or absd(r.tensor.e - (4.0 + 16.0)) > 1.0e-12 or absd(r.tensor.i - (4.0 + 9.0)) > 1.0e-12 {
+        println("FAIL single box")
+        return 1
+    }
+    # 2. Two point-like masses on the x axis, 2 m apart: I_yy = I_zz = 2 m (1 m)^2.
+    let u: ptr<f64> = inePartTable(2)
+    inePartSet(u, 0, 5.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    inePartSet(u, 1, 5.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    let r2: InertiaResult = ineCompute(u, 2)
+    if absd(r2.tensor.e - 10.0) > 1.0e-12 or absd(r2.tensor.i - 10.0) > 1.0e-12 or absd(r2.tensor.a) > 1.0e-12 {
+        println("FAIL two masses")
+        return 2
+    }
+    # 3. Product of inertia: masses at (1,1,0) and (-1,-1,0): I_xy = -sum m x y = -2 m.
+    let w: ptr<f64> = inePartTable(2)
+    inePartSet(w, 0, 3.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
+    inePartSet(w, 1, 3.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0)
+    let r3: InertiaResult = ineCompute(w, 2)
+    if absd(r3.tensor.b - (-(3.0 + 3.0))) > 1.0e-12 {
+        println("FAIL product of inertia")
+        return 3
+    }
+    # 4. Saloon: symmetric tensor, positive definite, triangle inequality on the principal moments.
+    let s: InertiaResult = ineCompute(ineSaloonParts(), 12)
+    println("saloon mass kg, cg x, cg y:")
+    println(s.mass)
+    println(s.cg.x)
+    println(s.cg.y)
+    println("Ixx, Iyy, Izz, Ixz:")
+    println(s.tensor.a)
+    println(s.tensor.e)
+    println(s.tensor.i)
+    println(s.tensor.c)
+    if absd(s.tensor.b - s.tensor.d) > 1.0e-9 or mdet(s.tensor) <= 0.0 {
+        println("FAIL tensor symmetry or definiteness")
+        return 4
+    }
+    if s.tensor.a + s.tensor.e < s.tensor.i or s.tensor.a + s.tensor.i < s.tensor.e or s.tensor.e + s.tensor.i < s.tensor.a {
+        println("FAIL triangle inequality")
+        return 5
+    }
+    println("PASS inertia")
+    return 0
+}

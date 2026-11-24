@@ -1,0 +1,81 @@
+# @module electric.ageing
+# Empirical cycle and calendar capacity fade. Prefix ag_.
+#
+# THIS IS AN EMPIRICAL MODEL. It has the functional form used for graphite/LiFePO4 cycle life by
+# Wang, Liu, Pinson, Roth and others, J. Power Sources 196 (2011) 3942:
+#   Q_loss = B exp(-(Ea - alpha C) / (Rg T)) Ah^z
+# with Q_loss the fractional capacity loss, C the C-rate, T the cell temperature [K], Ah the charge
+# throughput [Ah] and Rg = 8.314 J/(mol K). The exponents are Ea = 31700 J/mol, alpha = 370.3 J/mol
+# per C-rate and z = 0.55, taken from that paper's LFP fit. These cells are NMC, so the numbers
+# are not validated for them. B is calibrated here so that 20 percent capacity is lost after
+# `cycles80` full equivalent cycles at 25 C and 1 C. That is a stated life target and not a
+# measurement. Use the model to compare operating conditions (the temperature and C-rate trends) and not to predict a
+# real pack's life.
+#
+# Variable conditions use the equivalent throughput method: for the present loss, find the throughput
+# Ah_eq that would give it under the present condition and advance it by the step's throughput.
+#   Ah_eq = (Q_loss / (B a))^(1/z),  Q_loss' = B a (Ah_eq + dAh)^z,   a = exp(-(Ea - alpha C)/(Rg T))
+# Calendar fade: Q_cal = kCal exp((EaCal / Rg)(1/298.15 - 1/T)) sqrt(t_years), added in quadrature-free
+# form to the cycle loss (assumption kCal = 0.01 per sqrt(year)).
+# Resistance growth: R / R0 = 1 + rGrowth (Q_loss_total), rGrowth = 1.5 (assumption).
+
+extern {
+    function pow(x: f64, y: f64) -> f64
+}
+
+export struct AgParams {
+    b: f64,
+    ea: f64,
+    alpha: f64,
+    z: f64,
+    kCal: f64,
+    eaCal: f64,
+    rGrowth: f64
+}
+
+export struct AgState {
+    qCycle: f64,
+    qCal: f64,
+    tYears: f64,
+    ahTotal: f64
+}
+
+function ag_arr(p: ptr<AgParams>, t: f64, crate: f64) -> f64 {
+    return exp(-(p.ea - p.alpha * crate) / (8.314 * t))
+}
+
+export function ag_params_default(cycles80: f64, q_nominal: f64) -> AgParams {
+    let ea: f64 = 31700.0
+    let alpha: f64 = 370.3
+    let z: f64 = 0.55
+    let a: f64 = exp(-(ea - alpha * 1.0) / (8.314 * 298.15))
+    let ah: f64 = cycles80 * q_nominal
+    return AgParams { b: 0.2 / (a * pow(ah, z)), ea: ea, alpha: alpha, z: z, kCal: 0.01, eaCal: 20000.0, rGrowth: 1.5 }
+}
+
+export function ag_state() -> AgState {
+    return AgState { qCycle: 0.0, qCal: 0.0, tYears: 0.0, ahTotal: 0.0 }
+}
+
+# Fractional loss from cycling after ah of throughput under constant conditions (closed form).
+export function ag_closed_form(p: ptr<AgParams>, t: f64, crate: f64, ah: f64) -> f64 {
+    return p.b * ag_arr(p, t, crate) * pow(ah, p.z)
+}
+
+# Advance by dAh [Ah] of throughput at temperature t [K] and C-rate crate over dt_s seconds.
+export function ag_step(p: ptr<AgParams>, s: ptr<AgState>, d_ah: f64, crate: f64, t: f64, dt_s: f64) -> void {
+    let a: f64 = p.b * ag_arr(p, t, crate)
+    let ah_eq: f64 = pow(s.qCycle / a, 1.0 / p.z)
+    s.qCycle = a * pow(ah_eq + d_ah, p.z)
+    s.ahTotal = s.ahTotal + d_ah
+    s.tYears = s.tYears + dt_s / 31557600.0
+    s.qCal = p.kCal * exp(p.eaCal / 8.314 * (1.0 / 298.15 - 1.0 / t)) * sqrt(s.tYears)
+}
+
+export function ag_capacity_factor(s: ptr<AgState>) -> f64 {
+    return 1.0 - s.qCycle - s.qCal
+}
+
+export function ag_resistance_factor(p: ptr<AgParams>, s: ptr<AgState>) -> f64 {
+    return 1.0 + p.rGrowth * (s.qCycle + s.qCal)
+}

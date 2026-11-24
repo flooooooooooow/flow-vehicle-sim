@@ -1,0 +1,125 @@
+import vehicle.vmath { absd }
+import vehicle.kinematics { KinSpec, KinPose, KinJac, kinPoseDesign, kinSolveFromDesign, kinSolve, kinJacobian, kinSpringLength, kinSteerAngle, kinSteerGain }
+import vehicle.kinpresets { kpFrontDoubleWishbone, kpFrontMacPherson }
+import vehicle.suspunit { SuspUnit, susExample, susForce, susDamperForce, susStopForce, susSpringForce, susFreeLength, susComplianceSteer, susDegPerKn, susWheelRate }
+
+function main() -> i32 {
+    let u0: SuspUnit = susExample(60000.0, 0.45, 1200.0)
+    # 1. Damper characteristic points: slope below the knee, knee value, slope above, odd symmetry
+    # with separate rebound coefficients.
+    let kn: f64 = u0.kneeSpeed
+    let f1: f64 = susDamperForce(u0, 0.05)
+    let f2: f64 = susDamperForce(u0, kn)
+    let f3: f64 = susDamperForce(u0, 0.30)
+    let r1: f64 = susDamperForce(u0, -0.05)
+    let r3: f64 = susDamperForce(u0, -0.30)
+    println("damper N at 0.05, knee, 0.30 m/s bump; -0.05, -0.30 rebound:")
+    println(f1)
+    println(f2)
+    println(f3)
+    println(r1)
+    println(r3)
+    if absd(f1 - u0.dampBumpLow * 0.05) > 1.0e-9 or absd(f2 - u0.dampBumpLow * kn) > 1.0e-9 {
+        println("FAIL damper low speed")
+        return 1
+    }
+    if absd(f3 - (u0.dampBumpLow * kn + u0.dampBumpHigh * (0.30 - kn))) > 1.0e-9 {
+        println("FAIL damper high speed")
+        return 2
+    }
+    if absd(r1 + u0.dampReboundLow * 0.05) > 1.0e-9 or absd(r3 + (u0.dampReboundLow * kn + u0.dampReboundHigh * (0.30 - kn))) > 1.0e-9 {
+        println("FAIL damper rebound")
+        return 3
+    }
+    # Digressive: the high-speed slope is below the low-speed slope, so force per speed falls.
+    if f3 / 0.30 >= f2 / kn {
+        println("FAIL damper not digressive")
+        return 4
+    }
+    # 2. Stops: zero in the gap, k x + k3 x^3 beyond, upward in rebound.
+    let s0: f64 = susStopForce(u0, 0.05)
+    let s1: f64 = susStopForce(u0, u0.bumpGap + 0.02)
+    let s2: f64 = susStopForce(u0, -u0.reboundGap - 0.02)
+    println("stop force: in gap, bump 20 mm, rebound 20 mm:")
+    println(s0)
+    println(s1)
+    println(s2)
+    let xs: f64 = 0.02
+    if absd(s0) > 0.0 or absd(s1 - (u0.bumpStopRate * xs + u0.bumpStopCubic * xs * xs * xs)) > 1.0e-6 or s2 >= 0.0 {
+        println("FAIL stops")
+        return 5
+    }
+    # 3. Spring force from geometry equals the derivative of the stored energy with respect to
+    # travel: F_down = dE/dq with E = k (L0 - L)^2 / 2, using solved spring lengths and the
+    # Jacobian motion ratio. Double wishbone (spring on the lower arm) and MacPherson (on the strut).
+    let mut worst: f64 = 0.0
+    for k in 0 to 2 {
+        let mut s: KinSpec = kpFrontDoubleWishbone(-1.0)
+        if k == 1 {
+            s = kpFrontMacPherson(-1.0)
+        }
+        let d: KinPose = kinPoseDesign(s)
+        let l0: f64 = kinSpringLength(s, d) + 0.05
+        let u: SuspUnit = susExample(60000.0, l0, 0.0)
+        for iq in 0 to 5 {
+            let q: f64 = -0.04 + 0.02 * (iq as f64)
+            let p: KinPose = kinSolveFromDesign(s, q, 0.0)
+            let h: f64 = 1.0e-5
+            let pp: KinPose = kinSolve(s, q + h, 0.0, p)
+            let pm: KinPose = kinSolve(s, q - h, 0.0, p)
+            let ep: f64 = 0.5 * 60000.0 * (l0 - kinSpringLength(s, pp)) * (l0 - kinSpringLength(s, pp))
+            let em: f64 = 0.5 * 60000.0 * (l0 - kinSpringLength(s, pm)) * (l0 - kinSpringLength(s, pm))
+            let fe: f64 = (ep - em) / (2.0 * h)
+            let j: KinJac = kinJacobian(s, p)
+            let fj: f64 = susSpringForce(u, kinSpringLength(s, p)) * (-j.dLen)
+            let e: f64 = absd(fe - fj) / absd(fj)
+            if e > worst {
+                worst = e
+            }
+        }
+    }
+    println("spring force: Jacobian motion ratio vs energy derivative, worst relative error:")
+    println(worst)
+    if worst > 1.0e-6 {
+        println("FAIL energy consistency")
+        return 6
+    }
+    # 4. Static preload: the free length from susFreeLength makes the force at design equal the
+    # corner weight, for both topologies.
+    let w: f64 = 335.0 * 9.80665
+    let fd: KinSpec = kpFrontDoubleWishbone(-1.0)
+    let dd: KinPose = kinPoseDesign(fd)
+    let jd: KinJac = kinJacobian(fd, dd)
+    let l0: f64 = susFreeLength(60000.0, kinSpringLength(fd, dd), -jd.dLen, w)
+    let u: SuspUnit = susExample(60000.0, l0, 1200.0)
+    let fstat: f64 = susForce(u, kinSpringLength(fd, dd), 0.0, 0.0, -jd.dLen, 0.0, 0.0, jd.dArb.y)
+    println("static spring force N, corner weight N, wheel rate N/m:")
+    println(fstat)
+    println(w)
+    println(susWheelRate(60000.0, -jd.dLen))
+    if absd(fstat - w) > 1.0e-6 {
+        println("FAIL static preload")
+        return 7
+    }
+    # 5. Compliance steer: 0.1 deg per kN of lateral force, 3 kN, applied as a rack equivalent.
+    let uc: SuspUnit = SuspUnit {
+        springRate: u.springRate, freeLength: u.freeLength, dampBumpLow: u.dampBumpLow, dampBumpHigh: u.dampBumpHigh,
+        dampReboundLow: u.dampReboundLow, dampReboundHigh: u.dampReboundHigh, kneeSpeed: u.kneeSpeed,
+        bumpGap: u.bumpGap, bumpStopRate: u.bumpStopRate, bumpStopCubic: u.bumpStopCubic,
+        reboundGap: u.reboundGap, reboundStopRate: u.reboundStopRate, reboundStopCubic: u.reboundStopCubic,
+        arbStiffness: u.arbStiffness, arbArm: u.arbArm, complianceLat: susDegPerKn(0.1), complianceLong: 0.0
+    }
+    let psi: f64 = susComplianceSteer(uc, 3000.0, 0.0)
+    let gain: f64 = kinSteerGain(fd, dd)
+    let pc: KinPose = kinSolveFromDesign(fd, 0.0, psi / gain)
+    let got: f64 = kinSteerAngle(fd, pc) - kinSteerAngle(fd, dd)
+    println("compliance steer: requested, achieved (deg):")
+    println(psi * 57.29577951308232)
+    println(got * 57.29577951308232)
+    if absd(got - psi) > 1.0e-3 * absd(psi) {
+        println("FAIL compliance steer")
+        return 8
+    }
+    println("PASS sus unit")
+    return 0
+}

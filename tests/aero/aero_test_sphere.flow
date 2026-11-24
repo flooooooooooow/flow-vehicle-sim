@@ -1,0 +1,91 @@
+# Sphere and cylinder in potential flow, Dirichlet source/doublet panel method.
+# Sphere: Cp = 1 - (9/4) sin^2(theta), theta from the free stream direction, zero drag
+# (Anderson, Fundamentals of Aerodynamics, 6th ed., section 3.14; Lamb, Hydrodynamics, art. 92).
+# Circular cylinder: Cp = 1 - 4 sin^2(theta) (Anderson section 3.13).
+import aero.aero_solvers { aero_pi, aero_check_rel, aero_check_range, aero_check, aero_finish, aero_line, aero_num, aero_f64s, aero_abs }
+import aero.aero_solvers { AeroLoads }
+import aero.aero_solvers { AeroMesh, aero_mesh_new, aero_mesh_finalize, aero_pan_solve, aero_pan_loads, aero_mesh_frontal_area }
+import aero.aero_solvers { aero_mesh_sphere, aero_mesh_cylinder }
+
+# RMS and maximum error of Cp against 1 - 9/4 sin^2 over all panels of a sphere at the origin.
+function sphere_err(nlat: i32, nlon: i32, out: ptr<f64>) -> i32 {
+    let m: AeroMesh = aero_mesh_new(nlat * nlon + 8, nlat * nlon + 8, 1)
+    aero_mesh_sphere(m, 0.0, 0.0, 0.0, 1.0, nlat, nlon)
+    aero_mesh_finalize(m)
+    aero_pan_solve(m, 0)
+    let n: i32 = m.cnt[1]
+    let mut s2: f64 = 0.0
+    let mut mx: f64 = 0.0
+    let mut wsum: f64 = 0.0
+    for p in 0 to n {
+        let rr: f64 = sqrt(m.pc[3 * p] * m.pc[3 * p] + m.pc[3 * p + 1] * m.pc[3 * p + 1] + m.pc[3 * p + 2] * m.pc[3 * p + 2])
+        let cx: f64 = m.pc[3 * p] / rr
+        let sin2: f64 = 1.0 - cx * cx
+        let e: f64 = m.cp[p] - (1.0 - 2.25 * sin2)
+        s2 = s2 + e * e * m.pa[p]
+        wsum = wsum + m.pa[p]
+        if aero_abs(e) > mx {
+            mx = aero_abs(e)
+        }
+    }
+    out[0] = sqrt(s2 / wsum)
+    out[1] = mx
+    let l: AeroLoads = aero_pan_loads(m, 0, 1.225, 30.0, aero_pi() * 1.0, 1.0, 0.0, 0.0, 0.0)
+    out[2] = l.cd_nf
+    out[3] = l.cl
+    return n
+}
+
+function main() -> i32 {
+    let o: ptr<f64> = aero_f64s(4)
+    aero_line("== Sphere, Cp = 1 - 9/4 sin^2(theta), mesh convergence (latitude x longitude panels)")
+    let mut nl: i32 = 8
+    let mut prev: f64 = 1.0
+    while nl <= 32 {
+        let n: i32 = sphere_err(nl, 2 * nl, o)
+        aero_num("panels", n as f64)
+        aero_num("  rms Cp error", o[0])
+        aero_num("  max Cp error", o[1])
+        aero_num("  CD (pressure, reference area pi r^2)", o[2])
+        if nl > 8 {
+            aero_check("  rms error falls with refinement", o[0] < prev)
+        }
+        prev = o[0]
+        nl = nl * 2
+    }
+    aero_check_range("sphere 32 x 64: rms Cp error", o[0], 0.0, 0.006)
+    aero_check_range("sphere 32 x 64: max Cp error", o[1], 0.0, 0.06)
+    aero_check_range("sphere 32 x 64: CD (zero in potential flow)", aero_abs(o[2]), 0.0, 0.01)
+    aero_check_range("sphere 32 x 64: CL (zero by symmetry)", aero_abs(o[3]), 0.0, 0.01)
+
+    aero_line("== Finite cylinder, axis along y, L/D = 16, Cp at mid span against 1 - 4 sin^2(theta)")
+    let nth: i32 = 36
+    let nlc: i32 = 48
+    let m: AeroMesh = aero_mesh_new(nth * nlc + 4 * nth, nth * nlc + 4 * nth, 1)
+    aero_mesh_cylinder(m, 0.0, 0.0, 0.0, 1.0, 32.0, nth, nlc)
+    aero_mesh_finalize(m)
+    aero_pan_solve(m, 0)
+    let mut s2: f64 = 0.0
+    let mut cnt: f64 = 0.0
+    let mut mx: f64 = 0.0
+    for p in 0 to m.cnt[1] {
+        if aero_abs(m.pc[3 * p + 1]) < 0.5 and aero_abs(m.pn[3 * p + 1]) < 0.01 {
+            let x: f64 = m.pc[3 * p]
+            let z: f64 = m.pc[3 * p + 2]
+            let rr: f64 = sqrt(x * x + z * z)
+            let sin2: f64 = (z / rr) * (z / rr)
+            let e: f64 = m.cp[p] - (1.0 - 4.0 * sin2)
+            s2 = s2 + e * e
+            cnt = cnt + 1.0
+            if aero_abs(e) > mx {
+                mx = aero_abs(e)
+            }
+        }
+    }
+    aero_num("mid-span panels used", cnt)
+    aero_num("rms Cp error", sqrt(s2 / cnt))
+    aero_num("max Cp error", mx)
+    aero_check_range("cylinder mid-span rms Cp error", sqrt(s2 / cnt), 0.0, 0.01)
+    return aero_finish()
+}
+

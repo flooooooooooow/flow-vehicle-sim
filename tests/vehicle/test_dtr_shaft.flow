@@ -1,0 +1,116 @@
+import vehicle.drivetrain { DtrParams, DtrState, DtrOut, dtrCombustionSaloon, dtrInit, dtrWithEfficiency, dtrGearRatio, dtrStoredEnergy }
+import vehicle.drivetrainrig { DtrRig, DtrWheels, DtrRigOut, dtrRigStepTorque }
+import vehicle.torquemap { TqOut }
+import vehicle.vmath { absd }
+
+# Half-shaft wind-up oscillation. Rear drive, first gear, clutch locked, no engine torque,
+# lossless meshes. Both rear half-shafts start twisted by th0 and the car is released.
+# Two-mass system: the driveline side (J1) and the two wheels (J2) joined by two shafts in parallel.
+#   J1 = 2 Id + Jp + R^2 (Je + Ji)        J2 = 2 Iw
+#   wn^2 = 2 k (1 / J1 + 1 / J2)          zeta = 2 c / (2 sqrt(2 k J1 J2 / (J1 + J2)))
+function runCase(dt: f64) -> f64 {
+    let p: DtrParams = dtrWithEfficiency(dtrCombustionSaloon(), 1.0, 1.0)
+    let r: f64 = dtrGearRatio(p, 1)
+    let je: f64 = p.engine.params.crankInertia
+    let iw: f64 = 4.0
+    let g: DtrRig = DtrRig { wheelInertia: iw, rollTorque: 0.0, linearLoad: 0.0, quadLoad: 0.0 }
+    let s0: DtrState = dtrInit(p, 1, 0.0, 0.315, 0.9)
+    let th0: f64 = 0.05
+    let mut s: DtrState = DtrState {
+        engineSpeed: 0.0, motor: s0.motor, gear: 1, pendingGear: 1, shiftTimer: 0.0, locked: 1, engage: 1.0, lockEvents: 0,
+        gearSign: 1.0, frontSign: 1.0, rearSign: 1.0, wf: 0.0, df: 0.0, wr: 0.0, dr: 0.0,
+        th0: 0.0, th1: 0.0, th2: th0, th3: th0, battery: s0.battery, batteryTemperature: s0.batteryTemperature, fuelKg: 0.0
+    }
+    let mut w: DtrWheels = DtrWheels { w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
+    let tq: TqOut = TqOut { torque: 0.0, grossTorque: 0.0, frictionTorque: 0.0, inertia: je, fuelRate: 0.0, fuelPower: 0.0, frictionPower: 0.0 }
+    let j1: f64 = 2.0 * p.sideInertia + p.propInertia + r * r * (je + p.inputInertia)
+    let j2: f64 = 2.0 * iw
+    let k: f64 = p.shaftStiffness
+    let c: f64 = p.shaftDamping
+    let wn: f64 = sqrt(2.0 * k * (1.0 / j1 + 1.0 / j2))
+    let zeta: f64 = 2.0 * c / (2.0 * sqrt(2.0 * k * j1 * j2 / (j1 + j2)))
+    let wd: f64 = wn * sqrt(1.0 - zeta * zeta)
+    # Zero crossings and extrema of the twist.
+    let mut prev: f64 = th0
+    let mut prevPrev: f64 = th0
+    let mut firstCross: f64 = -1.0
+    let mut lastCross: f64 = 0.0
+    let mut crosses: i32 = 0
+    let mut peak1: f64 = 0.0
+    let mut peak2: f64 = 0.0
+    let mut tPeak1: f64 = 0.0
+    let mut tPeak2: f64 = 0.0
+    let mut peaks: i32 = 0
+    let mut e0: f64 = dtrStoredEnergy(p, s)
+    let mut diss: f64 = 0.0
+    for i in 0 to ((4.0 / dt) as i32) {
+        let t: f64 = (i as f64) * dt
+        let o: DtrRigOut = dtrRigStepTorque(p, g, s, w, tq, 0.0, 1, dt)
+        diss = diss + (o.out.shaftLoss + o.out.clutchLoss) * dt
+        s = o.out.state
+        w = o.wheels
+        let th: f64 = s.th2
+        if (prev > 0.0 and th <= 0.0) or (prev < 0.0 and th >= 0.0) {
+            let tc: f64 = t - dt * th / (th - prev)
+            if firstCross < 0.0 {
+                firstCross = tc
+            }
+            lastCross = tc
+            crosses = crosses + 1
+        }
+        # local extremum of |th| (peak) at the previous sample
+        if absd(prev) > absd(prevPrev) and absd(prev) > absd(th) and peaks < 2 and i > 2 {
+            if peaks == 0 {
+                peak1 = absd(prev)
+                tPeak1 = t - dt
+            } else {
+                peak2 = absd(prev)
+                tPeak2 = t - dt
+            }
+            peaks = peaks + 1
+        }
+        prevPrev = prev
+        prev = th
+    }
+    # Initial extremum is th0 at t = 0: peak 0. Peaks found are the following extrema (half period apart),
+    # so use the first full cycle from the crossings and the decrement from every other extremum.
+    let halfPeriod: f64 = (lastCross - firstCross) / ((crosses - 1) as f64)
+    let wMeas: f64 = 3.141592653589793 / halfPeriod
+    # Half-cycle decrement: |th| ratio between extrema one half period apart is exp(-zeta wn pi / wd).
+    let ratio: f64 = peak1 / peak2
+    let sigma: f64 = log(ratio) / (tPeak2 - tPeak1)
+    println("dt (ms):")
+    println(dt * 1000.0)
+    println("natural frequency: measured damped, theory damped, error %:")
+    println(wMeas)
+    println(wd)
+    println(100.0 * (wMeas - wd) / wd)
+    println("decay rate zeta wn: measured, theory, error %:")
+    println(sigma)
+    println(zeta * wn)
+    println(100.0 * (sigma - zeta * wn) / (zeta * wn))
+    println("zeta theory:")
+    println(zeta)
+    println("dissipated energy over 4 s vs initial elastic energy minus final stored, error %:")
+    let eEnd: f64 = dtrStoredEnergy(p, s) + 0.5 * iw * (w.w0 * w.w0 + w.w1 * w.w1 + w.w2 * w.w2 + w.w3 * w.w3)
+    println(100.0 * ((e0 - eEnd) / diss - 1.0))
+    if absd(wMeas - wd) / wd > 0.005 {
+        println("FAIL half-shaft frequency")
+        return -1.0
+    }
+    return absd(sigma - zeta * wn) / (zeta * wn)
+}
+
+# The semi-implicit update adds a numerical anti-damping of about wn dt / 2 to zeta, so the decay
+# error is first order in dt and largest for lightly damped modes. The test checks that it falls
+# with dt and stays under 4 percent at 0.125 ms.
+function main() -> i32 {
+    let a: f64 = runCase(0.0005)
+    let b: f64 = runCase(0.000125)
+    if b > 0.04 or b > 0.6 * a {
+        println("FAIL half-shaft damping convergence")
+        return 1
+    }
+    println("PASS dtr shaft")
+    return 0
+}

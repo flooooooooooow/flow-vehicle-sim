@@ -1,0 +1,99 @@
+# Reference engine: 2014 Mazda SKYACTIV-G 2.0 L, 13:1 (geometry and compression ratio published;
+# valve sizes, lifts, durations, rod length, manifold volumes and friction are assumptions, see
+# libraries/vehicle-sim/src/engine/eng_params.flow). The model's full-load torque, power and brake thermal efficiency
+# are compared with the US EPA engine dynamometer data for this engine (torque curve and fuel
+# map, examples/engine/data) and with the published ratings (118 kW at 6000 rpm, 200 N m at
+# 4600 rpm, Mazda MX-5 owner's manual). Errors are printed. The model is not tuned to these data.
+# The assertions bound the error at the level this model achieves, so that a regression shows.
+import engine.eng_util { eng_alloc, eng_abs, eng_max, eng_clock, eng_rpm_to_rads }
+import engine.eng_testkit { etk_check, etk_near, etk_finish }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_engine { EngSys, EngCycle, eng_sys_new }
+import engine.eng_dyno { eng_wot_point, eng_find_throttle, eng_part_load_best_ivc, ENG_SPARK_KNOCK, ENG_SPARK_MBT }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    let pr: EngParams = eng_params_skyactiv()
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    # EPA full-load torque points (rpm, N m): the last is the EPA's addition at the published
+    # power point of 116 kW, not a measurement.
+    let n: i32 = 11
+    let rpm: ptr<f64> = eng_alloc(12)
+    let tq: ptr<f64> = eng_alloc(12)
+    rpm[0] = 907.6
+    tq[0] = 134.562
+    rpm[1] = 1500.9
+    tq[1] = 164.926
+    rpm[2] = 1699.5
+    tq[2] = 167.811
+    rpm[3] = 2000.3
+    tq[3] = 187.874
+    rpm[4] = 2250.6
+    tq[4] = 188.250
+    rpm[5] = 2448.4
+    tq[5] = 182.260
+    rpm[6] = 2699.9
+    tq[6] = 188.213
+    rpm[7] = 2999.8
+    tq[7] = 201.402
+    rpm[8] = 3400.6
+    tq[8] = 197.399
+    rpm[9] = 4100.1
+    tq[9] = 200.098
+    rpm[10] = 6000.0
+    tq[10] = 184.000
+    let ivcs: ptr<f64> = eng_alloc(8)
+    ivcs[0] = -133.0
+    ivcs[1] = -115.0
+    ivcs[2] = -95.0
+    ivcs[3] = -75.0
+    ivcs[4] = -58.0
+    let mut sum_k: f64 = 0.0
+    let mut sum_m: f64 = 0.0
+    let mut cnt: f64 = 0.0
+    printf("rpm      EPA T   model T (knock)  err %%    model T (MBT)  err %%\n")
+    for i in 0 to n {
+        let ck: EngCycle = eng_wot_point(s, rpm[i], ivcs, 5, ENG_SPARK_KNOCK)
+        let cm: EngCycle = eng_wot_point(s, rpm[i], ivcs, 5, ENG_SPARK_MBT)
+        let ek: f64 = (ck.torque - tq[i]) / tq[i] * 100.0
+        let em: f64 = (cm.torque - tq[i]) / tq[i] * 100.0
+        printf("%6.1f  %6.1f  %9.1f      %6.1f    %9.1f      %6.1f\n", rpm[i], tq[i], ck.torque, ek, cm.torque, em)
+        if i < 10 {
+            sum_k = sum_k + eng_abs(ek)
+            sum_m = sum_m + eng_abs(em)
+            cnt = cnt + 1.0
+        }
+    }
+    printf("mean absolute error over the 10 measured points: knock-limited spark %.1f %%, MBT spark %.1f %%\n", sum_k / cnt, sum_m / cnt)
+    etk_check("mean torque error under 20 percent (measured range)", sum_k / cnt < 20.0)
+    etk_check("MBT-spark error under 20 percent", sum_m / cnt < 20.0)
+    # Published ratings.
+    let p6: EngCycle = eng_wot_point(s, 6000.0, ivcs, 5, ENG_SPARK_KNOCK)
+    printf("power at 6000 rpm: model %.1f kW, published 118 kW, error %.1f %%\n", p6.power / 1000.0, (p6.power / 1000.0 - 118.0) / 118.0 * 100.0)
+    etk_check("power at 6000 rpm within 35 percent of the 118 kW rating", eng_abs(p6.power / 1000.0 - 118.0) / 118.0 < 0.35)
+    # Peak torque location from a sweep.
+    let mut tpk: f64 = 0.0
+    let mut rpk: f64 = 0.0
+    let mut ppk: f64 = 0.0
+    let mut rppk: f64 = 0.0
+    let mut r: f64 = 1000.0
+    while r <= 6500.0 {
+        let c: EngCycle = eng_wot_point(s, r, ivcs, 5, ENG_SPARK_KNOCK)
+        if c.torque > tpk {
+            tpk = c.torque
+            rpk = r
+        }
+        if c.power > ppk {
+            ppk = c.power
+            rppk = r
+        }
+        r = r + 500.0
+    }
+    printf("peak torque %.1f N m at %.0f rpm (published 200 N m at 4600 rpm, EPA data peak 201.4 N m at 3000 rpm)\n", tpk, rpk)
+    printf("peak power %.1f kW at %.0f rpm (published 118 kW at 6000 rpm)\n", ppk / 1000.0, rppk)
+    etk_check("peak torque within 15 percent of 200 N m", eng_abs(tpk - 200.0) / 200.0 < 0.15)
+    return etk_finish()
+}

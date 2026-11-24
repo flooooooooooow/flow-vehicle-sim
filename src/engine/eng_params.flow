@@ -1,0 +1,113 @@
+# @module engine.eng_params
+# All model parameters in one struct, with units. Each group names its source. A value marked
+# "assumption" is not published for the reference engine; its plausible range is given.
+#
+# Reference engine (eng_params_skyactiv): 2014 Mazda SKYACTIV-G 2.0 L, 13:1 compression ratio.
+# Published: bore 83.5 mm, stroke 91.2 mm, 1998 cc, compression ratio 13.0 (Mazda owner's manual,
+# MX-5 2016); intake valve closing 58 degrees before TDC at the base cam phase with 75 degrees of
+# advance authority, exhaust valve closing 14 degrees after TDC at the base phase with 45 degrees
+# of retard authority (Ellies, Schenk and Dekraker, SAE 2016-01-1007, US EPA); torque curve and fuel map
+# of the engine on an engine dynamometer (EPA process document, "Process for Generating Engine
+# Fuel Consumption Map, Mazda SKYACTIV 2.0L engine using Tier 2 fuel", 2016).
+
+export struct EngParams {
+    # ---- Geometry (published for the reference engine except where noted)
+    bore: f64,              # m
+    stroke: f64,            # m
+    rod: f64,               # m, assumption (rod length over crank radius 3.2 to 3.6)
+    rc: f64,                # geometric compression ratio
+    ncyl: i32,
+    layout: i32,
+    j_eng: f64,             # kg m^2, crank, flywheel and pulleys; assumption 0.08 to 0.20 (EPA estimates 0.1)
+    # ---- Valves (intake timing is expressed by closing angle; see eng_valve)
+    dv_i: f64,              # m, intake valve head diameter, assumption (0.40 to 0.46 bore)
+    dv_e: f64,              # m, exhaust valve head diameter, assumption (0.33 to 0.38 bore)
+    lmax_i: f64,            # m, maximum intake lift, assumption (8 to 11 mm)
+    lmax_e: f64,            # m, maximum exhaust lift, assumption (7.5 to 10 mm)
+    ivc: f64,               # deg, intake valve closing angle (crank angle from firing TDC, negative before)
+    dur_i: f64,             # deg, intake duration at zero lift, assumption (230 to 270)
+    evo: f64,               # deg after firing TDC, assumption (130 to 150)
+    dur_e: f64,             # deg, exhaust duration at zero lift; EVC = evo + dur_e - 720 on the next cycle
+    nvalve_i: i32,
+    nvalve_e: i32,
+    cd_curtain: f64,        # discharge coefficient on the curtain area, assumption (0.65 to 0.85)
+    cd_throat: f64,         # discharge coefficient on the throat area, assumption (0.55 to 0.75)
+    valve_shape: f64,       # raised-cosine exponent: lift = lmax cos^(2 shape)
+    # ---- Manifolds, throttle (assumptions unless stated)
+    v_im: f64,              # m^3, intake plenum and runners
+    v_em: f64,              # m^3, exhaust manifold and pipe volume
+    d_th: f64,              # m, throttle bore
+    th_alpha0: f64,         # deg, throttle plate angle when closed
+    cd_th: f64,             # throttle discharge coefficient
+    a_leak: f64,            # m^2, closed-throttle and idle bypass flow area
+    a_out: f64,             # m^2, effective exhaust outlet area (Cd times area), assumption 6e-4 to 1.2e-3
+    ha_exh: f64,            # W/K, exhaust manifold heat loss to wall
+    t_wall_exh: f64,        # K
+    p_amb: f64,             # Pa
+    t_amb: f64,             # K
+    # ---- Combustion
+    wiebe_a: f64,           # Wiebe efficiency parameter, 6.908 gives 99.9 percent burned at the end (Wiebe 1955)
+    wiebe_m: f64,           # Wiebe shape exponent, assumption 1.5 to 3 (Heywood, chapter 9, uses 2)
+    burn_dur: f64,          # deg, duration 0 to 100 percent, assumption 40 to 70
+    ign_delay: f64,         # deg, spark to start of Wiebe burn, assumption 5 to 20
+    eta_c0: f64,            # combustion efficiency at lambda 1 to 1.2, assumption 0.94 to 0.99
+    # ---- Heat transfer (Woschni 1967, as in Heywood chapter 12)
+    w_c1_ce: f64,           # 2.28 for compression and expansion
+    w_c1_ge: f64,           # 6.18 for gas exchange
+    w_c2: f64,              # m/(s K) 3.24e-3 during combustion and expansion
+    n_poly: f64,            # polytropic exponent for the motored pressure, 1.32
+    ht_scale: f64,          # multiplier on the heat transfer coefficient; 1 is Woschni as published, 0 is adiabatic
+    area_head: f64,         # head area over bore area, assumption 1.0 to 1.3
+    dt_head: f64,           # K above coolant temperature, assumption
+    dt_piston: f64,         # K, assumption
+    dt_liner: f64,          # K, assumption
+    # ---- Knock (Livengood and Wu 1955 integral with the Douaud and Eyzat 1978 induction time)
+    octane: f64,            # octane number in the correlation, assumption 90 to 100
+    # ---- Friction (Heywood speed polynomial) and accessories
+    fric_scale: f64,        # multiplier on the polynomial, 1.0 is the published form
+    fric_a: f64,            # bar
+    fric_b: f64,            # bar per 1000 rpm
+    fric_c: f64,            # bar per (1000 rpm)^2
+    acc_a: f64,             # N m, accessory torque at zero speed, assumption
+    acc_b: f64,             # N m per rad/s, assumption
+    oil_visc_exp: f64,      # exponent on viscosity ratio in the friction temperature factor, assumption 0.1 to 0.4
+    # ---- Thermal (lumped, all assumptions)
+    c_block: f64,           # J/K, block, head and coolant
+    c_oil: f64,             # J/K, oil and sump
+    ha_oil: f64,            # W/K, oil to coolant
+    ha_rad: f64,            # W/K, radiator with thermostat fully open
+    t_stat: f64,            # K, thermostat starts opening
+    f_cool_ht: f64,         # fraction of in-cylinder heat loss reaching the coolant
+    f_oil_fr: f64,          # fraction of friction heat reaching the oil
+    ha_pass: f64,           # W/K, passive heat loss from the block to the surroundings, assumption 5 to 20
+    # ---- Control (assumptions)
+    rpm_idle: f64,
+    rpm_limit: f64,
+    rpm_limit_hyst: f64,
+    idle_kp: f64,
+    idle_ki: f64,
+    idle_kd: f64,
+    # ---- Numerics
+    dtheta: f64,            # deg, crank angle step
+    dt_sub: f64             # s, largest sub-step of the gas-exchange integration
+}
+
+# Reference engine. See the header for the published items. Values without a published source
+# carry the assumption note above.
+export function eng_params_skyactiv() -> EngParams {
+    return EngParams {
+        bore: 0.0835, stroke: 0.0912, rod: 0.1445, rc: 13.0, ncyl: 4, layout: 4, j_eng: 0.10,
+        dv_i: 0.0350, dv_e: 0.0290, lmax_i: 0.0095, lmax_e: 0.0090, ivc: -110.0, dur_i: 240.0,
+        evo: 142.0, dur_e: 232.0, nvalve_i: 2, nvalve_e: 2, cd_curtain: 0.75, cd_throat: 0.65, valve_shape: 1.0,
+        v_im: 0.0030, v_em: 0.0020, d_th: 0.062, th_alpha0: 6.0, cd_th: 0.80, a_leak: 5.0e-6, a_out: 8.0e-4,
+        ha_exh: 8.0, t_wall_exh: 650.0, p_amb: 101325.0, t_amb: 298.15,
+        wiebe_a: 6.908, wiebe_m: 2.0, burn_dur: 50.0, ign_delay: 8.0, eta_c0: 0.97,
+        w_c1_ce: 2.28, w_c1_ge: 6.18, w_c2: 3.24e-3, n_poly: 1.32, ht_scale: 1.0, area_head: 1.15,
+        dt_head: 110.0, dt_piston: 170.0, dt_liner: 55.0,
+        octane: 95.0,
+        fric_scale: 1.0, fric_a: 0.97, fric_b: 0.15, fric_c: 0.05, acc_a: 0.5, acc_b: 0.003, oil_visc_exp: 0.2,
+        c_block: 65000.0, c_oil: 10000.0, ha_oil: 150.0, ha_rad: 1500.0, t_stat: 361.0, f_cool_ht: 0.8, f_oil_fr: 0.7, ha_pass: 10.0,
+        rpm_idle: 750.0, rpm_limit: 6500.0, rpm_limit_hyst: 100.0, idle_kp: 0.00001, idle_ki: 0.00002, idle_kd: 0.0,
+        dtheta: 0.5, dt_sub: 20.0e-6
+    }
+}

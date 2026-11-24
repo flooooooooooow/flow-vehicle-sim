@@ -1,0 +1,116 @@
+# Step cost benchmarks for the thermal and electric models. Prints microseconds per call.
+# Run: nice -n 10 flow run examples/thermal/thermal_bench.flow
+import thermal.tnet { TnNet, tn_new, tn_free, tn_node, tn_boundary, tn_link, tn_radiation, tn_set_source, tn_step }
+import thermal.engcool { EcParams, EcInputs, EcHeat, EcState, ec_params_default, ec_heat_split, ec_new, ec_step, ec_free }
+import thermal.brake { BtParams, BtState, bt_params_default, bt_new, bt_step, bt_free }
+import electric.pack { PkParams, PkPack, PkOut, pk_params_default, pk_new, pk_step, pk_free, pk_limits }
+import electric.pmsm { PmParams, PmOp, pm_params_default, pm_solve }
+import electric.drive { ElParams, ElDrive, el_params_default, el_drive, el_torque_limit }
+import electric.inverter { InvParams, inv_params_default, inv_avg_loss }
+import electric.foc { FocState, DpParams, foc_new, foc_update, dp_step, dp_alloc_state, dp_alloc_scratch }
+import electric.cycle { DcVehicle, DcConfig, DcSim, DcStep, dc_vehicle_default, dc_config_default, dc_new, dc_free, dc_step }
+
+extern {
+    function clock() -> i64
+    function printf(fmt: string, a: f64) -> i32
+}
+
+function now_us() -> f64 {
+    return (clock() as f64)
+}
+
+function report(label: string, t0: f64, n: i32) -> void {
+    println(label)
+    printf("  %.3f us per call\n", (now_us() - t0) / (n as f64))
+}
+
+function main() -> i32 {
+    # network of 10 nodes with 2 radiation links
+    let mut net: TnNet = tn_new(12, 24)
+    let b: i32 = tn_boundary(&net, 300.0)
+    let mut prev: i32 = b
+    for i in 0 to 10 {
+        let n: i32 = tn_node(&net, 320.0, 500.0)
+        tn_link(&net, prev, n, 5.0)
+        prev = n
+    }
+    tn_radiation(&net, prev, b, 1.0e-9)
+    tn_set_source(&net, prev, 100.0)
+    let mut t0: f64 = now_us()
+    for i in 0 to 20000 {
+        tn_step(&net, 0.1)
+    }
+    report("tn_step, 10 nodes, one radiation link", t0, 20000)
+    let mut ep: EcParams = ec_params_default()
+    let mut es: EcState = ec_new(&ep, 300.0)
+    let h: EcHeat = ec_heat_split(&ep, 50000.0, 15000.0)
+    let ei: EcInputs = EcInputs { rpm: 2500.0, fuelPower: 50000.0, brakePower: 15000.0, vehicleSpeed: 25.0, ambient: 293.15, underhood: 293.15, cabinAir: 293.15, blowerFlow: 0.05, heaterOpen: 0.0 }
+    t0 = now_us()
+    for i in 0 to 5000 {
+        ec_step(&es, &ep, ei, h, 0.1)
+    }
+    report("ec_step, engine coolant loop, 7 free nodes", t0, 5000)
+    let mut bp: BtParams = bt_params_default()
+    let mut bs: BtState = bt_new(&bp, 300.0)
+    t0 = now_us()
+    for i in 0 to 20000 {
+        bt_step(&bs, &bp, 20000.0, 20.0, 60.0, 300.0, 0.01)
+    }
+    report("bt_step, brake disc and pad", t0, 20000)
+    let mut pp: PkParams = pk_params_default(96, 2, 12)
+    let mut pk: PkPack = pk_new(&pp, 0.8, 298.15)
+    t0 = now_us()
+    for i in 0 to 2000 {
+        pk_step(&pk, &pp, 80.0, 0.5, 298.15, 400.0, 298.15)
+    }
+    report("pk_step, 96s2p pack, 192 cells, 24 thermal nodes", t0, 2000)
+    t0 = now_us()
+    for i in 0 to 2000 {
+        pk_limits(&pk, &pp)
+    }
+    report("pk_limits, 192 cells", t0, 2000)
+    let mut pm: PmParams = pm_params_default()
+    t0 = now_us()
+    for i in 0 to 500 {
+        pm_solve(&pm, 100.0 + (i % 50) as f64, 500.0, 350.0, 363.15, 363.15)
+    }
+    report("pm_solve, MTPA and field weakening", t0, 500)
+    let mut el: ElParams = el_params_default()
+    t0 = now_us()
+    for i in 0 to 300 {
+        el_drive(&el, 100.0, 500.0, 350.0, 363.15, 363.15)
+    }
+    report("el_drive (2 solves, losses)", t0, 300)
+    t0 = now_us()
+    for i in 0 to 300 {
+        el_torque_limit(&el, 500.0, 350.0, 363.15, 363.15, 333.15)
+    }
+    report("el_torque_limit", t0, 300)
+    let mut inv: InvParams = inv_params_default()
+    t0 = now_us()
+    for i in 0 to 200000 {
+        inv_avg_loss(&inv, 200.0, 350.0, 0.7, 0.9)
+    }
+    report("inv_avg_loss", t0, 200000)
+    let mut dp: DpParams = DpParams { cDc: 800.0e-6, vb: 350.0, rb: 0.05, tl0: 0.0, tl1: 0.0, tw: 293.15, tm: 293.15 }
+    let x: ptr<f64> = dp_alloc_state()
+    let sc: ptr<f64> = dp_alloc_scratch()
+    x[2] = 100.0
+    x[3] = 350.0
+    let mut fc: FocState = foc_new(&pm, 293.15, 1885.0)
+    t0 = now_us()
+    for i in 0 to 20000 {
+        foc_update(&fc, &pm, -50.0, 100.0, x[0], x[1], 400.0, 293.15, x[3], 1.0e-4)
+        dp_step(x, &pm, &inv, &dp, fc.vdPending, fc.vqPending, 1.0e-4, sc)
+    }
+    report("FOC update plus RK4 plant step (100 us period)", t0, 20000)
+    let veh: DcVehicle = dc_vehicle_default()
+    let cfg: DcConfig = dc_config_default()
+    let mut sim: DcSim = dc_new(veh, cfg, pp)
+    t0 = now_us()
+    for i in 0 to 600 {
+        dc_step(&sim)
+    }
+    report("dc_step, full vehicle step (0.5 s)", t0, 600)
+    return 0
+}

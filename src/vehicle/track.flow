@@ -1,0 +1,177 @@
+# @module vehicle.track
+# A closed race track and the heightfield around it, both generated from code.
+# The centre line is a Catmull-Rom spline through a few control points, resampled
+# at even spacing. Terrain height blends from a smooth hill profile along the track
+# to rolling noise away from it.
+
+import vehicle.vmath { clampd, absd, mind, maxd }
+import vehicle.driver { Path, pathNew, pathComputeCurvature, pathSpeedProfile }
+import vehicle.terrain { Terrain, terrainNew, terrainSet }
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+}
+
+export struct Track {
+    path: Path,
+    elevation: ptr<f64>,
+    halfWidth: f64,
+    length: f64
+}
+
+function controlX(i: i32) -> f64 {
+    let xs: array<f64, 10> = [-105.0, -90.0, -30.0, 40.0, 95.0, 105.0, 62.0, 0.0, -55.0, -50.0]
+    return xs[i]
+}
+
+function controlZ(i: i32) -> f64 {
+    let zs: array<f64, 10> = [-15.0, -80.0, -100.0, -85.0, -40.0, 20.0, 75.0, 95.0, 60.0, 20.0]
+    return zs[i]
+}
+
+function wrap(i: i32, n: i32) -> i32 {
+    let mut k: i32 = i
+    while k < 0 {
+        k = k + n
+    }
+    while k >= n {
+        k = k - n
+    }
+    return k
+}
+
+function catmull(p0: f64, p1: f64, p2: f64, p3: f64, u: f64) -> f64 {
+    let u2: f64 = u * u
+    let u3: f64 = u2 * u
+    return 0.5 * ((2.0 * p1) + (-p0 + p2) * u + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3)
+}
+
+export function trackHill(s: f64, length: f64) -> f64 {
+    let a: f64 = 6.283185307179586 * s / length
+    return 5.0 * sin(a) + 2.2 * sin(3.0 * a + 1.0) + 6.0
+}
+
+export function trackBuild(vMax: f64, aLat: f64, aAccel: f64, aBrake: f64) -> Track {
+    let n: i32 = 10
+    let sub: i32 = 48
+    let dense: i32 = n * sub
+    let dx: ptr<f64> = malloc((dense * 8) as i64) as ptr<f64>
+    let dz: ptr<f64> = malloc((dense * 8) as i64) as ptr<f64>
+    let cum: ptr<f64> = malloc(((dense + 1) * 8) as i64) as ptr<f64>
+    for i in 0 to n {
+        for k in 0 to sub {
+            let u: f64 = (k as f64) / (sub as f64)
+            let a: i32 = wrap(i - 1, n)
+            let b: i32 = i
+            let c: i32 = wrap(i + 1, n)
+            let d: i32 = wrap(i + 2, n)
+            dx[i * sub + k] = catmull(controlX(a), controlX(b), controlX(c), controlX(d), u)
+            dz[i * sub + k] = catmull(controlZ(a), controlZ(b), controlZ(c), controlZ(d), u)
+        }
+    }
+    cum[0] = 0.0
+    for i in 0 to dense {
+        let j: i32 = wrap(i + 1, dense)
+        let ex: f64 = dx[j] - dx[i]
+        let ez: f64 = dz[j] - dz[i]
+        cum[i + 1] = cum[i] + sqrt(ex * ex + ez * ez)
+    }
+    let total: f64 = cum[dense]
+    let count: i32 = ((total / 2.0) + 0.5) as i32
+    let spacing: f64 = total / (count as f64)
+    let path: Path = pathNew(count, true, spacing)
+    let elev: ptr<f64> = malloc((count * 8) as i64) as ptr<f64>
+    let mut seg: i32 = 0
+    for i in 0 to count {
+        let target: f64 = spacing * (i as f64)
+        while seg < dense - 1 and cum[seg + 1] < target {
+            seg = seg + 1
+        }
+        let span: f64 = cum[seg + 1] - cum[seg]
+        let f: f64 = (target - cum[seg]) / span
+        let j: i32 = wrap(seg + 1, dense)
+        path.x[i] = dx[seg] + (dx[j] - dx[seg]) * f
+        path.z[i] = dz[seg] + (dz[j] - dz[seg]) * f
+        elev[i] = trackHill(target, total)
+    }
+    pathComputeCurvature(path)
+    pathSpeedProfile(path, vMax, aLat, aAccel, aBrake)
+    return Track { path: path, elevation: elev, halfWidth: 4.5, length: total }
+}
+
+# Heightfield: hills along the track, noise elsewhere, road mask within the half width.
+export function trackTerrain(tr: Track, count: i32, cell: f64, originX: f64, originZ: f64) -> Terrain {
+    let t: Terrain = terrainNew(count, cell, originX, originZ)
+    let p: Path = tr.path
+    for i in 0 to count {
+        for j in 0 to count {
+            let x: f64 = originX + cell * (i as f64)
+            let z: f64 = originZ + cell * (j as f64)
+            let mut best: f64 = 1.0e30
+            let mut bi: i32 = 0
+            for k in 0 to p.count {
+                let ex: f64 = p.x[k] - x
+                let ez: f64 = p.z[k] - z
+                let d: f64 = ex * ex + ez * ez
+                if d < best {
+                    best = d
+                    bi = k
+                }
+            }
+            let dist: f64 = sqrt(best)
+            # Project onto the nearer neighbouring segment so the road height is continuous.
+            let prev: i32 = (bi + p.count - 1) % p.count
+            let next: i32 = (bi + 1) % p.count
+            let dp: f64 = (p.x[prev] - x) * (p.x[prev] - x) + (p.z[prev] - z) * (p.z[prev] - z)
+            let dn: f64 = (p.x[next] - x) * (p.x[next] - x) + (p.z[next] - z) * (p.z[next] - z)
+            let mut other: i32 = next
+            if dp < dn {
+                other = prev
+            }
+            let sx: f64 = p.x[other] - p.x[bi]
+            let sz: f64 = p.z[other] - p.z[bi]
+            let u: f64 = clampd(((x - p.x[bi]) * sx + (z - p.z[bi]) * sz) / (sx * sx + sz * sz), 0.0, 1.0)
+            let roadHeight: f64 = tr.elevation[bi] + (tr.elevation[other] - tr.elevation[bi]) * u
+            let noise: f64 = 4.0 * sin(0.045 * x + 0.7) * cos(0.038 * z) + 2.5 * sin(0.09 * x - 0.06 * z) + 1.2 * sin(0.21 * z + 0.3 * x)
+            let base: f64 = 3.0 + noise + 0.0004 * (x * x + z * z) * 0.2
+            let w: f64 = clampd((dist - tr.halfWidth - 2.0) / 22.0, 0.0, 1.0)
+            let ws: f64 = w * w * (3.0 - 2.0 * w)
+            let h: f64 = roadHeight * (1.0 - ws) + base * ws
+            let road: f64 = clampd((tr.halfWidth + 0.8 - dist) / 1.6, 0.0, 1.0)
+            terrainSet(t, i, j, h, road)
+        }
+    }
+    return t
+}
+
+# A circular skidpad of the given radius and a straight road, both flat.
+export function trackCircle(radius: f64, halfWidth: f64) -> Track {
+    let count: i32 = ((6.283185307179586 * radius / 2.0) + 0.5) as i32
+    let spacing: f64 = 6.283185307179586 * radius / (count as f64)
+    let path: Path = pathNew(count, true, spacing)
+    let elev: ptr<f64> = malloc((count * 8) as i64) as ptr<f64>
+    for i in 0 to count {
+        let th: f64 = 6.283185307179586 * (i as f64) / (count as f64)
+        path.x[i] = radius * sin(th)
+        path.z[i] = radius * cos(th)
+        elev[i] = 0.0
+    }
+    pathComputeCurvature(path)
+    for i in 0 to count {
+        path.speed[i] = 15.0
+    }
+    return Track { path: path, elevation: elev, halfWidth: halfWidth, length: 6.283185307179586 * radius }
+}
+
+export function trackStraight(length: f64, halfWidth: f64) -> Track {
+    let count: i32 = (length / 2.0) as i32
+    let path: Path = pathNew(count, false, 2.0)
+    let elev: ptr<f64> = malloc((count * 8) as i64) as ptr<f64>
+    for i in 0 to count {
+        path.x[i] = 2.0 * (i as f64)
+        path.z[i] = 0.0
+        elev[i] = 0.0
+        path.speed[i] = 30.0
+    }
+    return Track { path: path, elevation: elev, halfWidth: halfWidth, length: length }
+}

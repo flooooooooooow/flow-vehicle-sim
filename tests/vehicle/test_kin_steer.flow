@@ -1,0 +1,171 @@
+import vehicle.vmath { Vec3d, vec, absd, vsub, vlen }
+import vehicle.kinematics { KinSpec, KinPose, KinMetrics, kinMakeSpec, kinSolveFromDesign, kinSolve, kinMetricsAt, kinSteerAngle, kinArbPoint, kinSteerGain, kinAckermannError, kinPoseDesign, kinLowerBall, kinUpperBall, kinTieRodOuter, kinContact }
+import vehicle.kinpresets { kpFrontDoubleWishbone, kpRearDoubleWishbone, kpFrontMacPherson }
+import vehicle.suspunit { SuspUnit, susExample, susArbForce, susArbWheelRate }
+
+function pick(k: i32) -> KinSpec {
+    if k == 0 {
+        return kpFrontDoubleWishbone(-1.0)
+    }
+    if k == 1 {
+        return kpRearDoubleWishbone(-1.0)
+    }
+    return kpFrontMacPherson(-1.0)
+}
+
+function main() -> i32 {
+    let rad: f64 = 57.29577951308232
+    # 1. Motion ratio of a spring on a lower arm: planar parallelogram, closed form lever ratio
+    # (r / Ll) times the cosine of the spring angle to the vertical.
+    let par: KinSpec = kinMakeSpec(2, -1.0,
+        vec(0.2, 0.20, -0.30), vec(-0.2, 0.20, -0.30), vec(0.0, 0.20, -0.70),
+        vec(0.2, -0.10, -0.30), vec(-0.2, -0.10, -0.30), vec(0.0, -0.10, -0.70),
+        vec(0.5, 0.0, 0.0), vec(0.4, 0.0, -0.70), vec(0.0, 0.05, -0.80),
+        0.0, 0.0,
+        vec(0.0, 0.5, -0.6), vec(0.0, 0.0, -0.7),
+        vec(0.0, 0.30, -0.50), vec(0.0, -0.10, -0.60), vec(0.0, -0.10, -0.50),
+        0.0, 0.30, 0.5, 2.6, 0.5, 0.0)
+    let mp: KinMetrics = kinMetricsAt(par, kinPoseDesign(par))
+    let lSpring: f64 = sqrt(0.1 * 0.1 + 0.4 * 0.4)
+    let mrRef: f64 = (0.30 / 0.40) * (0.4 / lSpring)
+    println("motion ratio model, closed form, error:")
+    println(mp.motionRatio)
+    println(mrRef)
+    println(absd(mp.motionRatio - mrRef))
+    if absd(mp.motionRatio - mrRef) > 1.0e-9 {
+        println("FAIL motion ratio")
+        return 1
+    }
+    # Droplink ratio of a bar point at r = 0.20 on the same arm: vertical motion over travel is r / Ll = 0.5.
+    # (Arm point (0, -0.10, -0.50).)
+    println("arb ratio model, lever ratio 0.5:")
+    println(mp.arbRatio)
+    if absd(mp.arbRatio - 0.5) > 1.0e-9 {
+        println("FAIL arb ratio")
+        return 2
+    }
+    # 2. Roll centre by an independent construction on the 3D front preset: front-view lines through
+    # the ball joints and the mean of the two pivots of each arm.
+    let f: KinSpec = kpFrontDoubleWishbone(-1.0)
+    let mf: KinMetrics = kinMetricsAt(f, kinPoseDesign(f))
+    let ubjZ: f64 = -0.675
+    let ubjY: f64 = -0.095
+    let upZ: f64 = -0.440
+    let upY: f64 = -0.135
+    let lbjZ: f64 = -0.715
+    let lbjY: f64 = -0.325
+    let loZ: f64 = -0.420
+    let loY: f64 = -0.330
+    let su: f64 = (upY - ubjY) / (upZ - ubjZ)
+    let sl: f64 = (loY - lbjY) / (loZ - lbjZ)
+    let icZ: f64 = (lbjY - ubjY + su * ubjZ - sl * lbjZ) / (su - sl)
+    let icY: f64 = ubjY + su * (icZ - ubjZ)
+    let cp: Vec3d = mf.contact
+    let rcRef: f64 = (cp.y + (icY - cp.y) * (0.0 - cp.z) / (icZ - cp.z)) - cp.y
+    println("front preset RC height (mm) model, front-view construction, difference (mm):")
+    println(mf.rcHeight * 1000.0)
+    println(rcRef * 1000.0)
+    println((mf.rcHeight - rcRef) * 1000.0)
+    println("IC z, y model:")
+    println(mf.icFrontZ)
+    println(mf.icFrontY)
+    println(icZ)
+    println(icY)
+    if absd(mf.rcHeight - rcRef) > 0.005 {
+        println("FAIL roll centre construction")
+        return 3
+    }
+    # 3. Anti-roll bar through the motion ratio: antiphase wheel rate, closed form against the
+    # force from the solved geometry at +-2 mm of travel.
+    let u: SuspUnit = susExample(60000.0, 0.45, 1200.0)
+    let r: KinSpec = kpFrontDoubleWishbone(1.0)
+    let q: f64 = 0.002
+    let pl: KinPose = kinSolveFromDesign(f, q, 0.0)
+    let pr: KinPose = kinSolveFromDesign(r, -q, 0.0)
+    let zl: f64 = kinArbPoint(f, pl).y - kinArbPoint(f, kinPoseDesign(f)).y
+    let zr: f64 = kinArbPoint(r, pr).y - kinArbPoint(r, kinPoseDesign(r)).y
+    let force: f64 = susArbForce(u, zl, zr, mf.arbRatio)
+    let rateNum: f64 = force / q
+    let rateRef: f64 = susArbWheelRate(u, mf.arbRatio)
+    println("ARB wheel rate N/m: from solved geometry, closed form, relative error:")
+    println(rateNum)
+    println(rateRef)
+    println(absd(rateNum - rateRef) / rateRef)
+    if absd(rateNum - rateRef) / rateRef > 0.01 {
+        println("FAIL arb rate")
+        return 4
+    }
+    # 4. Ackermann at 10 degrees inner angle (left turn: left wheel is inner), against the
+    # geometric ideal cot(out) - cot(in) = track / wheelbase.
+    let fl: KinSpec = kpFrontDoubleWishbone(-1.0)
+    let fr: KinSpec = kpFrontDoubleWishbone(1.0)
+    let mut lo: f64 = 0.0
+    let mut hi: f64 = 0.08
+    for i in 0 to 60 {
+        let mid: f64 = 0.5 * (lo + hi)
+        let p: KinPose = kinSolveFromDesign(fl, 0.0, mid)
+        if kinSteerAngle(fl, p) < 10.0 / rad {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let rackAt10: f64 = 0.5 * (lo + hi)
+    let pin: KinPose = kinSolveFromDesign(fl, 0.0, rackAt10)
+    let pout: KinPose = kinSolveFromDesign(fr, 0.0, rackAt10)
+    let psiIn: f64 = kinSteerAngle(fl, pin)
+    let psiOut: f64 = kinSteerAngle(fr, pout)
+    let err: f64 = kinAckermannError(2.6, 1.55, psiIn, psiOut) * rad
+    println("rack for 10 deg inner (mm), outer angle (deg), Ackermann outer error (deg):")
+    println(rackAt10 * 1000.0)
+    println(psiOut * rad)
+    println(err)
+    # Percent Ackermann: how much of the ideal inner-outer difference the linkage delivers
+    # (0 percent is parallel steer). The preset puts the steering arm on the rear axle centre line,
+    # which leaves the kingpin inclination and rod angle uncorrected.
+    let idealOut: f64 = psiOut * rad - err
+    let pct: f64 = (psiIn * rad - psiOut * rad) / (psiIn * rad - idealOut) * 100.0
+    println("percent Ackermann:")
+    println(pct)
+    if absd(err) > 0.8 or pct < 15.0 or pct > 120.0 {
+        println("FAIL ackermann")
+        return 5
+    }
+    # 5. Steer ratio against the plan-view lever of the tie rod about the steering axis:
+    # d psi / d rack = 1 / (x distance from the axis to the tie rod outer point), vertical axis.
+    let lb: Vec3d = kinLowerBall(fl, kinPoseDesign(fl))
+    let ub: Vec3d = kinUpperBall(fl, kinPoseDesign(fl))
+    let tro: Vec3d = kinTieRodOuter(fl, kinPoseDesign(fl))
+    let t: f64 = (tro.y - lb.y) / (ub.y - lb.y)
+    let kx: f64 = lb.x + t * (ub.x - lb.x)
+    let lever: f64 = kx - tro.x
+    let ratioRef: f64 = 1.0 / lever * rad
+    println("steer ratio deg per m rack: model, lever approximation, relative difference:")
+    println(mf.steerRatio)
+    println(ratioRef)
+    println(absd(mf.steerRatio - ratioRef) / ratioRef)
+    if absd(mf.steerRatio - ratioRef) / ratioRef > 0.05 {
+        println("FAIL steer ratio")
+        return 6
+    }
+    # 6. Report the metrics of all three presets over travel for the docs.
+    for k in 0 to 3 {
+        let s: KinSpec = pick(k)
+        println("preset (travel mm, camber, toe, caster, kpi, scrub mm, trail mm, RC mm, mr):")
+        for iq in 0 to 5 {
+            let qq: f64 = -0.05 + 0.025 * (iq as f64)
+            let m: KinMetrics = kinMetricsAt(s, kinSolveFromDesign(s, qq, 0.0))
+            println(qq * 1000.0)
+            println(m.camber)
+            println(m.toe)
+            println(m.caster)
+            println(m.kpi)
+            println(m.scrub * 1000.0)
+            println(m.trail * 1000.0)
+            println(m.rcHeight * 1000.0)
+            println(m.motionRatio)
+        }
+    }
+    println("PASS kin steer")
+    return 0
+}

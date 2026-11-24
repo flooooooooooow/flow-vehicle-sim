@@ -1,0 +1,129 @@
+# Equivalent circuit cell.
+#   1  constant current pulse against the closed form V(t) = U(z(t)) - I (R0 + R1 (1 - e^{-t/tau1}) + R2 (1 - e^{-t/tau2}))
+#   2  energy balance: I U dt - I V dt = dissipation + change of RC energy
+#   3  Bernardi heat: irreversible part against I (U - V) at steady branches, entropic part by hand
+#   4  Arrhenius scaling of resistances
+#   5  hysteresis (optional) saturates at M and flips with the current sign
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import electric.cell { CellParams, CellState, CellOut, cell_params_nmc50, cell_state, cell_step, cell_ocv, cell_r0, cell_r1, cell_r2, cell_tau1, cell_tau2, cell_voltage, cell_rc_energy, cell_dudt, cell_docv_dsoc }
+
+extern {
+    function fabs(x: f64) -> f64
+}
+
+function test_pulse() -> void {
+    let mut p: CellParams = cell_params_nmc50()
+    let mut s: CellState = cell_state(0.5, 298.15)
+    let i: f64 = 50.0
+    let dt: f64 = 0.1
+    let r0: f64 = cell_r0(&p, 0.5, 298.15)
+    let r1: f64 = cell_r1(&p, 0.5, 298.15)
+    let r2: f64 = cell_r2(&p, 0.5, 298.15)
+    let mut worst: f64 = 0.0
+    let mut t: f64 = 0.0
+    for k in 0 to 600 {
+        let o: CellOut = cell_step(&p, &s, i, dt, 1.0, 1.0)
+        t = t + dt
+        let z: f64 = 0.5 - i * t / (3600.0 * 50.0)
+        # closed form at the end of the step, using the same R values at SOC 0.5. R changes only
+        # through SOC (0.3 percent over the pulse) so the comparison includes that effect.
+        let v_cf: f64 = cell_ocv(&p, z, 298.15) - i * r0 - i * r1 * (1.0 - exp(-t / 20.0)) - i * r2 * (1.0 - exp(-t / 300.0))
+        let v_end: f64 = cell_voltage(&p, s, i, 1.0)
+        let d: f64 = fabs(v_end + i * (cell_r0(&p, s.soc, 298.15) - r0) - v_cf)
+        if d > worst {
+            worst = d
+        }
+    }
+    tk_value("pulse: worst difference from the closed form over 60 s [V]", worst)
+    tk_check("pulse: within 1 mV of the closed form", worst < 1.0e-3)
+    # Relaxation after the pulse: v1 and v2 decay with their time constants, SOC stays.
+    let v1_start: f64 = s.v1
+    let v2_start: f64 = s.v2
+    for k in 0 to 300 {
+        cell_step(&p, &s, 0.0, 0.1, 1.0, 1.0)
+    }
+    tk_near("relaxation of v1 over 30 s", s.v1, v1_start * exp(-30.0 / 20.0), 1.0e-9)
+    tk_near("relaxation of v2 over 30 s", s.v2, v2_start * exp(-30.0 / 300.0), 1.0e-9)
+}
+
+function test_energy() -> void {
+    let mut p: CellParams = cell_params_nmc50()
+    let mut s: CellState = cell_state(0.55, 298.15)
+    let dt: f64 = 0.5
+    let mut e_chem: f64 = 0.0
+    let mut e_term: f64 = 0.0
+    let mut e_diss: f64 = 0.0
+    let erc0: f64 = cell_rc_energy(&p, s, 1.0)
+    for k in 0 to 600 {
+        let mut i: f64 = 60.0
+        if k % 200 >= 100 {
+            i = -30.0
+        }
+        let o: CellOut = cell_step(&p, &s, i, dt, 1.0, 1.0)
+        e_chem = e_chem + i * o.u * dt
+        e_term = e_term + i * o.v * dt
+        e_diss = e_diss + (i * i * cell_r0(&p, s.soc, 298.15) + o.p1 + o.p2) * dt
+    }
+    let erc: f64 = cell_rc_energy(&p, s, 1.0) - erc0
+    let resid: f64 = (e_chem - e_term) - (e_diss + erc)
+    tk_value("energy: chemical minus terminal [J]", e_chem - e_term)
+    tk_value("energy: dissipated plus RC storage [J]", e_diss + erc)
+    tk_value("energy residual [J]", resid)
+    tk_check("energy residual under 0.5 percent of the dissipation", fabs(resid) < 0.005 * e_diss)
+}
+
+function test_heat() -> void {
+    let mut p: CellParams = cell_params_nmc50()
+    let mut s: CellState = cell_state(0.9, 298.15)
+    let mut last: CellOut = CellOut { v: 0.0, u: 0.0, qIrr: 0.0, qRev: 0.0, p1: 0.0, p2: 0.0 }
+    for k in 0 to 1200 {
+        last = cell_step(&p, &s, 10.0, 5.0, 1.0, 1.0)
+    }
+    let bern: f64 = 10.0 * (last.u - last.v)
+    tk_value("irreversible heat from the circuit [W]", last.qIrr)
+    tk_value("I (U - V) [W]", bern)
+    tk_near("irreversible heat equals I (U - V) at steady branches", last.qIrr, bern, 0.01 * bern)
+    let mut s2: CellState = cell_state(0.5, 298.15)
+    let o2: CellOut = cell_step(&p, &s2, 50.0, 0.01, 1.0, 1.0)
+    tk_near("entropic heat at SOC 0.5: -I T dU/dT", o2.qRev, -50.0 * 298.15 * (-1.0e-4), 0.01)
+    let o3: CellOut = cell_step(&p, &s2, -50.0, 0.01, 1.0, 1.0)
+    tk_check("entropic heat changes sign with the current", o3.qRev < 0.0 and o2.qRev > 0.0)
+}
+
+function test_arrhenius() -> void {
+    let mut p: CellParams = cell_params_nmc50()
+    let ratio: f64 = cell_r0(&p, 0.5, 263.15) / cell_r0(&p, 0.5, 298.15)
+    let hand: f64 = exp(17000.0 / 8.314462618 * (1.0 / 263.15 - 1.0 / 298.15))
+    tk_value("R0 ratio at -10 C over 25 C", ratio)
+    tk_near("Arrhenius ratio by hand", ratio, hand, 1.0e-9)
+    tk_check("hand value is about 2.49", fabs(hand - 2.49) < 0.01)
+    tk_check("OCV rises with SOC", cell_ocv(&p, 0.9, 298.15) > cell_ocv(&p, 0.5, 298.15) and cell_ocv(&p, 0.5, 298.15) > cell_ocv(&p, 0.1, 298.15))
+    tk_near("OCV slope by finite difference", cell_docv_dsoc(&p, 0.45, 298.15), (cell_ocv(&p, 0.46, 298.15) - cell_ocv(&p, 0.44, 298.15)) / 0.02, 1.0e-6)
+}
+
+function test_hysteresis() -> void {
+    let mut p: CellParams = cell_params_nmc50()
+    p.hystM = 0.01
+    let mut s: CellState = cell_state(0.9, 298.15)
+    for k in 0 to 200 {
+        cell_step(&p, &s, 50.0, 10.0, 1.0, 1.0)
+    }
+    let h_dis: f64 = s.h
+    for k in 0 to 200 {
+        cell_step(&p, &s, -50.0, 10.0, 1.0, 1.0)
+    }
+    let h_chg: f64 = s.h
+    tk_value("hysteresis state after discharge [V]", h_dis)
+    tk_value("hysteresis state after charge [V]", h_chg)
+    tk_check("hysteresis approaches -M after discharge", h_dis < -0.0095 and h_dis > -0.0101)
+    tk_check("hysteresis approaches +M after charge", h_chg > 0.0095 and h_chg < 0.0101)
+}
+
+function main() -> i32 {
+    test_pulse()
+    test_energy()
+    test_heat()
+    test_arrhenius()
+    test_hysteresis()
+    return tk_finish()
+}

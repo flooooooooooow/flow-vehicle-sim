@@ -1,0 +1,37 @@
+# @module vehicle.brakes
+# Disc brakes: pedal to torque with front/rear bias and thermal fade.
+# Heat goes into a herbie.thermal lumped state per disc (see vehicle.vehicle).
+
+import vehicle.vmath { clampd }
+
+export struct BrakeParams {
+    maxTorqueFront: f64,
+    maxTorqueRear: f64,
+    fadeStartTemperature: f64,
+    fadeRange: f64,
+    minimumFade: f64,
+    absSlip: f64
+}
+
+export function brakeFade(p: BrakeParams, temperature: f64) -> f64 {
+    let t: f64 = clampd((temperature - p.fadeStartTemperature) / p.fadeRange, 0.0, 1.0)
+    return 1.0 - (1.0 - p.minimumFade) * t
+}
+
+# Torque magnitude for one disc, pedal in [0, 1].
+export function brakeTorque(p: BrakeParams, pedal: f64, front: bool, temperature: f64) -> f64 {
+    let mut base: f64 = p.maxTorqueRear
+    if front {
+        base = p.maxTorqueFront
+    }
+    return clampd(pedal, 0.0, 1.0) * base * brakeFade(p, temperature)
+}
+
+# Anti-lock scaling in [0, 1]: release the brake as the wheel slip ratio goes below -absSlip.
+# Inactive below 2 m/s so the car can stop.
+export function brakeAbsScale(p: BrakeParams, slipRatio: f64, speed: f64) -> f64 {
+    if speed < 2.0 {
+        return 1.0
+    }
+    return clampd(1.0 - (-slipRatio - p.absSlip) / 0.1, 0.0, 1.0)
+}

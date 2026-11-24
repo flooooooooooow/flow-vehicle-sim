@@ -1,0 +1,46 @@
+import vehicle.vmath { Vec3d, Quatd, Mat3d, vec, vsub, vlen, qaxis, qrotate, qintegrate, qmul, mfromq, mmul, mtranspose, minverse, mdiag, mvec, absd }
+
+function near(a: f64, b: f64, eps: f64) -> bool {
+    return absd(a - b) <= eps
+}
+
+function main() -> i32 {
+    # 90 degrees about +Y takes +X to -Z (right-handed).
+    let q: Quatd = qaxis(vec(0.0, 1.0, 0.0), 1.5707963267948966)
+    let r: Vec3d = qrotate(q, vec(1.0, 0.0, 0.0))
+    if not near(r.x, 0.0, 1.0e-12) or not near(r.z, -1.0, 1.0e-12) {
+        println("FAIL quaternion rotate")
+        return 1
+    }
+    # Integrating a constant angular velocity for one second gives that rotation.
+    let mut qi: Quatd = Quatd { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+    for i in 0 to 1000 {
+        qi = qintegrate(qi, vec(0.0, 1.5707963267948966, 0.0), 0.001)
+    }
+    let ri: Vec3d = qrotate(qi, vec(1.0, 0.0, 0.0))
+    if vlen(vsub(ri, r)) > 1.0e-9 {
+        println("FAIL quaternion integrate")
+        return 2
+    }
+    # Matrix from quaternion matches quaternion rotation and is orthonormal.
+    let q2: Quatd = qmul(qaxis(vec(1.0, 2.0, 3.0), 0.7), qaxis(vec(0.0, 0.0, 1.0), -0.3))
+    let m: Mat3d = mfromq(q2)
+    let v: Vec3d = vec(0.3, -1.2, 2.2)
+    if vlen(vsub(mvec(m, v), qrotate(q2, v))) > 1.0e-12 {
+        println("FAIL matrix from quaternion")
+        return 3
+    }
+    let id: Mat3d = mmul(m, mtranspose(m))
+    if not near(id.a, 1.0, 1.0e-12) or not near(id.b, 0.0, 1.0e-12) or not near(id.i, 1.0, 1.0e-12) {
+        println("FAIL rotation matrix orthonormal")
+        return 4
+    }
+    let inv: Mat3d = minverse(Mat3d { a: 2.0, b: 0.5, c: 0.1, d: 0.5, e: 3.0, f: 0.2, g: 0.1, h: 0.2, i: 4.0 })
+    let prod: Mat3d = mmul(inv, Mat3d { a: 2.0, b: 0.5, c: 0.1, d: 0.5, e: 3.0, f: 0.2, g: 0.1, h: 0.2, i: 4.0 })
+    if not near(prod.a, 1.0, 1.0e-12) or not near(prod.f, 0.0, 1.0e-12) or not near(prod.e, 1.0, 1.0e-12) {
+        println("FAIL matrix inverse")
+        return 5
+    }
+    println("PASS vmath")
+    return 0
+}

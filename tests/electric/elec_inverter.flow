@@ -1,0 +1,114 @@
+# Inverter loss models.
+#   1  conduction loss closed forms against numerical integration of d(theta) and i(theta) (motoring and regen)
+#   2  switching loss closed form against the mean of |i|
+#   3  switching resolved model with dead time zero against the average model
+#   4  dead time: fundamental voltage error against 4 vdc td fsw / pi, mean error zero, extra diode conduction
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import electric.inverter { InvParams, InvLoss, InvRes, inv_params_default, inv_avg_loss, inv_resolved, inv_loss_dq }
+
+extern {
+    function fabs(x: f64) -> f64
+}
+
+# Mean over one fundamental period of the conduction loss of the bridge, from the waveforms.
+# Upper device of a leg: IGBT carries i > 0 for the fraction d, the diode carries i < 0 for d.
+# Lower device: IGBT carries -i > 0... for 1 - d, diode for i > 0 for 1 - d. Six IGBTs and six diodes in the bridge, identical legs.
+function numeric_conduction(p: ptr<InvParams>, ihat: f64, m: f64, phi: f64) -> f64 {
+    let n: i32 = 200000
+    let pi: f64 = 3.141592653589793
+    let mut sum_igbt: f64 = 0.0
+    let mut sum_diode: f64 = 0.0
+    for k in 0 to n {
+        let th: f64 = 2.0 * pi * ((k as f64) + 0.5) / (n as f64)
+        let d: f64 = 0.5 * (1.0 + m * sin(th))
+        let i: f64 = ihat * sin(th - phi)
+        if i > 0.0 {
+            sum_igbt = sum_igbt + d * (p.vce0 * i + p.rce * i * i)
+            sum_diode = sum_diode + (1.0 - d) * (p.vf0 * i + p.rd * i * i)
+        } else {
+            sum_diode = sum_diode + d * (p.vf0 * (-i) + p.rd * i * i)
+            sum_igbt = sum_igbt + (1.0 - d) * (p.vce0 * (-i) + p.rce * i * i)
+        }
+    }
+    # sum over the upper and lower device of one leg equals the sum over time of the above, times 3 legs
+    return 3.0 * (sum_igbt + sum_diode) / (n as f64)
+}
+
+function test_conduction() -> void {
+    let mut p: InvParams = inv_params_default()
+    let ihats: array<f64, 3> = [100.0, 250.0, 380.0]
+    let ms: array<f64, 3> = [0.4, 0.8, 1.1]
+    let phis: array<f64, 4> = [0.0, 0.6, 2.6, 3.14159265358979]
+    let mut worst: f64 = 0.0
+    for a in 0 to 3 {
+        for b in 0 to 3 {
+            for c in 0 to 4 {
+                let closed: InvLoss = inv_avg_loss(&p, ihats[a], 350.0, ms[b], cos(phis[c]))
+                let num: f64 = numeric_conduction(&p, ihats[a], ms[b], phis[c])
+                let rel: f64 = fabs(closed.cond - num) / num
+                if rel > worst {
+                    worst = rel
+                }
+            }
+        }
+    }
+    tk_value("worst relative difference closed form against numerical integration, 36 cases", worst)
+    tk_check("conduction loss closed forms agree with the waveform integral to 1e-4", worst < 1.0e-4)
+    let c1: InvLoss = inv_avg_loss(&p, 300.0, 350.0, 0.8, 0.9)
+    tk_value("conduction loss at 300 A, m 0.8, cos 0.9 [W]", c1.cond)
+    tk_value("switching loss at 300 A, 350 V [W]", c1.sw)
+}
+
+function test_switching() -> void {
+    let mut p: InvParams = inv_params_default()
+    let ihat: f64 = 300.0
+    let l: InvLoss = inv_avg_loss(&p, ihat, 350.0, 0.8, 0.9)
+    # numerical mean of |i| over one cycle
+    let n: i32 = 100000
+    let mut s: f64 = 0.0
+    for k in 0 to n {
+        let th: f64 = 6.283185307179586 * ((k as f64) + 0.5) / (n as f64)
+        s = s + fabs(ihat * sin(th))
+    }
+    let mean_abs: f64 = s / (n as f64)
+    let sw_num: f64 = 3.0 * p.fsw * (p.eSwIgbt + p.eRr) * mean_abs / p.iRef * (350.0 / p.vRef)
+    tk_near("mean |i| over a cycle is 2 Ihat / pi", mean_abs, 2.0 * ihat / 3.141592653589793, 1.0e-6)
+    tk_near("switching loss against the mean of |i|", l.sw, sw_num, 1.0e-6 * sw_num)
+}
+
+function test_resolved() -> void {
+    let mut p: InvParams = inv_params_default()
+    let mut p0: InvParams = inv_params_default()
+    p0.tDead = 0.0
+    # 50 Hz, 200 carrier periods per cycle, 5 cycles
+    let r0: InvRes = inv_resolved(&p0, 300.0, 0.5, 0.8, 350.0, 50.0, 5)
+    let a0: InvLoss = inv_avg_loss(&p0, 300.0, 350.0, 0.8, cos(0.5))
+    tk_value("resolved conduction, no dead time [W]", r0.cond)
+    tk_value("average model conduction [W]", a0.cond)
+    tk_value("resolved switching, no dead time [W]", r0.sw)
+    tk_value("average model switching [W]", a0.sw)
+    tk_near("resolved against average conduction loss, no dead time", r0.cond, a0.cond, 0.01 * a0.cond)
+    tk_near("resolved against average switching loss, no dead time", r0.sw, a0.sw, 0.01 * a0.sw)
+    let r1: InvRes = inv_resolved(&p, 300.0, 0.5, 0.8, 350.0, 50.0, 5)
+    let analytic: f64 = 4.0 * 350.0 * p.tDead * p.fsw / 3.141592653589793
+    tk_value("fundamental dead time voltage error from the simulation [V]", r1.dvFund)
+    tk_value("closed form -4 vdc td fsw / pi [V]", -analytic)
+    tk_near("dead time voltage error against the closed form", r1.dvFund, -analytic, 0.02 * analytic)
+    tk_near("mean dead time error is zero over a cycle", r1.dvMean, 0.0, 0.05)
+    # Dead time moves a fraction tau = td fsw of every period from the IGBT to the diode. The conduction change is
+    # 3 tau ((Vf0 - Vce0) mean|i| + (rd - rce) Ihat^2 / 2). With these devices the diode is cheaper at high current,
+    # so the loss falls slightly.
+    let tau: f64 = p.tDead * p.fsw
+    let delta_cf: f64 = 3.0 * tau * ((p.vf0 - p.vce0) * 2.0 * 300.0 / 3.141592653589793 + (p.rd - p.rce) * 300.0 * 300.0 / 2.0)
+    tk_value("conduction change from dead time [W]", r1.cond - r0.cond)
+    tk_value("closed form 3 tau ((Vf0 - Vce0) mean|i| + (rd - rce) Ihat^2 / 2) [W]", delta_cf)
+    tk_near("conduction change from dead time against the closed form", r1.cond - r0.cond, delta_cf, 0.02)
+    tk_near("switching loss unchanged by dead time", r1.sw, r0.sw, 1.0e-6 * r0.sw)
+}
+
+function main() -> i32 {
+    test_conduction()
+    test_switching()
+    test_resolved()
+    return tk_finish()
+}

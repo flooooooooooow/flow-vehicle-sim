@@ -1,0 +1,211 @@
+# @module vehicle.vmath
+# Small f64 vector, quaternion and 3x3 matrix helpers for the vehicle model.
+# Types and helpers carry a d suffix (Vec3d, absd, mind) because Flow compiles every
+# module into one C namespace and the physics engine defines Vec3, Quat, Mat3, minf, maxf.
+# World frame: right-handed, +Y up. Quaternions are (w, x, y, z), unit length.
+
+export struct Vec3d {
+    x: f64,
+    y: f64,
+    z: f64
+}
+
+export struct Quatd {
+    w: f64,
+    x: f64,
+    y: f64,
+    z: f64
+}
+
+export struct Mat3d {
+    a: f64, b: f64, c: f64,
+    d: f64, e: f64, f: f64,
+    g: f64, h: f64, i: f64
+}
+
+export function vec(x: f64, y: f64, z: f64) -> Vec3d {
+    return Vec3d { x: x, y: y, z: z }
+}
+
+export function vzero() -> Vec3d {
+    return Vec3d { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+export function vadd(a: Vec3d, b: Vec3d) -> Vec3d {
+    return Vec3d { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+export function vsub(a: Vec3d, b: Vec3d) -> Vec3d {
+    return Vec3d { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+export function vscale(a: Vec3d, k: f64) -> Vec3d {
+    return Vec3d { x: a.x * k, y: a.y * k, z: a.z * k }
+}
+
+export function vdot(a: Vec3d, b: Vec3d) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+export function vcross(a: Vec3d, b: Vec3d) -> Vec3d {
+    return Vec3d {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+export function vlen(a: Vec3d) -> f64 {
+    return sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+}
+
+export function vnorm(a: Vec3d) -> Vec3d {
+    let n: f64 = vlen(a)
+    if n < 1.0e-12 {
+        return Vec3d { x: 0.0, y: 0.0, z: 0.0 }
+    }
+    return Vec3d { x: a.x / n, y: a.y / n, z: a.z / n }
+}
+
+export function clampd(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+export function absd(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+export function signd(x: f64) -> f64 {
+    if x < 0.0 {
+        return -1.0
+    }
+    return 1.0
+}
+
+export function mind(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+export function maxd(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+export function qident() -> Quatd {
+    return Quatd { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+}
+
+export function qmul(a: Quatd, b: Quatd) -> Quatd {
+    return Quatd {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+    }
+}
+
+export function qnorm(q: Quatd) -> Quatd {
+    let n: f64 = sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z)
+    return Quatd { w: q.w / n, x: q.x / n, y: q.y / n, z: q.z / n }
+}
+
+# Rotation of angle |w| dt about w (world axis), applied on the left.
+export function qintegrate(q: Quatd, w: Vec3d, dt: f64) -> Quatd {
+    let mag: f64 = vlen(w)
+    let half: f64 = 0.5 * mag * dt
+    if mag < 1.0e-12 {
+        return q
+    }
+    let sn: f64 = sin(half) / mag
+    let dq: Quatd = Quatd { w: cos(half), x: w.x * sn, y: w.y * sn, z: w.z * sn }
+    return qnorm(qmul(dq, q))
+}
+
+export function qaxis(axis: Vec3d, angle: f64) -> Quatd {
+    let n: Vec3d = vnorm(axis)
+    let s: f64 = sin(0.5 * angle)
+    return Quatd { w: cos(0.5 * angle), x: n.x * s, y: n.y * s, z: n.z * s }
+}
+
+export function qrotate(q: Quatd, v: Vec3d) -> Vec3d {
+    let u: Vec3d = Vec3d { x: q.x, y: q.y, z: q.z }
+    let t: Vec3d = vscale(vcross(u, v), 2.0)
+    return vadd(vadd(v, vscale(t, q.w)), vcross(u, t))
+}
+
+export function qconj(q: Quatd) -> Quatd {
+    return Quatd { w: q.w, x: -q.x, y: -q.y, z: -q.z }
+}
+
+export function mzero() -> Mat3d {
+    return Mat3d { a: 0.0, b: 0.0, c: 0.0, d: 0.0, e: 0.0, f: 0.0, g: 0.0, h: 0.0, i: 0.0 }
+}
+
+export function mdiag(x: f64, y: f64, z: f64) -> Mat3d {
+    return Mat3d { a: x, b: 0.0, c: 0.0, d: 0.0, e: y, f: 0.0, g: 0.0, h: 0.0, i: z }
+}
+
+export function mfromq(q: Quatd) -> Mat3d {
+    let xx: f64 = q.x * q.x
+    let yy: f64 = q.y * q.y
+    let zz: f64 = q.z * q.z
+    let xy: f64 = q.x * q.y
+    let xz: f64 = q.x * q.z
+    let yz: f64 = q.y * q.z
+    let wx: f64 = q.w * q.x
+    let wy: f64 = q.w * q.y
+    let wz: f64 = q.w * q.z
+    return Mat3d {
+        a: 1.0 - 2.0 * (yy + zz), b: 2.0 * (xy - wz), c: 2.0 * (xz + wy),
+        d: 2.0 * (xy + wz), e: 1.0 - 2.0 * (xx + zz), f: 2.0 * (yz - wx),
+        g: 2.0 * (xz - wy), h: 2.0 * (yz + wx), i: 1.0 - 2.0 * (xx + yy)
+    }
+}
+
+export function mtranspose(m: Mat3d) -> Mat3d {
+    return Mat3d { a: m.a, b: m.d, c: m.g, d: m.b, e: m.e, f: m.h, g: m.c, h: m.f, i: m.i }
+}
+
+export function mmul(m: Mat3d, n: Mat3d) -> Mat3d {
+    return Mat3d {
+        a: m.a * n.a + m.b * n.d + m.c * n.g, b: m.a * n.b + m.b * n.e + m.c * n.h, c: m.a * n.c + m.b * n.f + m.c * n.i,
+        d: m.d * n.a + m.e * n.d + m.f * n.g, e: m.d * n.b + m.e * n.e + m.f * n.h, f: m.d * n.c + m.e * n.f + m.f * n.i,
+        g: m.g * n.a + m.h * n.d + m.i * n.g, h: m.g * n.b + m.h * n.e + m.i * n.h, i: m.g * n.c + m.h * n.f + m.i * n.i
+    }
+}
+
+export function mvec(m: Mat3d, v: Vec3d) -> Vec3d {
+    return Vec3d {
+        x: m.a * v.x + m.b * v.y + m.c * v.z,
+        y: m.d * v.x + m.e * v.y + m.f * v.z,
+        z: m.g * v.x + m.h * v.y + m.i * v.z
+    }
+}
+
+export function mdet(m: Mat3d) -> f64 {
+    return m.a * (m.e * m.i - m.f * m.h) - m.b * (m.d * m.i - m.f * m.g) + m.c * (m.d * m.h - m.e * m.g)
+}
+
+export function minverse(m: Mat3d) -> Mat3d {
+    let det: f64 = mdet(m)
+    let k: f64 = 1.0 / det
+    return Mat3d {
+        a: (m.e * m.i - m.f * m.h) * k, b: (m.c * m.h - m.b * m.i) * k, c: (m.b * m.f - m.c * m.e) * k,
+        d: (m.f * m.g - m.d * m.i) * k, e: (m.a * m.i - m.c * m.g) * k, f: (m.c * m.d - m.a * m.f) * k,
+        g: (m.d * m.h - m.e * m.g) * k, h: (m.b * m.g - m.a * m.h) * k, i: (m.a * m.e - m.b * m.d) * k
+    }
+}

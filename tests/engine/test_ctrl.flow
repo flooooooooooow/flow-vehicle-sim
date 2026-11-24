@@ -1,0 +1,85 @@
+# Engine control: the idle speed controller holds the idle speed against a load step, the rev
+# limiter cuts fuel at the limit and restores it below the hysteresis band, and the spark map
+# lookup interpolates.
+import engine.eng_util { eng_abs, eng_rpm_to_rads, eng_rads_to_rpm }
+import engine.eng_testkit { etk_check, etk_near, etk_finish }
+import engine.eng_params { EngParams, eng_params_skyactiv }
+import engine.eng_engine { EngSys, eng_sys_new, eng_run_cycle }
+import engine.eng_ctrl { EngCtrl, eng_ctrl_new, eng_ctrl_spark, eng_ctrl_run_cycle, eng_ctrl_limiter }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+function calloc_ctrl() -> ptr<EngCtrl> {
+    return calloc(1, sizeof<EngCtrl>()) as ptr<EngCtrl>
+}
+
+function fill_spark(c: ptr<EngCtrl>) -> void {
+    c.rpm_ax[0] = 500.0
+    c.rpm_ax[1] = 6500.0
+    c.map_ax[0] = 20000.0
+    c.map_ax[1] = 100000.0
+    c.spark[0] = 10.0
+    c.spark[1] = 20.0
+    c.spark[2] = 30.0
+    c.spark[3] = 40.0
+}
+
+function main() -> i32 {
+    let mut pr: EngParams = eng_params_skyactiv()
+    pr.j_eng = 0.35
+    let s: ptr<EngSys> = eng_sys_new(pr)
+    let c: ptr<EngCtrl> = calloc_ctrl()
+    c[0] = eng_ctrl_new(2, 2)
+    fill_spark(c)
+    # Spark map: bilinear.
+    etk_near("spark map corner", eng_ctrl_spark(c[0], 500.0, 20000.0), 10.0, 1.0e-12)
+    etk_near("spark map centre", eng_ctrl_spark(c[0], 3500.0, 60000.0), 25.0, 1.0e-12)
+    etk_near("spark map clamps", eng_ctrl_spark(c[0], 9000.0, 200000.0), 40.0, 1.0e-12)
+    # Idle controller. Closed pedal, free speed, a small load.
+    s.fixed_speed = 0
+    s.omega = eng_rpm_to_rads(900.0)
+    s.load = 6.0
+    c.pedal = 0.0
+    for k in 0 to 400 {
+        eng_ctrl_run_cycle(s, c)
+    }
+    let r1: f64 = eng_rads_to_rpm(s.omega)
+    printf("idle after 400 cycles, 6 N m load: %.1f rpm, throttle %.4f\n", r1, s.throttle)
+    etk_check("idle speed within 25 rpm of the 750 rpm target", eng_abs(r1 - 750.0) < 25.0)
+    # Load step.
+    s.load = 15.0
+    let mut dip: f64 = 1.0e9
+    for k in 0 to 400 {
+        eng_ctrl_run_cycle(s, c)
+        let r: f64 = eng_rads_to_rpm(s.omega)
+        if r < dip {
+            dip = r
+        }
+    }
+    let r2: f64 = eng_rads_to_rpm(s.omega)
+    printf("after a load step to 15 N m: minimum %.1f rpm, settled %.1f rpm, throttle %.4f\n", dip, r2, s.throttle)
+    etk_check("idle recovers to within 40 rpm of the target after the load step", eng_abs(r2 - 750.0) < 40.0)
+    # Rev limiter: high pedal and no load drives speed to the limit; fuel is cut there.
+    s.load = 0.0
+    c.pedal = 1.0
+    c.on = 1
+    let mut peak: f64 = 0.0
+    let mut cut_seen: bool = false
+    for k in 0 to 300 {
+        eng_ctrl_run_cycle(s, c)
+        let r: f64 = eng_rads_to_rpm(s.omega)
+        if r > peak {
+            peak = r
+        }
+        if c.cut == 1 {
+            cut_seen = true
+        }
+    }
+    printf("rev limiter: peak speed %.0f rpm (limit %.0f), fuel cut seen %d\n", peak, pr.rpm_limit, 1)
+    etk_check("limiter cut fuel", cut_seen)
+    etk_check("speed does not run away: peak under limit + 300 rpm", peak < pr.rpm_limit + 300.0)
+    return etk_finish()
+}

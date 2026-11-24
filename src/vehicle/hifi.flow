@@ -1,0 +1,783 @@
+# @module vehicle.hifi
+# High-fidelity vehicle: a 6-DOF sprung body, four unsprung masses that each move on a 3D suspension
+# linkage (vehicle.kinematics), a Pacejka MF 6.2 tire with transient slip, heat and pressure
+# (vehicle.tiremodel), a compliant drivetrain (vehicle.drivetrain), rack and pinion steering with
+# column compliance (vehicle.steersys), ride-height dependent aerodynamic maps (vehicle.aeromap)
+# and a road with grade, bank and a stochastic profile (vehicle.roadsurface).
+#
+# Multibody formulation. Generalised speeds u = (v_c, w, qd_1..qd_4): chassis centre of mass
+# velocity (world), chassis angular velocity (world) and the four wheel travels. Each unsprung
+# mass m_u is a point mass at its wheel centre p_i = x_c + R r_i(q_i), where r_i(q) is the wheel
+# centre in the chassis frame from the linkage solve. Its velocity is
+#   v_i = v_c + w x d_i + R J_i qd_i,   d_i = R r_i,  J_i = d r_i / d q_i
+# so v_i = A_i u with A_i = [E, -[d_i]x, 0 .. R J_i .. 0]. The kinetic energy is T = 1/2 u^T M u with
+#   M = blockdiag(m_s E, R I R^T, 0) + sum_i m_u A_i^T A_i.
+# Lagrange's equations give  M du/dt = Q - sum_i m_u A_i^T c_i - (0, w x I_w w, 0), where
+#   c_i = w x (w x d_i) + 2 w x (R J_i qd_i) + R C_i qd_i^2,   C_i = d J_i / d q.
+# Spring, damper, anti-roll bar and stops are internal forces and enter only Q_q (the generalised force
+# along the travel). Gravity, tire forces and moments, and aerodynamic loads enter all rows through
+# the virtual work of their point of application. This is the formulation of Lagrange (Goldstein,
+# Classical Mechanics, ch. 1 and 5; Shabana, Dynamics of Multibody Systems, ch. 3).
+#
+# Neglected: the inertia of the wheel carrier about its own centre, the rate of change of the wheel
+# centre position with rack travel (steering induced hub motion), the gyroscopic coupling and the
+# reaction torque of the wheel spin inertia on the chassis (order I_w dw/dt against the chassis pitch
+# moment, about 1 to 2 percent in hard acceleration), and the mass of the linkage arms.
+#
+# Frames. World +Y up. Body +X forward, +Y up, +Z right. Corners 0 FL, 1 FR, 2 RL, 3 RR.
+# Tire frame at each wheel: x along the wheel plane in the ground plane, y to the left in the
+# ground plane, z along the ground normal (ISO 8855), as in vehicle.tiremodel.
+#
+# Step. Semi-implicit Euler on the generalised speeds, positions and orientation updated with
+# the new speeds, as in vehicle.vehicle. The wheel spin equation is solved implicitly, linearised
+# with the measured slope of the tire force against spin.
+#
+# Names carry an hv prefix.
+
+import herbie.thermal { ThermalParameters, ThermalState, thermalStep }
+import vehicle.vmath { Vec3d, Quatd, Mat3d, vec, vzero, vadd, vsub, vscale, vdot, vcross, vlen, vnorm, qident, qaxis, qmul, qrotate, qintegrate, mfromq, mmul, mtranspose, mvec, minverse, clampd, absd, maxd, mind }
+import vehicle.numeric { nmAlloc, nmSolve }
+import vehicle.kinematics { KinSpec, KinPose, KinJac, kinPoseDesign, kinSolve, kinSpindle, kinJacobian, kinCurvature, kinSpringLength, kinArbPoint, kinSteerAngle, kinCamber, kinToe, kinUpperBall, kinLowerBall }
+import vehicle.suspunit { SuspUnit, susForce, susSpringForce, susDamperForce, susStopForce }
+import vehicle.tiremodel { TmParams, TmState, TmInput, TmStepOut, tmInit, tmStep, tmVertical, tmVerticalEnergy, tmEnergy }
+import vehicle.mf62 { MfForces, mfSteady, mfScaleMu }
+import vehicle.steersys { SteerSys, SteerState, stsStep, stsRack }
+import vehicle.aeromap { AeroMap, AeroLoad, amLoad }
+import vehicle.roadsurface { RoadSurface, rsfHeight, rsfGradient, rsfNormal }
+import vehicle.brakesys { BksParams, BksState, BksIn, BksOut, bksStep }
+import vehicle.drivetrain { DtrParams, DtrState, DtrInput, DtrOut, dtrStep, dtrStepWithTorque, dtrStoredEnergy, dtrElasticEnergy }
+import vehicle.torquemap { TqOut }
+import friction.fric_model { FricParams, FricState, FricInput, FricOut, fric_wheel }
+
+export struct HvParams {
+    sprungMass: f64,
+    inertia: Mat3d,
+    inertiaInverse: Mat3d,
+    k0: KinSpec, k1: KinSpec, k2: KinSpec, k3: KinSpec,
+    unitFront: SuspUnit,
+    unitRear: SuspUnit,
+    unsprungMass: f64,
+    wheelInertia: f64,
+    arbY0: ptr<f64>,
+    arbRatio: ptr<f64>,
+    tire: TmParams,
+    coldPressure: f64,
+    aero: AeroMap,
+    steer: SteerSys,
+    steerGain: f64,
+    drive: DtrParams,
+    brakes: BksParams,
+    wheelbase: f64,
+    underbodyY: f64,
+    work: ptr<f64>,
+    gravity: f64
+}
+
+export struct HvCorner {
+    travel: f64,
+    rate: f64,
+    spin: f64,
+    spinAngle: f64,
+    pose: KinPose,
+    tire: TmState,
+    brake: ThermalState,
+    rho: f64,
+    brakePower: f64
+}
+
+export struct HvState {
+    time: f64,
+    position: Vec3d,
+    orientation: Quatd,
+    velocity: Vec3d,
+    angularVelocity: Vec3d,
+    acceleration: Vec3d,
+    steer: SteerState,
+    c0: HvCorner, c1: HvCorner, c2: HvCorner, c3: HvCorner,
+    drive: DtrState,
+    brakes: BksState
+}
+
+export struct HvInput {
+    steerWheel: f64,
+    steerWheelRate: f64,
+    throttle: f64,
+    brake: f64,
+    clutch: f64,
+    gearRequest: i32,
+    regen: f64,
+    torqueCut: f64,
+    ambient: f64,
+    roadTemperature: f64,
+    absOn: i32,
+    tcsOn: i32,
+    escOn: i32,
+    handbrake: f64
+}
+
+export struct HvWheel {
+    kappa: f64,
+    alpha: f64,
+    gamma: f64,
+    fz: f64,
+    fx: f64,
+    fy: f64,
+    mz: f64,
+    mx: f64,
+    travel: f64,
+    travelRate: f64,
+    springForce: f64,
+    damperForce: f64,
+    stopForce: f64,
+    arbForce: f64,
+    surface: f64,
+    carcass: f64,
+    pressure: f64,
+    brakeTorque: f64,
+    brakeTemperature: f64,
+    spin: f64,
+    steerAngle: f64,
+    camber: f64,
+    toe: f64,
+    slipPower: f64,
+    rollingPower: f64,
+    brakePower: f64,
+    damperPower: f64,
+    muScale: f64,
+    muX: f64,
+    muY: f64,
+    rho: f64,
+    kinResidual: f64,
+    kinIterations: i32
+}
+
+export struct HvDiag {
+    w0: HvWheel, w1: HvWheel, w2: HvWheel, w3: HvWheel,
+    drive: DtrOut,
+    brake: BksOut,
+    aero: AeroLoad,
+    rackLoad: f64,
+    dragPower: f64,
+    hF: f64,
+    hR: f64,
+    valid: bool
+}
+
+export struct HvResult {
+    state: HvState,
+    diag: HvDiag
+}
+
+# ---- Helpers ---------------------------------------------------------------------------
+
+export function hvGetCorner(s: HvState, i: i32) -> HvCorner {
+    if i == 0 {
+        return s.c0
+    }
+    if i == 1 {
+        return s.c1
+    }
+    if i == 2 {
+        return s.c2
+    }
+    return s.c3
+}
+
+export function hvGetWheel(d: HvDiag, i: i32) -> HvWheel {
+    if i == 0 {
+        return d.w0
+    }
+    if i == 1 {
+        return d.w1
+    }
+    if i == 2 {
+        return d.w2
+    }
+    return d.w3
+}
+
+export function hvKin(p: HvParams, i: i32) -> KinSpec {
+    if i == 0 {
+        return p.k0
+    }
+    if i == 1 {
+        return p.k1
+    }
+    if i == 2 {
+        return p.k2
+    }
+    return p.k3
+}
+
+export function hvUnit(p: HvParams, i: i32) -> SuspUnit {
+    if i < 2 {
+        return p.unitFront
+    }
+    return p.unitRear
+}
+
+# Corner on the other side of the same axle.
+function hvMate(i: i32) -> i32 {
+    if i % 2 == 0 {
+        return i + 1
+    }
+    return i - 1
+}
+
+export function hvTotalMass(p: HvParams) -> f64 {
+    return p.sprungMass + 4.0 * p.unsprungMass
+}
+
+# ---- Kinematics of one corner ----------------------------------------------------------
+
+export struct HvKinState {
+    pose: KinPose,
+    jac: KinJac,
+    curv: Vec3d,
+    r: Vec3d,
+    d: Vec3d,
+    wcWorld: Vec3d,
+    vWc: Vec3d,
+    wJ: Vec3d,
+    omegaCarrier: Vec3d,
+    axisWorld: Vec3d,
+    springLength: f64,
+    arbZ: f64
+}
+
+export function hvKinState(p: HvParams, s: HvState, i: i32, rack: f64) -> HvKinState {
+    let c: HvCorner = hvGetCorner(s, i)
+    let spec: KinSpec = hvKin(p, i)
+    let pose: KinPose = kinSolve(spec, c.travel, rack, c.pose)
+    let jac: KinJac = kinJacobian(spec, pose)
+    # The curvature term only enters the unsprung acceleration multiplied by travelRate squared.
+    # On smooth road, solving two neighbouring suspension poses at every wheel and every step
+    # costs more than the omitted term contributes. Keep the exact finite difference for fast
+    # suspension motion, where its contribution can affect impact and wheel-hop response.
+    let curv: Vec3d = if absd(c.rate) > 0.35 { kinCurvature(spec, pose) } else { vzero() }
+    let rot: Mat3d = mfromq(s.orientation)
+    let d: Vec3d = mvec(rot, pose.wc)
+    let wJ: Vec3d = mvec(rot, jac.dwc)
+    let om: Vec3d = mvec(rot, jac.omega)
+    let vWc: Vec3d = vadd(vadd(s.velocity, vcross(s.angularVelocity, d)), vscale(wJ, c.rate))
+    let omC: Vec3d = vadd(s.angularVelocity, vscale(om, c.rate))
+    return HvKinState {
+        pose: pose, jac: jac, curv: curv, r: pose.wc, d: d, wcWorld: vadd(s.position, d), vWc: vWc, wJ: wJ,
+        omegaCarrier: omC, axisWorld: mvec(rot, kinSpindle(spec, pose)),
+        springLength: kinSpringLength(spec, pose), arbZ: kinArbPoint(spec, pose).y - p.arbY0[i]
+    }
+}
+
+# ---- Tire contact and forces -----------------------------------------------------------
+
+export struct HvContact {
+    ex: Vec3d,
+    yg: Vec3d,
+    n: Vec3d,
+    cp: Vec3d,
+    rho: f64,
+    rhoRate: f64,
+    gamma: f64,
+    vx: f64,
+    vy: f64,
+    deflection: f64
+}
+
+export function hvContact(p: HvParams, k: HvKinState, i: i32, road: RoadSurface) -> HvContact {
+    let spec: KinSpec = hvKin(p, i)
+    # Wheel plane normal pointing to the left of the car.
+    let yl: Vec3d = vscale(k.axisWorld, -spec.side)
+    let g: Vec3d = rsfGradient(road, k.wcWorld.x, k.wcWorld.z)
+    let n: Vec3d = rsfNormal(road, k.wcWorld.x, k.wcWorld.z)
+    let h: f64 = rsfHeight(road, k.wcWorld.x, k.wcWorld.z)
+    let ex: Vec3d = vnorm(vcross(yl, n))
+    let er: Vec3d = vcross(ex, yl)
+    let yg: Vec3d = vcross(n, ex)
+    let cosr: f64 = maxd(vdot(er, n), 0.3)
+    let height: f64 = vdot(vsub(k.wcWorld, vec(k.wcWorld.x, h, k.wcWorld.z)), n)
+    let rho: f64 = height / cosr
+    let cp: Vec3d = vsub(k.wcWorld, vscale(er, rho))
+    # Rate of the wheel-centre height above the road, along the normal.
+    let vRel: f64 = k.vWc.y - g.x * k.vWc.x - g.z * k.vWc.z
+    let nu: f64 = sqrt(1.0 + g.x * g.x + g.z * g.z)
+    let rhoRate: f64 = (vRel / nu) / cosr
+    let vcp: Vec3d = vadd(k.vWc, vcross(k.omegaCarrier, vsub(cp, k.wcWorld)))
+    return HvContact {
+        ex: ex, yg: yg, n: n, cp: cp, rho: rho, rhoRate: rhoRate,
+        gamma: asin(clampd(vdot(yl, n), -1.0, 1.0)),
+        vx: vdot(vcp, ex), vy: vdot(vcp, yg), deflection: p.tire.r0 - rho
+    }
+}
+
+
+# Optional tire force hook. When a hook is set (hvSetTireHook), hvTire takes the forces, the aligning and
+# overturning moments, the rolling moment and the slip power from fric_wheel (friction.fric_model) in
+# place of tmStep. tmStep still runs once per wheel for the slip ratio that the brake system reads, the
+# tire temperature, the pressure and the carcass state. The hook owns the four bristle states and keeps the
+# last output of each wheel so that a caller can read the slip power for sound and skid marks. With no
+# hook set the step is the one of vehicle.tiremodel. Wheel order: 0 FL, 1 FR, 2 RL, 3 RR.
+export struct HvTireHook {
+    p: FricParams,
+    st: ptr<FricState>,
+    out: ptr<FricOut>,
+    surface: ptr<i32>,
+    wetness: ptr<f64>
+}
+
+let mut hv_hook: ptr<HvTireHook> = null
+
+# The air the car drives through. The aerodynamic map is for still air of the standard density. The wind (world frame,
+# m/s) is subtracted from the car velocity before the map is read, and the aerodynamic forces and moment scale with
+# rho, the air density over the standard density (altitude, temperature, weather). The defaults, no wind and 1,
+# give the step of vehicle.tiremodel and the map as before.
+let mut hv_wind: Vec3d = Vec3d { x: 0.0, y: 0.0, z: 0.0 }
+let mut hv_rho: f64 = 1.0
+
+export function hvSetAir(wx: f64, wy: f64, wz: f64, rhoRatio: f64) -> void {
+    hv_wind = Vec3d { x: wx, y: wy, z: wz }
+    hv_rho = rhoRatio
+}
+
+export function hvSetTireHook(h: ptr<HvTireHook>) -> void {
+    hv_hook = h
+}
+
+struct HvTireEval {
+    out: TmStepOut,
+    fz: f64,
+    dFxdw: f64,
+    fy: f64,
+    mz: f64,
+    mx: f64,
+    alpha: f64,
+    muX: f64,
+    muY: f64
+}
+
+# Sign note. vehicle.tiremodel is fed the lateral contact speed with its sign reversed. The MF 6.2
+# coefficient set has a negative cornering stiffness (ISO 8855 axes, y to the left), which gives a
+# restoring force only for alpha = +atan(vy / |vx|). tmStep computes alpha = -atan(vy / |vx|), so
+# the adapter passes -vy. A positive-vy car then sees Fy < 0 (towards the right).
+# Mirroring. The tire coefficients describe one tire. The left tires of the car are the mirror image
+# (reflection in the plane of the wheel's own x-z plane): lateral speed, inclination, lateral force,
+# aligning moment and overturning moment change sign, so the ply-steer and conicity shifts of the
+# coefficient set cancel across the axle. This is the tire side convention of MF-Tyre.
+function hvTire(p: HvParams, c: HvCorner, ct: HvContact, i: i32, u: HvInput, speed: f64, dt: f64) -> HvTireEval {
+    let fz: f64 = tmVertical(p.tire, c.tire, ct.deflection, -ct.rhoRate)
+    let mir: f64 = if i % 2 == 0 { -1.0 } else { 1.0 }
+    let inp: TmInput = TmInput {
+        omega: c.spin, vx: ct.vx, vy: -mir * ct.vy, gamma: mir * ct.gamma, fz: fz,
+        ambient: u.ambient, roadTemperature: u.roadTemperature, windSpeed: speed
+    }
+    let out: TmStepOut = tmStep(p.tire, c.tire, inp, dt)
+    let dw: f64 = 0.5
+    if hv_hook != null {
+        return hvTireHooked(p, c, ct, i, u, speed, dt, fz, mir, out)
+    }
+    let inp2: TmInput = TmInput {
+        omega: c.spin + dw, vx: ct.vx, vy: -mir * ct.vy, gamma: mir * ct.gamma, fz: fz,
+        ambient: u.ambient, roadTemperature: u.roadTemperature, windSpeed: speed
+    }
+    let out2: TmStepOut = tmStep(p.tire, c.tire, inp2, dt)
+    let lam: f64 = out.muScale
+    let mu: MfForces = mfSteady(p.tire.mf, 0.0, 0.0, mir * ct.gamma, maxd(fz, 1.0), c.tire.pressure, maxd(absd(ct.vx), 1.0), mfScaleMu(p.tire.scale, lam, lam))
+    return HvTireEval { out: out, fz: fz, dFxdw: (out2.fx - out.fx) / dw,
+                        fy: mir * out.fy, mz: mir * out.mz, mx: mir * out.mx, alpha: mir * out.alpha,
+                        muX: mu.muX, muY: mu.muY }
+}
+
+
+# The tire step with the hook set. The forces come from fric_wheel and the slope of the longitudinal force
+# against wheel speed from a second call half a rad/s higher. The bristle state is stored once per step.
+function hvTireHooked(p: HvParams, c: HvCorner, ct: HvContact, i: i32, u: HvInput, speed: f64, dt: f64, fz: f64, mir: f64, tm: TmStepOut) -> HvTireEval {
+    let h: ptr<HvTireHook> = hv_hook
+    let dw: f64 = 0.5
+    let fi: FricInput = FricInput {
+        omega: c.spin, vx: ct.vx, vy: ct.vy, gamma: ct.gamma, fz: fz, mirror: mir, surface: h.surface[i], wetness: h.wetness[i],
+        waterDepth: -1.0, pressure: c.tire.pressure, ambient: u.ambient, roadTemperature: u.roadTemperature, windSpeed: speed, tSurface: -999.0
+    }
+    let fo: FricOut = fric_wheel(h.p, h.st[i], fi, dt)
+    let mut fj: FricInput = fi
+    fj.omega = c.spin + dw
+    let fo2: FricOut = fric_wheel(h.p, h.st[i], fj, dt)
+    h.st[i] = fo.state
+    h.out[i] = fo
+    let mut o: TmStepOut = tm
+    o.fx = fo.fx
+    o.fy = mir * fo.fy
+    o.mz = mir * fo.mz
+    o.mx = mir * fo.mx
+    o.rollingMoment = fo.rollingMoment
+    o.slipPower = fo.slipPower
+    o.radius = fo.radius
+    let lam: f64 = tm.muScale
+    let mu: MfForces = mfSteady(p.tire.mf, 0.0, 0.0, mir * ct.gamma, maxd(fz, 1.0), c.tire.pressure, maxd(absd(ct.vx), 1.0), mfScaleMu(p.tire.scale, lam, lam))
+    return HvTireEval { out: o, fz: fz, dFxdw: (fo2.fx - fo.fx) / dw,
+                        fy: fo.fy, mz: fo.mz, mx: fo.mx, alpha: mir * tm.alpha,
+                        muX: mu.muX, muY: mu.muY }
+}
+
+# ---- Pickers (corner structs are plain fields, one per wheel) ---------------------------
+
+function hvPickK(i: i32, a: HvKinState, b: HvKinState, c: HvKinState, d: HvKinState) -> HvKinState {
+    if i == 0 {
+        return a
+    }
+    if i == 1 {
+        return b
+    }
+    if i == 2 {
+        return c
+    }
+    return d
+}
+
+function hvPickCt(i: i32, a: HvContact, b: HvContact, c: HvContact, d: HvContact) -> HvContact {
+    if i == 0 {
+        return a
+    }
+    if i == 1 {
+        return b
+    }
+    if i == 2 {
+        return c
+    }
+    return d
+}
+
+function hvPickE(i: i32, a: HvTireEval, b: HvTireEval, c: HvTireEval, d: HvTireEval) -> HvTireEval {
+    if i == 0 {
+        return a
+    }
+    if i == 1 {
+        return b
+    }
+    if i == 2 {
+        return c
+    }
+    return d
+}
+
+# d x v as a 3x3 matrix entry: [d]x[a][b].
+function hvSkew(d: Vec3d, a: i32, b: i32) -> f64 {
+    if a == 0 {
+        if b == 1 {
+            return -d.z
+        }
+        if b == 2 {
+            return d.y
+        }
+        return 0.0
+    }
+    if a == 1 {
+        if b == 0 {
+            return d.z
+        }
+        if b == 2 {
+            return -d.x
+        }
+        return 0.0
+    }
+    if b == 0 {
+        return -d.y
+    }
+    if b == 1 {
+        return d.x
+    }
+    return 0.0
+}
+
+function hvComp(v: Vec3d, k: i32) -> f64 {
+    if k == 0 {
+        return v.x
+    }
+    if k == 1 {
+        return v.y
+    }
+    return v.z
+}
+
+# Height of the underbody reference above the road at body x position bx.
+export function hvRideHeight(p: HvParams, s: HvState, bx: f64, road: RoadSurface) -> f64 {
+    let rot: Mat3d = mfromq(s.orientation)
+    let pt: Vec3d = vadd(s.position, mvec(rot, vec(bx, p.underbodyY, 0.0)))
+    return pt.y - rsfHeight(road, pt.x, pt.z)
+}
+
+struct HvAccel {
+    a: Vec3d,
+    alpha: Vec3d,
+    qdd: Vec3d,
+    qdd3: f64
+}
+
+# Rear brake torque of the handbrake at full lever, N m per wheel. 1400 holds the rear wheels of the saloon, whose tires
+# have a rolling radius under 0.34 m. A tire of a larger radius needs more torque for the same hold: it scales with the
+# square of the radius over that of the saloon tire (the load on the rear axle and the arm both grow with the tire).
+function hvHandbrakeNm(p: HvParams) -> f64 {
+    let r: f64 = p.tire.r0
+    if r > 0.34 {
+        return 1400.0 * (r / 0.315) * (r / 0.315)
+    }
+    return 1400.0
+}
+
+# ---- The step ----------------------------------------------------------------------------
+
+export function hvStep(s: HvState, p: HvParams, u: HvInput, road: RoadSurface, dt: f64) -> HvResult {
+    let none: TqOut = TqOut { torque: 0.0, grossTorque: 0.0, frictionTorque: 0.0, inertia: 0.0, fuelRate: 0.0, fuelPower: 0.0, frictionPower: 0.0 }
+    return hvStepTq(s, p, u, road, dt, none, false)
+}
+
+# The step with an external engine record. When useTq is true the drivetrain takes its torque from
+# tq (a crank-resolved engine, see vehicle.torquemap) through dtrStepWithTorque and the throttle,
+# idle governor and rev limiter of dtrStep are not applied. With useTq false this is hvStep.
+export function hvStepTq(s: HvState, p: HvParams, u: HvInput, road: RoadSurface, dt: f64, tq: TqOut, useTq: bool) -> HvResult {
+    let g: f64 = p.gravity
+    let rot: Mat3d = mfromq(s.orientation)
+    let speedAbs: f64 = vlen(s.velocity)
+    let rack: f64 = stsRack(p.steer, s.steer)
+    let k0: HvKinState = hvKinState(p, s, 0, rack)
+    let k1: HvKinState = hvKinState(p, s, 1, rack)
+    let k2: HvKinState = hvKinState(p, s, 2, rack)
+    let k3: HvKinState = hvKinState(p, s, 3, rack)
+    let ct0: HvContact = hvContact(p, k0, 0, road)
+    let ct1: HvContact = hvContact(p, k1, 1, road)
+    let ct2: HvContact = hvContact(p, k2, 2, road)
+    let ct3: HvContact = hvContact(p, k3, 3, road)
+    let e0: HvTireEval = hvTire(p, s.c0, ct0, 0, u, speedAbs, dt)
+    let e1: HvTireEval = hvTire(p, s.c1, ct1, 1, u, speedAbs, dt)
+    let e2: HvTireEval = hvTire(p, s.c2, ct2, 2, u, speedAbs, dt)
+    let e3: HvTireEval = hvTire(p, s.c3, ct3, 3, u, speedAbs, dt)
+    let rotT: Mat3d = mtranspose(rot)
+    let yawRate: f64 = mvec(rotT, s.angularVelocity).y
+    let roadSteer: f64 = 0.5 * (kinSteerAngle(p.k0, k0.pose) + kinSteerAngle(p.k1, k1.pose))
+    let bk: BksOut = bksStep(p.brakes, s.brakes, BksIn {
+        pedal: u.brake, throttle: u.throttle, frontShare: p.drive.frontShare, speed: speedAbs,
+        w0: s.c0.spin, w1: s.c1.spin, w2: s.c2.spin, w3: s.c3.spin,
+        k0: e0.out.kappa, k1: e1.out.kappa, k2: e2.out.kappa, k3: e3.out.kappa,
+        yawRate: yawRate, steer: roadSteer, ambient: u.ambient, absOn: u.absOn, tcsOn: u.tcsOn, escOn: u.escOn }, dt)
+    let cut: f64 = clampd(u.torqueCut + bk.engineCut, 0.0, 1.0)
+    # Reverse (gearRequest -2). The drivetrain has no reverse: it works in a frame where the wheels turn
+    # forward. In reverse every wheel speed is negated on the way in, the reverse gear (index gearCount + 1)
+    # is requested, and every wheel torque is negated on the way out. The slope of torque against speed is
+    # unchanged by the double negation. The drivetrain state (shaft speeds, twist) lives in that mirrored frame,
+    # so a caller that switches between forward and reverse negates those states, see drive.drv_sim.
+    let rev: bool = u.gearRequest == -2
+    let sg: f64 = if rev { -1.0 } else { 1.0 }
+    let gearReq: i32 = if rev { p.drive.gearCount + 1 } else { u.gearRequest }
+    let dIn: DtrInput = DtrInput {
+        throttle: u.throttle, clutchPedal: u.clutch, gearRequest: gearReq, regen: u.regen,
+        torqueCut: cut, ambient: u.ambient, w0: sg * s.c0.spin, w1: sg * s.c1.spin, w2: sg * s.c2.spin, w3: sg * s.c3.spin }
+    let dr: DtrOut = if useTq { dtrStepWithTorque(p.drive, s.drive, dIn, tq, dt) } else { dtrStep(p.drive, s.drive, dIn, dt) }
+    # Linear system M x = b in work: M at 0 (10 x 10 row-major), b at 100.
+    let w: ptr<f64> = p.work
+    for i in 0 to 110 {
+        w[i] = 0.0
+    }
+    let b: ptr<f64> = w + 100
+    let ms: f64 = p.sprungMass
+    let mu: f64 = p.unsprungMass
+    let iw: Mat3d = mmul(mmul(rot, p.inertia), mtranspose(rot))
+    let mtot: f64 = ms + 4.0 * mu
+    for i in 0 to 3 {
+        w[i * 10 + i] = mtot
+    }
+    w[3 * 10 + 3] = iw.a
+    w[3 * 10 + 4] = iw.b
+    w[3 * 10 + 5] = iw.c
+    w[4 * 10 + 3] = iw.d
+    w[4 * 10 + 4] = iw.e
+    w[4 * 10 + 5] = iw.f
+    w[5 * 10 + 3] = iw.g
+    w[5 * 10 + 4] = iw.h
+    w[5 * 10 + 5] = iw.i
+    let mut force: Vec3d = vec(0.0, -ms * g, 0.0)
+    let mut torque: Vec3d = vzero()
+    let omega: Vec3d = s.angularVelocity
+    let mut rackLoad: f64 = 0.0
+    let mut diagBuf: array<f64, 32> = []
+    let diagPtr: ptr<f64> = diagBuf
+    for i in 0 to 4 {
+        let k: HvKinState = hvPickK(i, k0, k1, k2, k3)
+        let ct: HvContact = hvPickCt(i, ct0, ct1, ct2, ct3)
+        let ev: HvTireEval = hvPickE(i, e0, e1, e2, e3)
+        let c: HvCorner = hvGetCorner(s, i)
+        let unit: SuspUnit = hvUnit(p, i)
+        let spec: KinSpec = hvKin(p, i)
+        let mate: HvKinState = hvPickK(hvMate(i), k0, k1, k2, k3)
+        let fTire: Vec3d = vadd(vadd(vscale(ct.ex, ev.out.fx), vscale(ct.yg, ev.fy)), vscale(ct.n, ev.fz))
+        let mTire: Vec3d = vadd(vscale(ct.n, ev.mz), vscale(ct.ex, ev.mx))
+        let lenRate: f64 = k.jac.dLen * c.rate
+        let mr: f64 = -k.jac.dLen
+        let fUnit: f64 = susForce(unit, k.springLength, lenRate, c.travel, mr, k.arbZ, mate.arbZ, p.arbRatio[i])
+        let fSpring: f64 = susSpringForce(unit, k.springLength) * mr
+        let fDamper: f64 = susDamperForce(unit, -lenRate) * mr
+        let fStop: f64 = susStopForce(unit, c.travel)
+        diagBuf[i * 8] = fSpring
+        diagBuf[i * 8 + 1] = fDamper
+        diagBuf[i * 8 + 2] = fStop
+        diagBuf[i * 8 + 3] = fUnit - fSpring - fDamper - fStop
+        let omJ: Vec3d = mvec(rot, k.jac.omega)
+        let cOff: Vec3d = vsub(ct.cp, k.wcWorld)
+        let dCp: Vec3d = vadd(k.wJ, vcross(omJ, cOff))
+        let fG: Vec3d = vec(0.0, -mu * g, 0.0)
+        force = vadd(force, vadd(fG, fTire))
+        torque = vadd(torque, vadd(vcross(k.d, fG), vadd(vcross(vsub(ct.cp, s.position), fTire), mTire)))
+        b[6 + i] = vdot(fG, k.wJ) + vdot(fTire, dCp) + vdot(mTire, omJ) - fUnit
+        let d: Vec3d = k.d
+        let d2: f64 = vdot(d, d)
+        for a in 0 to 3 {
+            for cc in 0 to 3 {
+                let dd: f64 = hvSkew(d, a, cc)
+                w[a * 10 + 3 + cc] = w[a * 10 + 3 + cc] - mu * dd
+                w[(3 + a) * 10 + cc] = w[(3 + a) * 10 + cc] + mu * dd
+                let dya: f64 = hvComp(d, a)
+                let dyc: f64 = hvComp(d, cc)
+                let eye: f64 = if a == cc { d2 } else { 0.0 }
+                w[(3 + a) * 10 + 3 + cc] = w[(3 + a) * 10 + 3 + cc] + mu * (eye - dya * dyc)
+            }
+        }
+        let wj: Vec3d = k.wJ
+        let dxw: Vec3d = vcross(d, wj)
+        for a in 0 to 3 {
+            w[a * 10 + 6 + i] = mu * hvComp(wj, a)
+            w[(6 + i) * 10 + a] = mu * hvComp(wj, a)
+            w[(3 + a) * 10 + 6 + i] = mu * hvComp(dxw, a)
+            w[(6 + i) * 10 + 3 + a] = mu * hvComp(dxw, a)
+        }
+        w[(6 + i) * 10 + 6 + i] = mu * vdot(wj, wj)
+        let ci: Vec3d = vadd(vadd(vcross(omega, vcross(omega, d)), vscale(vcross(omega, wj), 2.0 * c.rate)),
+                             vscale(mvec(rot, k.curv), c.rate * c.rate))
+        let dxc: Vec3d = vcross(d, ci)
+        b[0] = b[0] - mu * ci.x
+        b[1] = b[1] - mu * ci.y
+        b[2] = b[2] - mu * ci.z
+        b[3] = b[3] - mu * dxc.x
+        b[4] = b[4] - mu * dxc.y
+        b[5] = b[5] - mu * dxc.z
+        b[6 + i] = b[6 + i] - mu * vdot(wj, ci)
+        if i < 2 {
+            let ub: Vec3d = mvec(rot, kinUpperBall(spec, k.pose))
+            let lb: Vec3d = mvec(rot, kinLowerBall(spec, k.pose))
+            let axis: Vec3d = vnorm(vsub(ub, lb))
+            let lbW: Vec3d = vadd(s.position, lb)
+            let mka: f64 = vdot(axis, vadd(vcross(vsub(ct.cp, lbW), fTire), mTire))
+            rackLoad = rackLoad - mka * p.steerGain
+        }
+    }
+    # Aerodynamics. Forces from the map in the body frame, vertical parts applied at the axles.
+    let vBody: Vec3d = mvec(mtranspose(rot), vsub(s.velocity, hv_wind))
+    let xf: f64 = p.k0.wc0.x
+    let xr: f64 = p.k2.wc0.x
+    let hF: f64 = hvRideHeight(p, s, xf, road)
+    let hR: f64 = hvRideHeight(p, s, xr, road)
+    let al0: AeroLoad = amLoad(p.aero, vBody, hF, hR)
+    let al: AeroLoad = AeroLoad {
+        force: vscale(al0.force, hv_rho), moment: al0.moment * hv_rho, frontDown: al0.frontDown * hv_rho,
+        rearDown: al0.rearDown * hv_rho, dynamicPressure: al0.dynamicPressure * hv_rho
+    }
+    let aeroForce: Vec3d = mvec(rot, al.force)
+    force = vadd(force, aeroForce)
+    let downF: Vec3d = mvec(rot, vec(0.0, -al.frontDown, 0.0))
+    let downR: Vec3d = mvec(rot, vec(0.0, -al.rearDown, 0.0))
+    let aeroMoment: Vec3d = vadd(mvec(rot, vec(0.0, al.moment, 0.0)),
+                                 vadd(vcross(mvec(rot, vec(xf, 0.0, 0.0)), downF), vcross(mvec(rot, vec(xr, 0.0, 0.0)), downR)))
+    torque = vadd(torque, aeroMoment)
+    b[0] = b[0] + force.x
+    b[1] = b[1] + force.y
+    b[2] = b[2] + force.z
+    let gyro: Vec3d = vcross(omega, mvec(iw, omega))
+    b[3] = b[3] + torque.x - gyro.x
+    b[4] = b[4] + torque.y - gyro.y
+    b[5] = b[5] + torque.z - gyro.z
+    # Solve for the accelerations.
+    nmSolve(w, b, 10)
+    let acc: Vec3d = vec(b[0], b[1], b[2])
+    let alp: Vec3d = vec(b[3], b[4], b[5])
+    let v1: Vec3d = vadd(s.velocity, vscale(acc, dt))
+    let w1: Vec3d = vadd(s.angularVelocity, vscale(alp, dt))
+    let pos1: Vec3d = vadd(s.position, vscale(v1, dt))
+    let q1: Quatd = qintegrate(s.orientation, w1, dt)
+    let n0: HvCorner = hvNextCorner(s.c0, k0, e0, sg * dr.t0, dr.d0, p, 0, b[6], dt, bk.t0, bk.state.c0)
+    let n1: HvCorner = hvNextCorner(s.c1, k1, e1, sg * dr.t1, dr.d1, p, 1, b[7], dt, bk.t1, bk.state.c1)
+    let n2: HvCorner = hvNextCorner(s.c2, k2, e2, sg * dr.t2, dr.d2, p, 2, b[8], dt, bk.t2 + u.handbrake * hvHandbrakeNm(p), bk.state.c2)
+    let n3: HvCorner = hvNextCorner(s.c3, k3, e3, sg * dr.t3, dr.d3, p, 3, b[9], dt, bk.t3 + u.handbrake * hvHandbrakeNm(p), bk.state.c3)
+    let steerNext: SteerState = stsStep(p.steer, s.steer, u.steerWheel, u.steerWheelRate, rackLoad, speedAbs, dt)
+    let next: HvState = HvState {
+        time: s.time + dt, position: pos1, orientation: q1, velocity: v1, angularVelocity: w1, acceleration: acc,
+        steer: steerNext, c0: n0, c1: n1, c2: n2, c3: n3, drive: dr.state, brakes: bk.state
+    }
+    let w0d: HvWheel = hvWheelDiag(s.c0, n0, k0, ct0, e0, diagPtr, 0, p, dt, bk.t0)
+    let w1d: HvWheel = hvWheelDiag(s.c1, n1, k1, ct1, e1, diagPtr, 1, p, dt, bk.t1)
+    let w2d: HvWheel = hvWheelDiag(s.c2, n2, k2, ct2, e2, diagPtr, 2, p, dt, bk.t2)
+    let w3d: HvWheel = hvWheelDiag(s.c3, n3, k3, ct3, e3, diagPtr, 3, p, dt, bk.t3)
+    let diag: HvDiag = HvDiag {
+        w0: w0d, w1: w1d, w2: w2d, w3: w3d, drive: dr, brake: bk, aero: al, rackLoad: rackLoad,
+        dragPower: -(vdot(aeroForce, s.velocity) + vdot(aeroMoment, s.angularVelocity)), hF: hF, hR: hR, valid: true
+    }
+    # A non-finite state (rollover, reversing wheels, or a linkage pushed out of range) freezes the car and
+    # flags the step, so a failed run does not turn the whole record into NaN.
+    let finite: bool = next.position.x == next.position.x and next.velocity.x == next.velocity.x and next.angularVelocity.y == next.angularVelocity.y
+        and next.position.x < 1.0e12 and next.position.x > -1.0e12 and absd(next.velocity.x) < 1.0e4
+    if not finite {
+        return HvResult { state: s, diag: HvDiag { w0: w0d, w1: w1d, w2: w2d, w3: w3d, drive: dr, brake: bk, aero: al, rackLoad: rackLoad,
+            dragPower: 0.0, hF: hF, hR: hR, valid: false } }
+    }
+    return HvResult { state: next, diag: diag }
+}
+
+# Advance one corner: wheel spin (implicit, with the brake as a torque limit), travel, tire and disc states.
+function hvNextCorner(c: HvCorner, k: HvKinState, ev: HvTireEval, driveT: f64, driveSlope: f64, p: HvParams, i: i32,
+                      qdd: f64, dt: f64, tb: f64, disc: ThermalState) -> HvCorner {
+    let re: f64 = ev.out.radius
+    let sgn: f64 = tanh(ev.out.kappa * 0.0 + c.spin / 2.0)
+    let num: f64 = driveT - re * ev.out.fx - ev.out.rollingMoment * sgn
+    let den: f64 = p.wheelInertia + dt * (re * ev.dFxdw - driveSlope)
+    # The brake is a constant opposing torque inside the implicit solve, so a steady slip carries
+    # exactly the brake torque at any step size. It cannot reverse the wheel.
+    let free: f64 = c.spin + dt * num / den
+    let drop: f64 = tb * dt / den
+    let mut spin1: f64 = free
+    if c.spin > 0.0 or (c.spin == 0.0 and free > 0.0) {
+        spin1 = maxd(0.0, free - drop)
+    } else {
+        spin1 = mind(0.0, free + drop)
+    }
+    let applied: f64 = absd(free - spin1) * den / dt
+    let brakeP: f64 = applied * 0.5 * absd(c.spin + spin1)
+    let mut rate1: f64 = c.rate + qdd * dt
+    let mut travel1: f64 = c.travel + rate1 * dt
+    # Hard limit beyond the stops so a crash or rollover cannot send the linkage out of its valid range.
+    let uTop: SuspUnit = hvUnit(p, i)
+    let hi: f64 = uTop.bumpGap + 0.04
+    let lo: f64 = -(uTop.reboundGap + 0.04)
+    if travel1 > hi {
+        travel1 = hi
+        rate1 = mind(rate1, 0.0)
+    }
+    if travel1 < lo {
+        travel1 = lo
+        rate1 = maxd(rate1, 0.0)
+    }
+    return HvCorner {
+        travel: travel1, rate: rate1, spin: spin1, spinAngle: c.spinAngle + 0.5 * (c.spin + spin1) * dt,
+        pose: k.pose, tire: ev.out.state, brake: disc, rho: 0.0, brakePower: brakeP
+    }
+}
+
+function hvWheelDiag(c0: HvCorner, c1: HvCorner, k: HvKinState, ct: HvContact, ev: HvTireEval, buf: ptr<f64>, i: i32,
+                     p: HvParams, dt: f64, bkT: f64) -> HvWheel {
+    let spec: KinSpec = hvKin(p, i)
+    return HvWheel {
+        kappa: ev.out.kappa, alpha: ev.alpha, gamma: ct.gamma, fz: ev.fz, fx: ev.out.fx, fy: ev.fy,
+        mz: ev.mz, mx: ev.mx, travel: c0.travel, travelRate: c0.rate,
+        springForce: buf[i * 8], damperForce: buf[i * 8 + 1], stopForce: buf[i * 8 + 2], arbForce: buf[i * 8 + 3],
+        surface: c0.tire.surface, carcass: c0.tire.carcass, pressure: c0.tire.pressure,
+        brakeTorque: bkT, brakeTemperature: c1.brake.temperature, spin: c0.spin,
+        steerAngle: kinSteerAngle(spec, k.pose), camber: kinCamber(spec, k.pose), toe: kinToe(spec, k.pose),
+        slipPower: ev.out.slipPower, rollingPower: ev.out.rollingPower,
+        brakePower: c1.brakePower, damperPower: buf[i * 8 + 1] * c0.rate,
+        muScale: ev.out.muScale, muX: ev.muX, muY: ev.muY, rho: ct.rho, kinResidual: k.pose.residual, kinIterations: k.pose.iterations
+    }
+}

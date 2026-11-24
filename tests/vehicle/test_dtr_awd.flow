@@ -1,0 +1,96 @@
+import vehicle.drivetrain { DtrParams, DtrState, DtrOut, dtrCombustionSaloon, dtrInit, dtrWithDrive, dtrGearRatio, dtrStep }
+import vehicle.diffs { difOpen, difLimitedSlip, difTorsen, difWithKind, difCoupling }
+import vehicle.drivetrainrig { DtrRig, DtrWheels, DtrRigOut, dtrRigStepTorque }
+import vehicle.torquemap { TqOut }
+import vehicle.vmath { absd }
+
+struct Split {
+    front: f64,
+    total: f64,
+    residual: f64
+}
+
+# Average axle torques with the wheels held at prescribed speeds (a heavy bench, so the speeds
+# stay put). frontSpeed and rearSpeed set the axle speed ratio. Wheel speeds are advanced at
+# constant rate to keep the wind-up in equilibrium; the bench inertia is 1e4 kg m^2.
+function measure(p: DtrParams, ratio: f64) -> Split {
+    let r: f64 = dtrGearRatio(p, 2)
+    let wp: f64 = 330.0 / r
+    let g: DtrRig = DtrRig { wheelInertia: 1.0e5, rollTorque: 0.0, linearLoad: 0.0, quadLoad: 0.0 }
+    let s0: DtrState = dtrInit(p, 2, wp * 0.315, 0.315, 0.9)
+    let mut s: DtrState = DtrState {
+        engineSpeed: s0.engineSpeed, motor: s0.motor, gear: 2, pendingGear: 2, shiftTimer: 0.0, locked: 1, engage: 1.0, lockEvents: 0,
+        gearSign: 1.0, frontSign: 1.0, rearSign: 1.0, wf: wp * ratio, df: 0.0, wr: wp, dr: 0.0,
+        th0: 0.0, th1: 0.0, th2: 0.0, th3: 0.0, battery: s0.battery, batteryTemperature: s0.batteryTemperature, fuelKg: 0.0
+    }
+    let mut w: DtrWheels = DtrWheels { w0: wp * ratio, w1: wp * ratio, w2: wp, w3: wp }
+    let te: f64 = 150.0
+    let tq: TqOut = TqOut { torque: te, grossTorque: te, frictionTorque: 0.0, inertia: 0.18, fuelRate: 0.0, fuelPower: 0.0, frictionPower: 0.0 }
+    let dt: f64 = 0.001
+    let mut f: f64 = 0.0
+    let mut tot: f64 = 0.0
+    let mut res: f64 = 0.0
+    let mut flow: f64 = 0.0
+    let mut n: i32 = 0
+    for i in 0 to 3000 {
+        let o: DtrRigOut = dtrRigStepTorque(p, g, s, w, tq, 0.0, 2, dt)
+        s = o.out.state
+        # hold the wheels at their set speeds
+        w = DtrWheels { w0: wp * ratio, w1: wp * ratio, w2: wp, w3: wp }
+        if i >= 2000 {
+            f = f + o.out.t0 + o.out.t1
+            tot = tot + o.out.t0 + o.out.t1 + o.out.t2 + o.out.t3
+            res = res + o.out.enginePower - o.out.gearLoss - o.out.diffLoss - o.out.shaftLoss - o.out.wheelPower - o.out.storedRate
+            flow = flow + o.out.enginePower
+            n = n + 1
+        }
+    }
+    return Split { front: f / tot, total: tot / (n as f64), residual: res / flow }
+}
+
+function main() -> i32 {
+    let base: DtrParams = dtrCombustionSaloon()
+    # Open centre split: with open diffs and no coupling torque (zero speed difference) the front
+    # axle carries the design share 0.4 of the torque.
+    let a: DtrParams = dtrWithDrive(base, 0.4, difOpen(), difOpen())
+    let m0: Split = measure(a, 1.0)
+    println("AWD 40/60 equal axle speeds: front share, expected 0.4, total wheel torque, expected:")
+    println(m0.front)
+    let expected: f64 = 150.0 * dtrGearRatio(a, 2) * 0.96 * 0.97
+    println(m0.total)
+    println(expected)
+    if absd(m0.front - 0.4) > 0.004 {
+        println("FAIL base split")
+        return 1
+    }
+    if absd(m0.total - expected) / expected > 0.004 {
+        println("FAIL total torque")
+        return 2
+    }
+    # Rear axle 5 percent faster: the centre coupling moves torque to the front. The change in
+    # front share equals Tb(d) / T' with Tb = Tmax tanh(d / s0) + cv d.
+    let m1: Split = measure(a, 0.95)
+    let wp: f64 = 330.0 / dtrGearRatio(a, 2)
+    let d: f64 = wp * 0.95 - wp
+    let tb: f64 = difCoupling(a.centreMaxTorque, a.centreSlipScale, a.centreViscous, d)
+    let tprime: f64 = 150.0 * dtrGearRatio(a, 2) * 0.96
+    let shareExpected: f64 = (0.4 * tprime - tb) / tprime
+    println("rear 5 percent faster: front share, formula (0.4 T' - Tb) / T', coupling torque:")
+    println(m1.front)
+    println(shareExpected)
+    println(tb)
+    if tb >= 0.0 or absd(m1.front - shareExpected) > 0.006 {
+        println("FAIL coupling transfer")
+        return 3
+    }
+    # Power balance (engine - losses - wheels - stored)/engine, with the coupling slip included in the diff loss.
+    println("power balance residual / engine power, equal speeds then 5 percent slip:")
+    println(m0.residual)
+    println(m1.residual)
+    if absd(m0.residual) > 0.01 or absd(m1.residual) > 0.01 {
+        println("FAIL AWD power balance")
+        return 4
+    }
+    println("PASS dtr awd")
+    return 0
+}

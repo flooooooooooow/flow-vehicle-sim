@@ -1,0 +1,74 @@
+# Deceleration with engine braking, in the in-car (interior) camera. The preset combustion car
+# accelerates to 140 km/h with the vehicle model (not recorded), then the pedal is released, the brake pedal is held at 0.35 and the
+# car slows for 10 s, with the gearbox downshifting on its own. Every 10 ms the audio model
+# renders a block from the vehicle state through aud_drive_block. The fuel cut rule of
+# aud_params_from_vehicle applies: above idle + 400 rpm with the pedal released the fuel is cut and
+# the source table is the fuel-cut (motoring) curve. Writes examples/audio/out/audio_decel.wav
+# (mono, 22.05 kHz) and a CSV of time, engine speed, gear, speed and pedal.
+# Usage (from the repository root): flow run examples/audio/audio_decel.flow
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, vehicleStep, vehicleAtRest, forwardSpeed }
+import vehicle.presets { combustionCar, combustionDriveState }
+import vehicle.terrain { Terrain, terrainPlane }
+import herbie.engine { angularVelocityToRpm }
+import audio.aud_util { aud_alloc, aud_clock }
+import audio.aud_render { AudState, AudParams }
+import audio.aud_harness { aud_load_state, aud_new_params, aud_write_clip, aud_laeq }
+import audio.aud_spec { AUD_ENG_I4 }
+import audio.aud_vehicle { aud_drive_block }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fprintf(f: ptr<void>, fmt: string, ...) -> i32
+    function fclose(f: ptr<void>) -> i32
+}
+
+function main() -> i32 {
+    let car: VehicleParams = combustionCar()
+    let terr: Terrain = terrainPlane(20000.0, 0.0, 0.0, 0.0)
+    let mut s: VehicleState = vehicleAtRest(car, 0.0, 0.0, 0.0, terr, combustionDriveState(car.drive), 20.0)
+    let st: ptr<AudState> = aud_load_state(AUD_ENG_I4, false)
+    let prm: ptr<AudParams> = aud_new_params()
+    let nb: i32 = 1000
+    # silent run-up to 140 km/h at full throttle
+    let go: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 1.0, brake: 0.0, regen: 0.0, ambient: 20.0 }
+    let mut guard: i32 = 0
+    while forwardSpeed(s) < 38.9 and guard < 40000 {
+        s = vehicleStep(s, car, go, terr, 0.002).state
+        guard = guard + 1
+    }
+    printf("run-up done: %.1f km/h, gear %d, %.0f rpm\n", forwardSpeed(s) * 3.6, s.drive.gear, angularVelocityToRpm(s.drive.engine.angularVelocity))
+    let ol: ptr<f64> = aud_alloc(nb * 441)
+    let or_: ptr<f64> = aud_alloc(nb * 441)
+    let f: ptr<void> = fopen("examples/audio/out/audio_decel.csv", "wb")
+    fprintf(f, "t_s,rpm,gear,speed_ms,pedal\n")
+    let t0: f64 = aud_clock()
+    let mut worst_budget: f64 = 0.0
+    let mut gear_prev: i32 = 1
+    for b in 0 to nb {
+        let t: f64 = (b as f64) * 0.01
+        let pedal: f64 = 0.0
+        let brake: f64 = 0.35
+        let u: VehicleInputs = VehicleInputs { steer: 0.0, throttle: pedal, brake: brake, regen: 0.0, ambient: 20.0 }
+        for k in 0 to 5 {
+            s = vehicleStep(s, car, u, terr, 0.002).state
+        }
+        let a0: f64 = aud_clock()
+        aud_drive_block(st, prm, car, s, pedal, 0.0, 0.0, 0.0, 0.0, 1, 441, ol + b * 441, or_ + b * 441)
+        let cost: f64 = aud_clock() - a0
+        if cost > worst_budget {
+            worst_budget = cost
+        }
+        fprintf(f, "%.3f,%.1f,%d,%.3f,%.2f\n", t, angularVelocityToRpm(s.drive.engine.angularVelocity), s.drive.gear, forwardSpeed(s), pedal)
+        if s.drive.gear != gear_prev {
+            printf("t %.2f s: gear %d to %d at %.0f rpm, %.1f km/h\n", t, gear_prev, s.drive.gear, angularVelocityToRpm(s.drive.engine.angularVelocity), forwardSpeed(s) * 3.6)
+            gear_prev = s.drive.gear
+        }
+    }
+    fclose(f)
+    let el: f64 = aud_clock() - t0
+    printf("deceleration: 10 s of audio plus vehicle simulation in %.3f s; worst 10 ms audio block took %.3f ms\n", el, worst_budget * 1000.0)
+    printf("final speed %.1f km/h; interior LAeq (whole clip) %.1f dB\n", forwardSpeed(s) * 3.6, aud_laeq(ol, 0, nb * 441, 44100.0))
+    aud_write_clip("examples/audio/out/audio_decel.wav", ol, or_, nb * 441, false)
+    return 0
+}

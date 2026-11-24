@@ -1,0 +1,166 @@
+# Vehicle-facing model: build-up against published ranges, signs, symmetry, scaling and the fitted
+# evaluator against direct solver runs at points that are not on the sweep grid.
+import aero.aero_solvers { aero_pi, aero_check_rel, aero_check_range, aero_check, aero_finish, aero_line, aero_num, aero_abs, aero_f64s, aero_out, aero_clock }
+import aero.aero_vehicle { AeroCarSpec, AeroCarResult, AeroState, AeroForce, aero_spec_saloon, aero_spec_sportscar, aero_spec_downforce, aero_car_eval, aero_forces }
+
+# Published-range comparison that is reported and not enforced: the model is a reduced-order potential
+# flow build-up and its limits are stated in docs/aero-structure.md.
+function report_range(label: string, v: f64, lo: f64, hi: f64) -> void {
+    aero_num(label, v)
+    aero_num("  published range low", lo)
+    aero_num("  published range high", hi)
+    aero_num("  inside the range (1 yes, 0 no)", if v >= lo and v <= hi { 1.0 } else { 0.0 })
+}
+
+function spec_of(car: i32) -> AeroCarSpec {
+    if car == 0 {
+        return aero_spec_saloon()
+    }
+    if car == 1 {
+        return aero_spec_sportscar()
+    }
+    return aero_spec_downforce()
+}
+
+function h0_of(car: i32) -> f64 {
+    if car == 0 {
+        return 0.12
+    }
+    if car == 1 {
+        return 0.11
+    }
+    return 0.05
+}
+
+function main() -> i32 {
+    let rho: f64 = 1.225
+    aero_line("== Build-up of the three reference vehicles at 40 m/s (60 m/s for the downforce car)")
+    for car in 0 to 3 {
+        let sp: AeroCarSpec = spec_of(car)
+        let v: f64 = if car == 2 { 60.0 } else { 40.0 }
+        let r: AeroCarResult = aero_car_eval(sp, h0_of(car), 0.0, 0.0, 0.0, v, rho)
+        aero_num("car (0 saloon, 1 sports car, 2 downforce car)", car as f64)
+        aero_num("  frontal area A (m^2)", r.a_front)
+        aero_num("  CdA total (m^2)", r.fx / r.q)
+        aero_num("  Cd on frontal area", r.fx / r.q / r.a_front)
+        aero_num("    body pressure", r.cda_body_pressure)
+        aero_num("    rear separation", r.cda_sep)
+        aero_num("    skin friction", r.cda_fric)
+        aero_num("    wings (induced)", r.cda_wings)
+        aero_num("    wheels", r.cda_wheels)
+        aero_num("    mirrors", r.cda_mirrors)
+        aero_num("    miscellaneous", r.cda_misc)
+        aero_num("  ClA total (m^2, negative is downforce)", r.fz / r.q)
+        aero_num("    body", r.fz_body / r.q)
+        aero_num("    separation", r.fz_sep / r.q)
+        aero_num("    front wing", r.fz_front_wing / r.q)
+        aero_num("    rear wing", r.fz_rear_wing / r.q)
+        aero_num("    wheels", r.fz_wheels / r.q)
+        aero_check("  drag is positive", r.fx > 0.0)
+        aero_check("  side force vanishes at zero yaw", aero_abs(r.fy / r.q) < 0.01)
+        if car < 2 {
+            # Hucho, Aerodynamics of Road Vehicles, 4th ed., ch. 1 and 4: Cd 0.25 to 0.40 for passenger
+            # cars on frontal areas of 1.9 to 2.4 m^2, so CdA between about 0.5 and 0.95 m^2.
+            report_range("  CdA against the passenger car range (m^2)", r.fx / r.q, 0.50, 0.95)
+            aero_check("  CdA is within the passenger car range", r.fx / r.q > 0.50 and r.fx / r.q < 0.95)
+            # Hucho ch. 1: production car lift coefficients roughly -0.05 to +0.40 (frontal area basis).
+            report_range("  lift coefficient CL = ClA / A against production car values", r.fz / r.q / r.a_front, -0.05, 0.40)
+        } else {
+            # Katz, Race Car Aerodynamics, 2nd ed., ch. 8 and 9: an inverted two element wing in ground effect
+            # reaches CL (on its plan area) of roughly 1.5 to 3.
+            let fwcl: f64 = -r.fz_front_wing / (r.q * spec_of(2).fw_span * spec_of(2).fw_chord)
+            let rwcl: f64 = -r.fz_rear_wing / (r.q * spec_of(2).rw_span * spec_of(2).rw_chord)
+            report_range("  front wing downforce coefficient on plan area", fwcl, 1.5, 3.0)
+            report_range("  rear wing downforce coefficient on plan area", rwcl, 1.0, 2.8)
+            aero_check("  front wing makes downforce", fwcl > 0.5)
+            aero_check("  rear wing makes downforce", rwcl > 0.5)
+            aero_check("  total vertical force is downforce", r.fz < 0.0)
+        }
+    }
+    aero_line("== Wheel shielding factor, saloon (assumption 0.45 in the preset)")
+    let mut sh: f64 = 0.3
+    let mut last: f64 = 0.0
+    while sh < 0.65 {
+        let mut s2: AeroCarSpec = aero_spec_saloon()
+        s2.wheel_shield = sh
+        let r2: AeroCarResult = aero_car_eval(s2, 0.12, 0.0, 0.0, 0.0, 40.0, rho)
+        aero_num("shield", sh)
+        aero_num("  CdA", r2.fx / r2.q)
+        aero_num("  wheel share of CdA", r2.cda_wheels / (r2.fx / r2.q))
+        aero_check("  more shielding factor gives more drag", r2.fx / r2.q > last)
+        last = r2.fx / r2.q
+        sh = sh + 0.15
+    }
+    aero_line("== Evaluator signs, symmetry and scaling (aero_forces, vehicle frame +X forward, +Y up, +Z right)")
+    for car in 0 to 3 {
+        let h0: f64 = h0_of(car)
+        let base: AeroState = AeroState { speed: 40.0, yaw: 0.0, rho: rho, h_front: h0, h_rear: h0, roll: 0.0 }
+        let f0: AeroForce = aero_forces(car, base, 0.0, 0.0, 0.0)
+        aero_num("car", car as f64)
+        aero_check("  drag acts toward -X (rearwards)", f0.fx < 0.0)
+        let yp: AeroState = AeroState { speed: 40.0, yaw: 0.12, rho: rho, h_front: h0, h_rear: h0, roll: 0.0 }
+        let ym: AeroState = AeroState { speed: 40.0, yaw: -0.12, rho: rho, h_front: h0, h_rear: h0, roll: 0.0 }
+        let fp: AeroForce = aero_forces(car, yp, 0.0, 0.0, 0.0)
+        let fm: AeroForce = aero_forces(car, ym, 0.0, 0.0, 0.0)
+        aero_check("  wind from the right pushes the vehicle left (F_Z < 0)", fp.fz < 0.0)
+        aero_check("  wind from the left pushes the vehicle right (F_Z > 0)", fm.fz > 0.0)
+        aero_check_rel("  side force is odd in yaw", fp.fz + fm.fz + 1.0, 1.0, 5.0)
+        aero_check_rel("  drag is even in yaw", fp.fx, fm.fx, 3.0)
+        aero_check_rel("  lift is even in yaw", fp.fy, fm.fy, 3.0)
+        aero_num("  drag growth at 7 degrees yaw (ratio)", fp.fx / f0.fx)
+        let fast: AeroState = AeroState { speed: 80.0, yaw: 0.0, rho: rho, h_front: h0, h_rear: h0, roll: 0.0 }
+        let ff: AeroForce = aero_forces(car, fast, 0.0, 0.0, 0.0)
+        aero_check_rel("  vertical force scales with speed squared", ff.fy / f0.fy, 4.0, 1.0e-6)
+        aero_check_range("  drag grows a little less than speed squared (friction coefficient falls)", ff.fx / f0.fx, 3.85, 4.0)
+        # moment shift: M_P = M_R - r x F
+        let r0: AeroForce = aero_forces(car, yp, 0.0, 0.0, 0.0)
+        let rp: AeroForce = aero_forces(car, yp, 1.0, 0.5, 0.2)
+        let cxx: f64 = 0.5 * r0.fz - 0.2 * r0.fy
+        let cyy: f64 = 0.2 * r0.fx - 1.0 * r0.fz
+        let czz: f64 = 1.0 * r0.fy - 0.5 * r0.fx
+        aero_check_rel("  moment shift Mx", rp.mx, r0.mx - cxx, 1.0e-9)
+        aero_check_rel("  moment shift My", rp.my, r0.my - cyy, 1.0e-9)
+        aero_check_rel("  moment shift Mz", rp.mz, r0.mz - czz, 1.0e-9)
+        aero_num("  centre of pressure of the vertical force behind the front axle (m)", f0.x_cp)
+        aero_num("  front share of the vertical force", f0.balance_front)
+    }
+    aero_line("== Trends of the downforce car")
+    let lo: AeroState = AeroState { speed: 60.0, yaw: 0.0, rho: rho, h_front: 0.035, h_rear: 0.035, roll: 0.0 }
+    let hi: AeroState = AeroState { speed: 60.0, yaw: 0.0, rho: rho, h_front: 0.07, h_rear: 0.07, roll: 0.0 }
+    let fl: AeroForce = aero_forces(2, lo, 0.0, 0.0, 0.0)
+    let fh: AeroForce = aero_forces(2, hi, 0.0, 0.0, 0.0)
+    aero_check("downforce grows as the ride height falls", fl.fy < fh.fy)
+    aero_num("downforce ratio low over high ride height", fl.fy / fh.fy)
+    let nose_up: AeroState = AeroState { speed: 60.0, yaw: 0.0, rho: rho, h_front: 0.065, h_rear: 0.035, roll: 0.0 }
+    let nose_dn: AeroState = AeroState { speed: 60.0, yaw: 0.0, rho: rho, h_front: 0.035, h_rear: 0.065, roll: 0.0 }
+    let fu: AeroForce = aero_forces(2, nose_up, 0.0, 0.0, 0.0)
+    let fd: AeroForce = aero_forces(2, nose_dn, 0.0, 0.0, 0.0)
+    aero_check("raising the nose moves the aero balance rearwards", fu.balance_front < fd.balance_front)
+    aero_num("balance with the nose high", fu.balance_front)
+    aero_num("balance with the nose low", fd.balance_front)
+    let rr: AeroState = AeroState { speed: 60.0, yaw: 0.0, rho: rho, h_front: 0.05, h_rear: 0.05, roll: 0.03 }
+    let fr: AeroForce = aero_forces(2, rr, 0.0, 0.0, 0.0)
+    let f00: AeroForce = aero_forces(2, AeroState { speed: 60.0, yaw: 0.0, rho: rho, h_front: 0.05, h_rear: 0.05, roll: 0.0 }, 0.0, 0.0, 0.0)
+    aero_num("roll moment about X with the right side down (N m)", fr.mx - f00.mx)
+    aero_check("right side down: the right side is nearer the ground, more downforce there, roll moment about +X is positive", fr.mx - f00.mx > 0.0)
+    aero_line("== Fitted evaluator against direct solver runs at points off the sweep grid")
+    for car in 0 to 3 {
+        let h0: f64 = h0_of(car)
+        let sp: AeroCarSpec = spec_of(car)
+        let v: f64 = if car == 2 { 60.0 } else { 40.0 }
+        for k in 0 to 3 {
+            let hf: f64 = h0 * (0.88 + 0.12 * (k as f64))
+            let hr: f64 = h0 * (1.12 - 0.1 * (k as f64))
+            let yw: f64 = (if car == 2 { 0.05 } else { 0.09 }) * (1.0 + (k as f64) * 0.4)
+            let rl: f64 = 0.01 * (1.0 + (k as f64))
+            let pitch: f64 = asin((hf - hr) / sp.wheelbase)
+            let d: AeroCarResult = aero_car_eval(sp, 0.5 * (hf + hr), pitch, -rl, yw, v, rho)
+            let st: AeroState = AeroState { speed: v, yaw: yw, rho: rho, h_front: hf, h_rear: hr, roll: rl }
+            let f: AeroForce = aero_forces(car, st, 0.0, 0.0, 0.0)
+            let q: f64 = 0.5 * rho * v * v
+            aero_check_rel("  CdA fit vs direct", f.cda, d.fx / q, 1.5)
+            aero_check_range("  ClA fit minus direct (m^2)", f.cla - d.fz / q, -0.04, 0.04)
+        }
+    }
+    return aero_finish()
+}

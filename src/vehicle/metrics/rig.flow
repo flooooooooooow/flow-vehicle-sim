@@ -1,0 +1,96 @@
+# @module vehicle.metrics.rig
+# Test rig helpers shared by the maneuvers: default inputs, a speed controller, heading and
+# acceleration measures, the steering wheel angle for a wanted road wheel angle, and a settle run.
+# Names carry an rg prefix.
+
+import vehicle.vmath { Vec3d, Mat3d, vec, vdot, mfromq, mvec, mtranspose, clampd, absd }
+import vehicle.hifi { HvParams, HvState, HvInput, HvResult, hvStep }
+import vehicle.roadsurface { RoadSurface }
+
+export function rgInput() -> HvInput {
+    return HvInput {
+        steerWheel: 0.0, steerWheelRate: 0.0, throttle: 0.0, brake: 0.0, clutch: -1.0, gearRequest: -1, regen: 0.0,
+        torqueCut: 0.0, ambient: 20.0, roadTemperature: 25.0, absOn: 1, tcsOn: 0, escOn: 0, handbrake: 0.0
+    }
+}
+
+# Speed along the body forward axis.
+export function rgSpeed(s: HvState) -> f64 {
+    return mvec(mtranspose(mfromq(s.orientation)), s.velocity).x
+}
+
+# Heading angle about world up, positive to the left (turning towards -Z).
+export function rgHeading(s: HvState) -> f64 {
+    let f: Vec3d = mvec(mfromq(s.orientation), vec(1.0, 0.0, 0.0))
+    return atan2(-f.z, f.x)
+}
+
+# Yaw rate about the body up axis, positive left.
+export function rgYawRate(s: HvState) -> f64 {
+    return mvec(mtranspose(mfromq(s.orientation)), s.angularVelocity).y
+}
+
+# Lateral acceleration in the body frame, positive to the left. Kinematic (no gravity term).
+export function rgLateralAccel(s: HvState) -> f64 {
+    return -mvec(mtranspose(mfromq(s.orientation)), s.acceleration).z
+}
+
+export function rgLongAccel(s: HvState) -> f64 {
+    return mvec(mtranspose(mfromq(s.orientation)), s.acceleration).x
+}
+
+# Roll angle (right side down positive), pitch angle (nose up positive).
+export function rgRoll(s: HvState) -> f64 {
+    let r: Vec3d = mvec(mfromq(s.orientation), vec(0.0, 0.0, 1.0))
+    return -asin(clampd(r.y, -1.0, 1.0))
+}
+
+export function rgPitch(s: HvState) -> f64 {
+    let f: Vec3d = mvec(mfromq(s.orientation), vec(1.0, 0.0, 0.0))
+    return asin(clampd(f.y, -1.0, 1.0))
+}
+
+# Sideslip angle of the centre of mass, positive when the velocity points left of the heading
+# (ISO 8855 sign).
+export function rgSideslip(s: HvState) -> f64 {
+    let v: Vec3d = mvec(mtranspose(mfromq(s.orientation)), s.velocity)
+    return atan2(-v.z, absd(v.x) + 1.0e-9)
+}
+
+# Steering wheel angle (rad) that gives the wanted mean front road wheel angle at small angles.
+export function rgWheelFromRoad(p: HvParams, roadAngle: f64) -> f64 {
+    return roadAngle / (p.steerGain * p.steer.rackRatio)
+}
+
+# Speed controller. Output is a signed command: positive throttle, negative brake.
+export struct RgSpeed {
+    integral: f64
+}
+
+export struct RgPedals {
+    throttle: f64,
+    brake: f64,
+    ctl: RgSpeed
+}
+
+export function rgSpeedStep(c: RgSpeed, target: f64, speed: f64, dt: f64) -> RgPedals {
+    let e: f64 = target - speed
+    let i: f64 = clampd(c.integral + e * dt, -4.0, 4.0)
+    let out: f64 = 0.30 * e + 0.12 * i
+    let thr: f64 = clampd(out, 0.0, 1.0)
+    let brk: f64 = clampd(-out * 0.25, 0.0, 1.0)
+    return RgPedals { throttle: thr, brake: brk, ctl: RgSpeed { integral: i } }
+}
+
+# Run the settled car at rest for the given time so heave and pitch decay, with the brake held.
+export function rgSettle(s0: HvState, p: HvParams, road: RoadSurface, seconds: f64, dt: f64) -> HvState {
+    let mut s: HvState = s0
+    let mut u: HvInput = rgInput()
+    u.brake = 0.0
+    let n: i32 = (seconds / dt) as i32
+    for i in 0 to n {
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        s = r.state
+    }
+    return s
+}

@@ -1,0 +1,243 @@
+# @module electric.drive
+# Electric drive unit: machine plus inverter operating point, torque limits with thermal derating,
+# regeneration limits, loss breakdown and a four node motor and inverter thermal network.
+# Prefix el_ and El. These are the functions the vehicle calls.
+#
+# Every function in the first group is pure: the result depends only on its arguments.
+#   el_derate(p, tw, tm, tinv)                      thermal derating factor in [0, 1]
+#   el_torque_limit(p, wm, vdc, tw, tm, tinv)       largest shaft torque, motoring [N m]
+#   el_regen_limit(p, wm, vdc, tw, tm, tinv, pmax)  largest braking shaft torque magnitude [N m]
+#   el_drive(p, t_shaft, wm, vdc, tw, tm)           operating point, DC power, loss breakdown, efficiency
+# The thermal network (ElTherm, el_therm_new, el_therm_step) is state that advances in place.
+#
+# Sign convention: forward rotation (wm >= 0). Shaft torque positive drives the wheels. DC power
+# positive is drawn from the DC link, negative flows back.
+#
+# Shaft torque and electromagnetic torque differ by the iron and mechanical loss torque:
+# T_sh = T_e - (P_fe + P_mech) / wm, solved with three fixed point passes.
+#
+# Thermal derating (assumptions typical of traction drives): torque is cut linearly from 1 at 150 C
+# to 0 at 180 C winding temperature, from 1 at 120 C to 0 at 150 C magnet temperature (NdFeB demagnetisation
+# risk) and from 1 at 125 C to 0 at 150 C inverter module temperature.
+#
+# Thermal network. Loss split: copper loss to the winding, iron loss 80 percent to the stator iron and
+# 20 percent to the rotor (assumption), mechanical loss to the housing, inverter loss to the inverter
+# module. Links: winding to stator iron, stator iron to housing, rotor to stator iron (air gap),
+# housing to coolant jacket (scaled by (mdot cp / reference)^0.8), housing to ambient, inverter to
+# the cold plate. Capacities are mass times specific heat of copper 385 J/(kg K), electrical steel
+# 460 J/(kg K) and aluminium 900 J/(kg K) (Incropera Table A.1); masses and conductances are
+# assumptions.
+
+import electric.pmsm { PmParams, PmOp, PmLoss, pm_params_default, pm_solve, pm_max_torque, pm_losses, pm_fe_loss, pm_mech_loss }
+import electric.inverter { InvParams, InvLoss, inv_params_default, inv_loss_dq }
+import thermal.tnet { TnNet, tn_new, tn_free, tn_node, tn_boundary, tn_link, tn_set_g, tn_set_source, tn_set_temp, tn_temp, tn_step, tn_link_flow, tn_stored, tn_boundary_out }
+import thermal.tcorr { tc_clamp, tc_max, tc_min }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function pow(x: f64, y: f64) -> f64
+}
+
+export struct ElParams {
+    pm: PmParams,
+    inv: InvParams,
+    cWinding: f64,
+    cStator: f64,
+    cRotor: f64,
+    cHousing: f64,
+    cInverter: f64,
+    gWindStator: f64,
+    gStatorHousing: f64,
+    gRotorStator: f64,
+    gHousingCool: f64,
+    gHousingAmb: f64,
+    gInvCool: f64,
+    gCoolRef: f64,
+    rotorIronShare: f64
+}
+
+export struct ElDrive {
+    id: f64,
+    iq: f64,
+    te: f64,
+    vabs: f64,
+    iabs: f64,
+    pShaft: f64,
+    pDc: f64,
+    lossCu: f64,
+    lossFe: f64,
+    lossMech: f64,
+    lossInv: f64,
+    eta: f64,
+    limited: i32
+}
+
+export function el_params_default() -> ElParams {
+    return ElParams {
+        pm: pm_params_default(), inv: inv_params_default(),
+        cWinding: 4.0 * 385.0, cStator: 18.0 * 460.0, cRotor: 9.0 * 460.0, cHousing: 8.0 * 900.0, cInverter: 3.0 * 600.0,
+        gWindStator: 150.0, gStatorHousing: 250.0, gRotorStator: 25.0, gHousingCool: 150.0, gHousingAmb: 5.0,
+        gInvCool: 40.0, gCoolRef: 800.0, rotorIronShare: 0.2
+    }
+}
+
+function el_ramp_down(t: f64, t0: f64, t1: f64) -> f64 {
+    return 1.0 - tc_clamp((t - t0) / (t1 - t0), 0.0, 1.0)
+}
+
+export function el_derate(p: ptr<ElParams>, tw: f64, tm: f64, tinv: f64) -> f64 {
+    let a: f64 = el_ramp_down(tw, 423.15, 453.15)
+    let b: f64 = el_ramp_down(tm, 393.15, 423.15)
+    let c: f64 = el_ramp_down(tinv, 398.15, 423.15)
+    return tc_min(a, tc_min(b, c))
+}
+
+function el_loss_torque(pm: ptr<PmParams>, op: PmOp, wm: f64, tm: f64) -> f64 {
+    if wm < 1.0 {
+        return 0.0
+    }
+    return (pm_fe_loss(pm, op.id, op.iq, wm, tm) + pm_mech_loss(pm, wm)) / wm
+}
+
+# Operating point for a shaft torque request. The request is applied as given, so the caller keeps it
+# inside el_torque_limit and el_regen_limit.
+export function el_drive(p: ptr<ElParams>, t_shaft: f64, wm: f64, vdc: f64, tw: f64, tm: f64) -> ElDrive {
+    let pm: ptr<PmParams> = &p.pm
+    let mut te: f64 = t_shaft
+    let mut op: PmOp = pm_solve(pm, te, wm, vdc, tw, tm)
+    for k in 0 to 2 {
+        te = t_shaft + el_loss_torque(pm, op, wm, tm)
+        op = pm_solve(pm, te, wm, vdc, tw, tm)
+    }
+    let l: PmLoss = pm_losses(pm, op, wm, tw, tm)
+    let il: InvLoss = inv_loss_dq(&p.inv, op.vd, op.vq, op.id, op.iq, vdc)
+    let p_dc: f64 = l.pac + il.total
+    let p_sh: f64 = l.pshaft
+    let mut eta: f64 = 0.0
+    if p_sh > 1.0 and p_dc > 1.0 {
+        eta = p_sh / p_dc
+    }
+    if p_sh < -1.0 and p_dc < -1.0 {
+        eta = p_dc / p_sh
+    }
+    return ElDrive {
+        id: op.id, iq: op.iq, te: op.te, vabs: op.vabs, iabs: op.iabs, pShaft: p_sh, pDc: p_dc,
+        lossCu: l.cu, lossFe: l.fe, lossMech: l.mech, lossInv: il.total, eta: eta, limited: op.limited
+    }
+}
+
+# Largest motoring shaft torque at the speed and DC voltage, after thermal derating.
+export function el_torque_limit(p: ptr<ElParams>, wm: f64, vdc: f64, tw: f64, tm: f64, tinv: f64) -> f64 {
+    let o: ptr<f64> = calloc(2, 8) as ptr<f64>
+    let te_max: f64 = pm_max_torque(&p.pm, wm, vdc, tw, tm, o)
+    let op: PmOp = PmOp { id: o[0], iq: o[1], te: te_max, vd: 0.0, vq: 0.0, iabs: 0.0, vabs: 0.0, limited: 0 }
+    let t_sh: f64 = te_max - el_loss_torque(&p.pm, op, wm, tm)
+    return tc_max(t_sh, 0.0) * el_derate(p, tw, tm, tinv)
+}
+
+# Largest braking shaft torque magnitude, limited by the machine, the thermal derating and the power
+# the battery will accept (pmax_dc, positive number, watts into the DC link). The DC power of the
+# regenerative point is checked at the machine limit and the torque is scaled down if it exceeds pmax_dc.
+export function el_regen_limit(p: ptr<ElParams>, wm: f64, vdc: f64, tw: f64, tm: f64, tinv: f64, pmax_dc: f64) -> f64 {
+    if wm < 2.0 {
+        return 0.0
+    }
+    let o: ptr<f64> = calloc(2, 8) as ptr<f64>
+    let te_max: f64 = pm_max_torque(&p.pm, wm, vdc, tw, tm, o)
+    let op: PmOp = PmOp { id: o[0], iq: o[1], te: te_max, vd: 0.0, vq: 0.0, iabs: 0.0, vabs: 0.0, limited: 0 }
+    let mut t_reg: f64 = (te_max + el_loss_torque(&p.pm, op, wm, tm)) * el_derate(p, tw, tm, tinv)
+    # the DC power at that torque, scaled by bisection if over the battery limit
+    let d: ElDrive = el_drive(p, -t_reg, wm, vdc, tw, tm)
+    if -d.pDc > pmax_dc {
+        let mut lo: f64 = 0.0
+        let mut hi: f64 = t_reg
+        for k in 0 to 14 {
+            let mid: f64 = 0.5 * (lo + hi)
+            let dm: ElDrive = el_drive(p, -mid, wm, vdc, tw, tm)
+            if -dm.pDc > pmax_dc {
+                hi = mid
+            } else {
+                lo = mid
+            }
+        }
+        t_reg = lo
+    }
+    return t_reg
+}
+
+export struct ElTherm {
+    net: TnNet,
+    winding: i32,
+    stator: i32,
+    rotor: i32,
+    housing: i32,
+    inverter: i32,
+    coolant: i32,
+    ambient: i32,
+    lHousingCool: i32,
+    lInvCool: i32,
+    lHousingAmb: i32
+}
+
+export function el_therm_new(p: ptr<ElParams>, t0: f64) -> ElTherm {
+    let mut net: TnNet = tn_new(8, 10)
+    let winding: i32 = tn_node(&net, t0, p.cWinding)
+    let stator: i32 = tn_node(&net, t0, p.cStator)
+    let rotor: i32 = tn_node(&net, t0, p.cRotor)
+    let housing: i32 = tn_node(&net, t0, p.cHousing)
+    let inverter: i32 = tn_node(&net, t0, p.cInverter)
+    let coolant: i32 = tn_boundary(&net, t0)
+    let ambient: i32 = tn_boundary(&net, t0)
+    tn_link(&net, winding, stator, p.gWindStator)
+    tn_link(&net, stator, housing, p.gStatorHousing)
+    tn_link(&net, rotor, stator, p.gRotorStator)
+    let l_hc: i32 = tn_link(&net, housing, coolant, p.gHousingCool)
+    let l_ha: i32 = tn_link(&net, housing, ambient, p.gHousingAmb)
+    let l_ic: i32 = tn_link(&net, inverter, coolant, p.gInvCool)
+    return ElTherm { net: net, winding: winding, stator: stator, rotor: rotor, housing: housing, inverter: inverter, coolant: coolant, ambient: ambient, lHousingCool: l_hc, lInvCool: l_ic, lHousingAmb: l_ha }
+}
+
+export function el_therm_free(s: ptr<ElTherm>) -> void {
+    tn_free(&s.net)
+}
+
+export function el_winding_temp(s: ptr<ElTherm>) -> f64 {
+    return tn_temp(&s.net, s.winding)
+}
+
+export function el_magnet_temp(s: ptr<ElTherm>) -> f64 {
+    return tn_temp(&s.net, s.rotor)
+}
+
+export function el_inverter_temp(s: ptr<ElTherm>) -> f64 {
+    return tn_temp(&s.net, s.inverter)
+}
+
+# Heat flowing from the drive to the coolant [W] at the present temperatures.
+export function el_heat_to_coolant(s: ptr<ElTherm>) -> f64 {
+    return tn_link_flow(&s.net, s.lHousingCool) + tn_link_flow(&s.net, s.lInvCool)
+}
+
+export function el_heat_to_ambient(s: ptr<ElTherm>) -> f64 {
+    return tn_link_flow(&s.net, s.lHousingAmb)
+}
+
+export function el_therm_stored(s: ptr<ElTherm>) -> f64 {
+    return tn_stored(&s.net)
+}
+
+# Advance the drive thermal network. The loss powers are the averages over dt. cool_g is the coolant capacity
+# rate through the jacket [W/K].
+export function el_therm_step(s: ptr<ElTherm>, p: ptr<ElParams>, d: ElDrive, cool_t: f64, cool_g: f64, amb_t: f64, dt: f64) -> void {
+    let scale: f64 = pow(tc_max(cool_g / p.gCoolRef, 0.05), 0.8)
+    tn_set_temp(&s.net, s.coolant, cool_t)
+    tn_set_temp(&s.net, s.ambient, amb_t)
+    tn_set_g(&s.net, s.lHousingCool, p.gHousingCool * scale)
+    tn_set_g(&s.net, s.lInvCool, p.gInvCool * scale)
+    tn_set_source(&s.net, s.winding, d.lossCu)
+    tn_set_source(&s.net, s.stator, (1.0 - p.rotorIronShare) * d.lossFe)
+    tn_set_source(&s.net, s.rotor, p.rotorIronShare * d.lossFe)
+    tn_set_source(&s.net, s.housing, d.lossMech)
+    tn_set_source(&s.net, s.inverter, d.lossInv)
+    tn_step(&s.net, dt)
+}

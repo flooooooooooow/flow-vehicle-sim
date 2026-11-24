@@ -1,0 +1,768 @@
+# @module engine.eng_cyl
+# One cylinder: gas exchange and the closed part of the cycle, advanced one crank step at a time.
+#
+# Phases.
+#  Gas exchange (a valve is open): one zone of gas, masses mF and mB, temperature T, pressure p.
+#  The mass and energy balances are advanced explicitly with sub-steps of at most 20 microseconds.
+#  Closed cycle (both valves shut): the first-law two-zone model of Heywood, chapter 14 (cycle simulation) and
+#  Ferguson and Kirkpatrick chapter 4: an unburned zone compressed isentropically (variable
+#  gamma) and a burned zone in chemical equilibrium, sharing one pressure. Mass moves from the
+#  unburned to the burned zone by the Wiebe (1955) mass fraction burned. Each crank step solves
+#  two equations for the new pressure and the burned (or single) zone temperature:
+#    volume:  V = (mu Ru Tu + mb Rb Tb) / p
+#    energy:  mu uu + mb ub = U_old - 0.5 (p_old + p) dV - Q_wall - Q_incomplete
+#  The closed phase is written in EngD (value and tangent) arithmetic. The tangent is the
+#  derivative with respect to spark advance, so the sensitivity of indicated work to spark
+#  timing comes from the same code that produces the work.
+#
+# Heat transfer: Woschni (1967), as given in Heywood, chapter 12:
+#   h = 3.26 B^-0.2 p^0.8 T^-0.55 w^0.8 (W/m^2 K, p in kPa),
+#   w = C1 Sp + C2 (Vd Tr / (pr Vr)) (p - p_motored).
+# Knock: Livengood and Wu (1955) integral of dt / tau, with the induction time
+#   tau = 17.68 (ON/100)^3.402 p^-1.7 exp(3800 / T) ms, p in atm (Douaud and Eyzat, SAE 780080).
+
+import engine.eng_util { ENG_PI, ENG_RU, eng_rad, eng_abs, eng_max, eng_min, eng_clamp }
+import engine.eng_dual { EngD, eng_dc, eng_dvar, eng_da, eng_ds, eng_dm, eng_dq, eng_dk, eng_dp, eng_dneg, eng_dexp, eng_dlog, eng_dsqrt, eng_dpow, eng_dmaxk, eng_dmink }
+import engine.eng_thermo { eng_lhv, eng_bt_x, ENG_SP_N2, ENG_SP_O2, ENG_SP_OH, ENG_SP_H, ENG_SP_O, ENG_SP_NO }
+import engine.eng_gas { EngFluid, EngBP, EngGasP, eng_gas_props, eng_gas_temp_from_u, eng_mix_d, eng_bt_d, eng_gas_gamma }
+import engine.eng_geom { EngGeom, eng_vol, eng_x, eng_wrap360 }
+import engine.eng_params { EngParams }
+import engine.eng_valve { eng_area_i, eng_area_e, eng_orifice }
+
+export struct EngCyl {
+    mode: i32,
+    # gas-exchange state (single zone)
+    mF: f64,
+    mB: f64,
+    T: f64,
+    p: f64,
+    # closed-phase state (value and spark tangent)
+    pd: EngD,
+    tud: EngD,
+    tbd: EngD,
+    mbd: EngD,
+    wd: EngD,
+    knd: EngD,
+    qhd: EngD,
+    qid: EngD,
+    xbd: EngD,
+    advd: EngD,
+    mtot: f64,
+    yfu: f64,
+    pr: f64,
+    tr: f64,
+    vr: f64,
+    fuel_on: i32,
+    # flows this step, signed into the cylinder, to be applied to the manifolds
+    dmF_i: f64,
+    dmB_i: f64,
+    dh_i: f64,
+    dmF_e: f64,
+    dmB_e: f64,
+    dh_e: f64,
+    # cycle accumulators
+    w_cyc: f64,
+    w_gross: f64,
+    q_ht: f64,
+    q_inc: f64,
+    h_in: f64,
+    h_out: f64,
+    m_in: f64,
+    m_out: f64,
+    fuel_in: f64,
+    fuel_out: f64,
+    p_max: f64,
+    t_max: f64,
+    kn_end: f64,
+    xb_end: f64,
+    tex_num: f64,
+    tex_den: f64,
+    m_ivc: f64,
+    mf_ivc: f64,
+    p_ivc: f64,
+    t_ivc: f64,
+    u_start: f64,
+    soc_used: f64,
+    th_ivc: f64,
+    th_evo: f64,
+    m_no: f64,
+    no_end: f64
+}
+
+# Boundary and control data for one crank step.
+export struct EngCtx {
+    p_i: f64,
+    t_i: f64,
+    yf_i: f64,
+    p_e: f64,
+    t_e: f64,
+    yf_e: f64,
+    adv: EngD,
+    t_cool: f64,
+    omega: f64,
+    pcc: f64,
+    fuel_on: i32,
+    eta_c: f64
+}
+
+export function eng_cyl_init(g: EngGeom, fl: EngFluid, p: f64, T: f64, theta: f64) -> EngCyl {
+    let v: f64 = eng_vol(g, theta)
+    let gp: EngGasP = eng_gas_props(fl, 0.0, 1.0, T, p)
+    let m: f64 = p * v / (gp.r * T)
+    let z: EngD = eng_dc(0.0)
+    return EngCyl {
+        mode: 0, mF: 0.0, mB: m, T: T, p: p,
+        pd: z, tud: z, tbd: z, mbd: z, wd: z, knd: z, qhd: z, qid: z, xbd: z, advd: z,
+        mtot: 0.0, yfu: 1.0, pr: p, tr: T, vr: v, fuel_on: 1,
+        dmF_i: 0.0, dmB_i: 0.0, dh_i: 0.0, dmF_e: 0.0, dmB_e: 0.0, dh_e: 0.0,
+        w_cyc: 0.0, w_gross: 0.0, q_ht: 0.0, q_inc: 0.0, h_in: 0.0, h_out: 0.0, m_in: 0.0, m_out: 0.0,
+        fuel_in: 0.0, fuel_out: 0.0, p_max: 0.0, t_max: 0.0, kn_end: 0.0, xb_end: 0.0, tex_num: 0.0, tex_den: 0.0,
+        m_ivc: 0.0, mf_ivc: 0.0, p_ivc: 0.0, t_ivc: 0.0, u_start: 0.0, soc_used: 0.0, th_ivc: 0.0, th_evo: 0.0, m_no: 0.0, no_end: 0.0
+    }
+}
+
+# Reset the per-cycle accumulators.
+export function eng_cyl_reset_cycle(e: ptr<EngCyl>) -> void {
+    e.w_cyc = 0.0
+    e.w_gross = 0.0
+    e.q_ht = 0.0
+    e.q_inc = 0.0
+    e.h_in = 0.0
+    e.h_out = 0.0
+    e.m_in = 0.0
+    e.m_out = 0.0
+    e.fuel_in = 0.0
+    e.fuel_out = 0.0
+    e.p_max = 0.0
+    e.t_max = 0.0
+    e.tex_num = 0.0
+    e.tex_den = 0.0
+}
+
+# ---- Heat transfer ------------------------------------------------------------------------
+
+# Effective wall temperature, area weighted over head, piston and liner.
+export function eng_wall_temp(g: EngGeom, pr: EngParams, t_cool: f64, x: f64) -> f64 {
+    let ah: f64 = g.ap * pr.area_head
+    let ap: f64 = g.ap
+    let al: f64 = ENG_PI * g.bore * (x + g.vc / g.ap)
+    return (ah * (t_cool + pr.dt_head) + ap * (t_cool + pr.dt_piston) + al * (t_cool + pr.dt_liner)) / (ah + ap + al)
+}
+
+export function eng_wall_area(g: EngGeom, pr: EngParams, x: f64) -> f64 {
+    return g.ap * pr.area_head + g.ap + ENG_PI * g.bore * (x + g.vc / g.ap)
+}
+
+# Woschni heat transfer coefficient, f64 (gas exchange).
+function eng_woschni_ge(g: EngGeom, pr: EngParams, p: f64, T: f64, sp: f64) -> f64 {
+    let w: f64 = pr.w_c1_ge * sp
+    return 3.26 * pow(g.bore, -0.2) * pow(p / 1000.0, 0.8) * pow(T, -0.55) * pow(w, 0.8)
+}
+
+# Woschni heat transfer coefficient, dual (closed cycle).
+function eng_woschni_d(g: EngGeom, pr: EngParams, p: EngD, T: EngD, sp: f64, v: f64, vr: f64, pr_ref: f64, tr_ref: f64, burning: bool) -> EngD {
+    let mut w: EngD = eng_dc(pr.w_c1_ce * sp)
+    if burning {
+        let pmot: f64 = pr_ref * pow(vr / v, pr.n_poly)
+        let dp: EngD = eng_dmaxk(eng_dp(p, 0.0 - pmot), 0.0)
+        let k: f64 = pr.w_c2 * g.vd * tr_ref / (pr_ref * vr)
+        w = eng_da(w, eng_dk(dp, k))
+    }
+    let a: EngD = eng_dpow(eng_dk(p, 0.001), 0.8)
+    let b: EngD = eng_dpow(T, -0.55)
+    let c: EngD = eng_dpow(eng_dmaxk(w, 1.0e-3), 0.8)
+    return eng_dk(eng_dm(eng_dm(a, b), c), 3.26 * pow(g.bore, -0.2))
+}
+
+# ---- Wiebe heat release -------------------------------------------------------------------
+
+# Mass fraction burned for u = (theta - theta0) / duration, normalised so that x(1) = 1.
+export function eng_wiebe_d(u: EngD, a: f64, m: f64) -> EngD {
+    if u.v <= 0.0 {
+        return eng_dc(0.0)
+    }
+    if u.v >= 1.0 {
+        return eng_dc(1.0)
+    }
+    let z: EngD = eng_dpow(u, m + 1.0)
+    let x: EngD = eng_dk(eng_dp(eng_dneg(eng_dexp(eng_dk(z, 0.0 - a))), 1.0), 1.0 / (1.0 - exp(0.0 - a)))
+    return x
+}
+
+# Mass fraction burned, f64.
+export function eng_wiebe(u: f64, a: f64, m: f64) -> f64 {
+    if u <= 0.0 {
+        return 0.0
+    }
+    if u >= 1.0 {
+        return 1.0
+    }
+    return (1.0 - exp(0.0 - a * pow(u, m + 1.0))) / (1.0 - exp(0.0 - a))
+}
+
+# Combustion efficiency against equivalence ratio: eta_c0 for phi <= 1.0 and lean to lambda 1.2
+# falling with the square of the excess air beyond that (an assumption of the shape found in Heywood, chapter 3,
+# for lean combustion efficiency); rich operation already loses chemical energy to CO and H2 in the
+# equilibrium products, so no further reduction is applied.
+export function eng_eta_c(pr: EngParams, phi: f64) -> f64 {
+    let lam: f64 = 1.0 / eng_max(phi, 0.05)
+    if lam <= 1.2 {
+        return pr.eta_c0
+    }
+    let x: f64 = lam - 1.2
+    return eng_max(0.5, pr.eta_c0 - 0.6 * x * x)
+}
+
+# ---- Nitric oxide (extended Zeldovich) ----------------------------------------------------
+
+# Rate of change of the NO concentration in mol/cm^3/s for a burned gas at (T, p) with the
+# current concentration cno (mol/cm^3). Equilibrium O, OH, H, N2, O2 and NO come from the burned-gas
+# table (partial equilibrium of the radicals, equilibrium N from the first reaction).
+# Rate constants in cm^3/(mol s), Heywood Table 11.1 after Hanson and Salimian:
+#   O + N2 = NO + N   k1+ = 7.6e13 exp(-38000/T)        k1- = 1.6e13
+#   N + O2 = NO + O   k2+ = 6.4e9 T exp(-3150/T)        k2- = 1.5e9 T exp(-19500/T)
+#   N + OH = NO + H   k3+ = 4.1e13                      k3- = 2.0e14 exp(-23650/T)
+# d[NO]/dt = 2 R1 (1 - a^2) / (1 + a K), a = [NO]/[NO]e, K = R1 / (R2 + R3), with
+# R1 = k1+ [O]e [N2]e, R2 = k2- [NO]e [O]e, R3 = k3- [NO]e [H]e (Heywood, chapter 11).
+export function eng_no_rate(fl: EngFluid, T: f64, p: f64, cno: f64) -> f64 {
+    let cm: f64 = p / (8.314462618 * T) * 1.0e-6
+    let xo: f64 = eng_bt_x(fl.bt, T, p, fl.phi, ENG_SP_O)
+    let xh: f64 = eng_bt_x(fl.bt, T, p, fl.phi, ENG_SP_H)
+    let xn2: f64 = eng_bt_x(fl.bt, T, p, fl.phi, ENG_SP_N2)
+    let xno: f64 = eng_bt_x(fl.bt, T, p, fl.phi, ENG_SP_NO)
+    let co: f64 = xo * cm
+    let ch: f64 = xh * cm
+    let cn2: f64 = xn2 * cm
+    let cnoe: f64 = xno * cm
+    if cnoe <= 0.0 or co <= 0.0 {
+        return 0.0
+    }
+    let k1p: f64 = 7.6e13 * exp(-38000.0 / T)
+    let k2m: f64 = 1.5e9 * T * exp(-19500.0 / T)
+    let k3m: f64 = 2.0e14 * exp(-23650.0 / T)
+    let r1: f64 = k1p * co * cn2
+    let r2: f64 = k2m * cnoe * co
+    let r3: f64 = k3m * cnoe * ch
+    let kk: f64 = r1 / (r2 + r3)
+    let a: f64 = cno / cnoe
+    return 2.0 * r1 * (1.0 - a * a) / (1.0 + a * kk)
+}
+
+# ---- Closed-cycle step (dual arithmetic) ---------------------------------------------------
+
+# Begin the closed cycle from the gas-exchange state.
+export function eng_cyl_close(e: ptr<EngCyl>, g: EngGeom, fl: EngFluid, ctx: EngCtx, theta: f64) -> void {
+    let m: f64 = e.mF + e.mB
+    e.mode = 1
+    e.mtot = m
+    e.yfu = e.mF / m
+    e.pd = eng_dc(e.p)
+    e.tud = eng_dc(e.T)
+    e.tbd = eng_dc(e.T)
+    e.mbd = eng_dc(0.0)
+    e.wd = eng_dc(0.0)
+    e.knd = eng_dc(0.0)
+    e.qhd = eng_dc(0.0)
+    e.qid = eng_dc(0.0)
+    e.xbd = eng_dc(0.0)
+    e.advd = ctx.adv
+    e.m_no = 0.0
+    e.pr = e.p
+    e.tr = e.T
+    e.vr = eng_vol(g, theta)
+    e.fuel_on = ctx.fuel_on
+    e.m_ivc = m
+    e.th_ivc = theta
+    e.p_ivc = e.p
+    e.t_ivc = e.T
+    e.mf_ivc = e.mF
+    e.p_ivc = e.p
+    e.t_ivc = e.T
+}
+
+# Return to the single-zone representation (exhaust valve opening).
+export function eng_cyl_open(e: ptr<EngCyl>, g: EngGeom, fl: EngFluid, theta: f64) -> void {
+    let mu: f64 = e.mtot - e.mbd.v
+    let p: f64 = e.pd.v
+    let mut u_tot: f64 = 0.0
+    let mut tguess: f64 = e.tbd.v
+    if mu > 1.0e-12 * e.mtot {
+        let ub: EngBP = eng_mix_d(fl, e.yfu, e.tud, e.pd)
+        u_tot = u_tot + mu * ub.u.v
+    } else {
+        tguess = e.tbd.v
+    }
+    if e.mbd.v > 1.0e-12 * e.mtot {
+        let bb: EngBP = eng_bt_d(fl, e.tbd, e.pd, fl.phi)
+        u_tot = u_tot + e.mbd.v * bb.u.v
+    } else {
+        tguess = e.tud.v
+    }
+    e.mF = mu * e.yfu
+    e.mB = mu * (1.0 - e.yfu) + e.mbd.v
+    let m: f64 = e.mF + e.mB
+    e.T = eng_gas_temp_from_u(fl, e.mF, e.mB, u_tot / m, p, tguess)
+    let gp: EngGasP = eng_gas_props(fl, e.mF, e.mB, e.T, p)
+    e.p = m * gp.r * e.T / eng_vol(g, theta)
+    e.mode = 0
+    e.th_evo = theta
+    e.no_end = e.m_no
+    e.kn_end = e.knd.v
+    e.xb_end = e.mbd.v / e.mtot
+}
+
+# Residuals of the two-zone step. Unknowns p, Tu, Tb. r1 is the volume balance, r2 the total
+# energy balance, r3 the energy balance of the unburned zone (mass leaves it at its own
+# enthalpy). All are made dimensionless.
+struct EngRes {
+    r1: EngD,
+    r2: EngD
+}
+
+struct EngRes3 {
+    r1: EngD,
+    r2: EngD,
+    r3: EngD
+}
+
+function eng_res_burn3(fl: EngFluid, yfu: f64, mu_o: EngD, mu: EngD, mb_o: EngD, mb: EngD, mixu_o: EngBP, mixb_o: EngBP, vu_o: EngD, vb_o: EngD, tu: EngD, tb: EngD, p: EngD, p_o: EngD, v1: f64, qu: EngD, qb: EngD, mtot: f64) -> EngRes3 {
+    let mixu: EngBP = eng_mix_d(fl, yfu, tu, p)
+    let mixb: EngBP = eng_bt_d(fl, tb, p, fl.phi)
+    let vu: EngD = eng_dq(eng_dm(eng_dm(mu, mixu.r), tu), p)
+    let vb: EngD = eng_dq(eng_dm(eng_dm(mb, mixb.r), tb), p)
+    let r1: EngD = eng_dk(eng_ds(eng_dc(v1), eng_da(vu, vb)), 1.0 / v1)
+    let pm: EngD = eng_dk(eng_da(p_o, p), 0.5)
+    let hav: EngD = eng_dk(eng_da(mixu_o.h, mixu.h), 0.5)
+    # Unburned zone: d(mu uu) = hu d(mu) - p dVu - Qu. Mass leaves at its own enthalpy.
+    let dmu: EngD = eng_ds(mu, mu_o)
+    let e3a: EngD = eng_ds(eng_dm(mu, mixu.u), eng_dm(mu_o, mixu_o.u))
+    let e3b: EngD = eng_ds(e3a, eng_dm(hav, dmu))
+    let e3c: EngD = eng_da(e3b, eng_dm(pm, eng_ds(vu, vu_o)))
+    let r3: EngD = eng_dk(eng_da(e3c, qu), 1.0e-6 / eng_max(mu.v, 1.0e-12 * mtot))
+    # Burned zone: d(mb ub) = hu d(mb) - p dVb - Qb. Written on its own and divided by the burned
+    # mass, so that it stays well conditioned when the burned zone is tiny. The sum of the two
+    # zone balances is the total energy balance.
+    let eb1: EngD = eng_ds(eng_dm(mb, mixb.u), eng_dm(mb_o, mixb_o.u))
+    let eb2: EngD = eng_ds(eb1, eng_dm(hav, eng_ds(mb, mb_o)))
+    let eb3: EngD = eng_da(eb2, eng_dm(pm, eng_ds(vb, vb_o)))
+    let rb: EngD = eng_dk(eng_da(eb3, qb), 1.0e-6 / eng_max(mb.v, 1.0e-12 * mtot))
+    return EngRes3 { r1: r1, r2: rb, r3: r3 }
+}
+
+# Burned zone alone (the unburned zone is used up). Unknowns p, Tb.
+function eng_res_burn2(fl: EngFluid, mb: EngD, tb: EngD, p: EngD, p_o: EngD, v1: f64, dv: f64, rhs0: EngD, qtot: EngD, mtot: f64) -> EngRes {
+    let mixb: EngBP = eng_bt_d(fl, tb, p, fl.phi)
+    let vol: EngD = eng_dq(eng_dm(eng_dm(mb, mixb.r), tb), p)
+    let r1: EngD = eng_dk(eng_ds(eng_dc(v1), vol), 1.0 / v1)
+    let pm: EngD = eng_dk(eng_da(p_o, p), 0.5)
+    let rhs: EngD = eng_ds(eng_ds(rhs0, eng_dk(pm, dv)), qtot)
+    let r2: EngD = eng_dk(eng_ds(eng_dm(mb, mixb.u), rhs), 1.0 / (mtot * 1.0e6))
+    return EngRes { r1: r1, r2: r2 }
+}
+
+struct EngX3 {
+    x: f64,
+    y: f64,
+    z: f64
+}
+
+# Solve the 3x3 system A x = b by Cramer's rule (a row-major, nine entries).
+function eng_solve3(a11: f64, a12: f64, a13: f64, a21: f64, a22: f64, a23: f64, a31: f64, a32: f64, a33: f64, b1: f64, b2: f64, b3: f64) -> EngX3 {
+    let det: f64 = a11 * (a22 * a33 - a23 * a32) - a12 * (a21 * a33 - a23 * a31) + a13 * (a21 * a32 - a22 * a31)
+    let dx: f64 = b1 * (a22 * a33 - a23 * a32) - a12 * (b2 * a33 - a23 * b3) + a13 * (b2 * a32 - a22 * b3)
+    let dy: f64 = a11 * (b2 * a33 - a23 * b3) - b1 * (a21 * a33 - a23 * a31) + a13 * (a21 * b3 - b2 * a31)
+    let dz: f64 = a11 * (a22 * b3 - b2 * a32) - a12 * (a21 * b3 - b2 * a31) + b1 * (a21 * a32 - a22 * a31)
+    return EngX3 { x: dx / det, y: dy / det, z: dz / det }
+}
+
+# Residual before combustion: unknowns p, Tu, one zone.
+function eng_res_pre(fl: EngFluid, yfu: f64, m: f64, tu: EngD, p: EngD, p_o: EngD, v1: f64, dv: f64, rhs0: EngD, qtot: EngD) -> EngRes {
+    let mix: EngBP = eng_mix_d(fl, yfu, tu, p)
+    let vol: EngD = eng_dq(eng_dm(eng_dm(eng_dc(m), mix.r), tu), p)
+    let r1: EngD = eng_dk(eng_ds(eng_dc(v1), vol), 1.0 / v1)
+    let pm: EngD = eng_dk(eng_da(p_o, p), 0.5)
+    let rhs: EngD = eng_ds(eng_ds(rhs0, eng_dk(pm, dv)), qtot)
+    let r2: EngD = eng_dk(eng_ds(eng_dm(eng_dc(m), mix.u), rhs), 1.0 / (m * 1.0e6))
+    return EngRes { r1: r1, r2: r2 }
+}
+
+# Advance one closed-cycle step from local crank angle th0 by dth degrees.
+export function eng_closed_step(e: ptr<EngCyl>, g: EngGeom, pr: EngParams, fl: EngFluid, ctx: EngCtx, th0: f64) -> void {
+    let dth: f64 = pr.dtheta
+    let th1: f64 = th0 + dth
+    let v0: f64 = eng_vol(g, th0)
+    let v1: f64 = eng_vol(g, th1)
+    let dv: f64 = v1 - v0
+    let dt: f64 = eng_rad(dth) / ctx.omega
+    let mtot: f64 = e.mtot
+    let yfu: f64 = e.yfu
+    let p_o: EngD = e.pd
+    let tu_o: EngD = e.tud
+    let tb_o: EngD = e.tbd
+    let mb_o: EngD = e.mbd
+    let mu_o: EngD = eng_ds(eng_dc(mtot), mb_o)
+
+    # Mass fraction burned at the end of the step. Spark advance in degrees before TDC; the
+    # burn starts ign_delay degrees after the spark.
+    let soc: EngD = eng_dp(eng_dneg(e.advd), pr.ign_delay)
+    let mut xb1: EngD = eng_dc(0.0)
+    if e.fuel_on == 1 and yfu > 1.0e-6 {
+        let u: EngD = eng_dk(eng_dp(eng_dneg(soc), th1), 1.0 / pr.burn_dur)
+        xb1 = eng_wiebe_d(u, pr.wiebe_a, pr.wiebe_m)
+    }
+    if xb1.v < e.xbd.v {
+        xb1 = e.xbd
+    }
+    if xb1.v > 1.0 - 1.0e-5 {
+        xb1 = eng_dc(1.0)
+    }
+    let burning: bool = xb1.v > 0.0
+    let mb_n: EngD = eng_dk(xb1, mtot)
+
+    # Wall heat transfer from the state at the start of the step.
+    let x0: f64 = eng_x(g, th0)
+    let tw: f64 = eng_wall_temp(g, pr, ctx.t_cool, x0)
+    let aw: f64 = eng_wall_area(g, pr, x0)
+    let sp: f64 = 2.0 * g.stroke * ctx.omega / (2.0 * ENG_PI)
+    let mixu_o: EngBP = eng_mix_d(fl, yfu, tu_o, p_o)
+    let mixb_o: EngBP = eng_bt_d(fl, tb_o, p_o, fl.phi)
+    let rav: EngD = eng_dk(eng_da(eng_dm(mu_o, mixu_o.r), eng_dm(mb_o, mixb_o.r)), 1.0 / mtot)
+    let tgas: EngD = eng_dq(eng_dk(p_o, v0), eng_dk(rav, mtot))
+    let hc: EngD = eng_woschni_d(g, pr, p_o, tgas, sp, v0, e.vr, e.pr, e.tr, mb_o.v > 0.0 or burning)
+    let qdot: EngD = eng_dk(eng_dm(hc, eng_dp(tgas, 0.0 - tw)), aw)
+    let q: EngD = eng_dk(qdot, dt * pr.ht_scale)
+
+    # Incomplete combustion: the fuel energy of the mass that burns in this step, times (1 - eta_c).
+    let dmb: EngD = eng_ds(mb_n, mb_o)
+    let fuel_burnt: EngD = eng_dk(dmb, yfu * fl.fr.yf)
+    # Real gas: the withheld fuel energy (1 - eta_c). Ideal gas: the heat added, eta_c times the
+    # fuel energy, entering as a negative loss.
+    let mut qinc: EngD = eng_dk(fuel_burnt, (1.0 - ctx.eta_c) * eng_lhv(fl.th))
+    if fl.gm == 1 {
+        qinc = eng_dk(fuel_burnt, 0.0 - ctx.eta_c * eng_lhv(fl.th))
+    }
+    let qtot: EngD = eng_da(q, qinc)
+
+    let u_old: EngD = eng_da(eng_dm(mu_o, mixu_o.u), eng_dm(mb_o, mixb_o.u))
+    let mut p_n: EngD = p_o
+    let mut tu_n: EngD = tu_o
+    let mut tb_n: EngD = tb_o
+    let mu_n: EngD = eng_ds(eng_dc(mtot), mb_n)
+
+    if mb_n.v <= 0.0 and mb_o.v <= 0.0 {
+        # One zone, unburned.
+        let mut pg: f64 = p_o.v * pow(v0 / v1, 1.3)
+        let mut tg: f64 = tu_o.v * pow(v0 / v1, 0.3)
+        let mut pn: EngD = EngD { v: pg, d: p_o.d }
+        let mut tn: EngD = EngD { v: tg, d: tu_o.d }
+        for it in 0 to 12 {
+            let f: EngRes = eng_res_pre(fl, yfu, mtot, tn, pn, p_o, v1, dv, u_old, qtot)
+            let hp: f64 = pn.v * 1.0e-6
+            let ht: f64 = 1.0e-3 * tn.v
+            let fp: EngRes = eng_res_pre(fl, yfu, mtot, tn, EngD { v: pn.v + hp, d: pn.d }, p_o, v1, dv, u_old, qtot)
+            let ft: EngRes = eng_res_pre(fl, yfu, mtot, EngD { v: tn.v + ht, d: tn.d }, pn, p_o, v1, dv, u_old, qtot)
+            let a11: f64 = (fp.r1.v - f.r1.v) / hp
+            let a12: f64 = (ft.r1.v - f.r1.v) / ht
+            let a21: f64 = (fp.r2.v - f.r2.v) / hp
+            let a22: f64 = (ft.r2.v - f.r2.v) / ht
+            let det: f64 = a11 * a22 - a12 * a21
+            let dp_v: f64 = (a22 * f.r1.v - a12 * f.r2.v) / det
+            let dt_v: f64 = (a11 * f.r2.v - a21 * f.r1.v) / det
+            let dp_d: f64 = (a22 * f.r1.d - a12 * f.r2.d) / det
+            let dt_d: f64 = (a11 * f.r2.d - a21 * f.r1.d) / det
+            pn = EngD { v: pn.v - dp_v, d: pn.d - dp_d }
+            tn = EngD { v: tn.v - dt_v, d: tn.d - dt_d }
+            if eng_abs(dp_v) < 1.0e-9 * pn.v and eng_abs(dt_v) < 1.0e-9 * tn.v and it >= 1 {
+                break
+            }
+        }
+        p_n = pn
+        tu_n = tn
+        tb_n = tn
+    } else {
+        let mut pn: EngD = EngD { v: p_o.v * pow(v0 / v1, 1.25), d: p_o.d }
+        if dmb.v > 0.0 {
+            pn = EngD { v: pn.v * (1.0 + 4.0 * dmb.v / mtot), d: pn.d }
+        }
+        let mut tbn: EngD = EngD { v: tb_o.v, d: tb_o.d }
+        if mb_o.v <= 0.0 {
+            tbn = EngD { v: 2300.0, d: 0.0 }
+        }
+        if mu_n.v <= 1.0e-9 * mtot {
+            # Burned zone alone.
+            for it in 0 to 16 {
+                let f: EngRes = eng_res_burn2(fl, mb_n, tbn, pn, p_o, v1, dv, u_old, qtot, mtot)
+                let hp: f64 = pn.v * 1.0e-6
+                let ht: f64 = 1.0e-3 * tbn.v
+                let fp: EngRes = eng_res_burn2(fl, mb_n, tbn, EngD { v: pn.v + hp, d: pn.d }, p_o, v1, dv, u_old, qtot, mtot)
+                let ft: EngRes = eng_res_burn2(fl, mb_n, EngD { v: tbn.v + ht, d: tbn.d }, pn, p_o, v1, dv, u_old, qtot, mtot)
+                let a11: f64 = (fp.r1.v - f.r1.v) / hp
+                let a12: f64 = (ft.r1.v - f.r1.v) / ht
+                let a21: f64 = (fp.r2.v - f.r2.v) / hp
+                let a22: f64 = (ft.r2.v - f.r2.v) / ht
+                let det: f64 = a11 * a22 - a12 * a21
+                let dp_v: f64 = (a22 * f.r1.v - a12 * f.r2.v) / det
+                let dt_v: f64 = (a11 * f.r2.v - a21 * f.r1.v) / det
+                let dp_d: f64 = (a22 * f.r1.d - a12 * f.r2.d) / det
+                let dt_d: f64 = (a11 * f.r2.d - a21 * f.r1.d) / det
+                pn = EngD { v: pn.v - dp_v, d: pn.d - dp_d }
+                tbn = EngD { v: tbn.v - dt_v, d: tbn.d - dt_d }
+                if eng_abs(dp_v) < 1.0e-9 * pn.v and eng_abs(dt_v) < 1.0e-9 * tbn.v and it >= 1 {
+                    break
+                }
+            }
+            p_n = pn
+            tb_n = tbn
+            tu_n = tu_o
+        } else {
+            # Two zones. Unknowns p, Tu, Tb.
+            let vu_o: EngD = eng_dq(eng_dm(eng_dm(mu_o, mixu_o.r), tu_o), p_o)
+            let vb_o: EngD = eng_dq(eng_dm(eng_dm(mb_o, mixb_o.r), tb_o), p_o)
+            let qu: EngD = eng_dm(q, eng_dk(eng_da(mu_o, mu_n), 0.5 / mtot))
+            let qb: EngD = eng_da(eng_ds(q, qu), qinc)
+            let mut tun: EngD = EngD { v: tu_o.v * pow(pn.v / p_o.v, 0.27), d: tu_o.d }
+            for it in 0 to 20 {
+                let f: EngRes3 = eng_res_burn3(fl, yfu, mu_o, mu_n, mb_o, mb_n, mixu_o, mixb_o, vu_o, vb_o, tun, tbn, pn, p_o, v1, qu, qb, mtot)
+                let hp: f64 = pn.v * 1.0e-6
+                let hu: f64 = 1.0e-3 * tun.v
+                let hb: f64 = 1.0e-3 * tbn.v
+                let fp: EngRes3 = eng_res_burn3(fl, yfu, mu_o, mu_n, mb_o, mb_n, mixu_o, mixb_o, vu_o, vb_o, tun, tbn, EngD { v: pn.v + hp, d: pn.d }, p_o, v1, qu, qb, mtot)
+                let fu: EngRes3 = eng_res_burn3(fl, yfu, mu_o, mu_n, mb_o, mb_n, mixu_o, mixb_o, vu_o, vb_o, EngD { v: tun.v + hu, d: tun.d }, tbn, pn, p_o, v1, qu, qb, mtot)
+                let fb: EngRes3 = eng_res_burn3(fl, yfu, mu_o, mu_n, mb_o, mb_n, mixu_o, mixb_o, vu_o, vb_o, tun, EngD { v: tbn.v + hb, d: tbn.d }, pn, p_o, v1, qu, qb, mtot)
+                let sv: EngX3 = eng_solve3((fp.r1.v - f.r1.v) / hp, (fu.r1.v - f.r1.v) / hu, (fb.r1.v - f.r1.v) / hb, (fp.r2.v - f.r2.v) / hp, (fu.r2.v - f.r2.v) / hu, (fb.r2.v - f.r2.v) / hb, (fp.r3.v - f.r3.v) / hp, (fu.r3.v - f.r3.v) / hu, (fb.r3.v - f.r3.v) / hb, f.r1.v, f.r2.v, f.r3.v)
+                let sd: EngX3 = eng_solve3((fp.r1.v - f.r1.v) / hp, (fu.r1.v - f.r1.v) / hu, (fb.r1.v - f.r1.v) / hb, (fp.r2.v - f.r2.v) / hp, (fu.r2.v - f.r2.v) / hu, (fb.r2.v - f.r2.v) / hb, (fp.r3.v - f.r3.v) / hp, (fu.r3.v - f.r3.v) / hu, (fb.r3.v - f.r3.v) / hb, f.r1.d, f.r2.d, f.r3.d)
+                # Backtracking on the residual norm keeps a large burn step (a short burn with a coarse
+                # crank step) from throwing the iterate out of the property range.
+                let n0: f64 = f.r1.v * f.r1.v + f.r2.v * f.r2.v + f.r3.v * f.r3.v
+                let mut lam: f64 = 1.0
+                for ls in 0 to 8 {
+                    let pt: f64 = pn.v - lam * sv.x
+                    let ut: f64 = tun.v - lam * eng_clamp(sv.y, -300.0, 300.0)
+                    let bt: f64 = eng_clamp(tbn.v - lam * eng_clamp(sv.z, -400.0, 400.0), 900.0, 3600.0)
+                    if pt > 1.0e3 and ut > 250.0 and ut < 3500.0 {
+                        let ft: EngRes3 = eng_res_burn3(fl, yfu, mu_o, mu_n, mb_o, mb_n, mixu_o, mixb_o, vu_o, vb_o, EngD { v: ut, d: tun.d }, EngD { v: bt, d: tbn.d }, EngD { v: pt, d: pn.d }, p_o, v1, qu, qb, mtot)
+                        let n1: f64 = ft.r1.v * ft.r1.v + ft.r2.v * ft.r2.v + ft.r3.v * ft.r3.v
+                        if n1 < n0 or n0 < 1.0e-24 {
+                            break
+                        }
+                    }
+                    lam = lam * 0.5
+                }
+                pn = EngD { v: pn.v - lam * sv.x, d: pn.d - sd.x }
+                tun = EngD { v: tun.v - lam * eng_clamp(sv.y, -300.0, 300.0), d: tun.d - sd.y }
+                tbn = EngD { v: eng_clamp(tbn.v - lam * eng_clamp(sv.z, -400.0, 400.0), 900.0, 3600.0), d: tbn.d - sd.z }
+                if lam * eng_abs(sv.x) < 1.0e-9 * pn.v and lam * eng_abs(sv.y) < 1.0e-9 * tun.v and lam * eng_abs(sv.z) < 1.0e-9 * tbn.v and it >= 2 {
+                    break
+                }
+            }
+            p_n = pn
+            tu_n = tun
+            tb_n = tbn
+        }
+    }
+
+    # Nitric oxide formation in the burned zone (value only; no tangent).
+    if e.fuel_on == 1 and mb_n.v > 0.0 and tb_n.v > 1800.0 and fl.gm == 0 {
+        let mixn: EngBP = eng_bt_d(fl, tb_n, p_n, fl.phi)
+        let vb: f64 = mb_n.v * mixn.r.v * tb_n.v / p_n.v
+        let cno: f64 = e.m_no / 0.030006 / vb * 1.0e-6
+        let rate: f64 = eng_no_rate(fl, tb_n.v, p_n.v, cno)
+        e.m_no = eng_max(0.0, e.m_no + rate * 1.0e6 * vb * 0.030006 * dt)
+    }
+
+    # Work and knock integral.
+    let pm: EngD = eng_dk(eng_da(p_o, p_n), 0.5)
+    let dw: EngD = eng_dk(pm, dv)
+    e.wd = eng_da(e.wd, dw)
+    e.w_cyc = e.w_cyc + dw.v
+    if th0 >= -180.0 and th0 < 180.0 {
+        e.w_gross = e.w_gross + dw.v
+    }
+    e.q_ht = e.q_ht + q.v
+    e.q_inc = e.q_inc + qinc.v
+    e.qhd = eng_da(e.qhd, q)
+    e.qid = eng_da(e.qid, qinc)
+    if mu_n.v > 1.0e-9 * mtot {
+        let tm: EngD = eng_dk(eng_da(tu_o, tu_n), 0.5)
+        let pa: EngD = eng_dk(pm, 1.0 / 101325.0)
+        let tau_ms: EngD = eng_dk(eng_dm(eng_dpow(pa, -1.7), eng_dexp(eng_dq(eng_dc(3800.0), tm))), 17.68 * pow(pr.octane / 100.0, 3.402))
+        e.knd = eng_da(e.knd, eng_dk(eng_dq(eng_dc(dt), eng_dk(tau_ms, 0.001)), 1.0))
+    }
+    e.pd = p_n
+    e.tud = tu_n
+    e.tbd = tb_n
+    e.mbd = mb_n
+    e.xbd = xb1
+    if p_n.v > e.p_max {
+        e.p_max = p_n.v
+    }
+    if tb_n.v > e.t_max {
+        e.t_max = tb_n.v
+    }
+    e.p = p_n.v
+    e.T = tb_n.v
+}
+
+# ---- Gas exchange step (f64) --------------------------------------------------------------
+
+# Advance one crank step with at least one valve open.
+export function eng_gas_exchange_step(e: ptr<EngCyl>, g: EngGeom, pr: EngParams, fl: EngFluid, ctx: EngCtx, th0: f64) -> void {
+    let dth: f64 = pr.dtheta
+    let dt: f64 = eng_rad(dth) / ctx.omega
+    let mut ns: i32 = 1 + (dt / pr.dt_sub) as i32
+    if ns > 64 {
+        ns = 64
+    }
+    let dts: f64 = dt / (ns as f64)
+    let sp: f64 = 2.0 * g.stroke * ctx.omega / (2.0 * ENG_PI)
+    e.dmF_i = 0.0
+    e.dmB_i = 0.0
+    e.dh_i = 0.0
+    e.dmF_e = 0.0
+    e.dmB_e = 0.0
+    e.dh_e = 0.0
+    let fi: EngGasP = eng_gas_props(fl, ctx.yf_i, 1.0 - ctx.yf_i, ctx.t_i, ctx.p_i)
+    let fe: EngGasP = eng_gas_props(fl, ctx.yf_e, 1.0 - ctx.yf_e, ctx.t_e, ctx.p_e)
+    let gi: f64 = fi.cp / (fi.cp - fi.r)
+    let ge: f64 = fe.cp / (fe.cp - fe.r)
+    for s in 0 to ns {
+        let ths: f64 = th0 + dth * ((s as f64) + 0.5) / (ns as f64)
+        let va: f64 = eng_vol(g, th0 + dth * (s as f64) / (ns as f64))
+        let vb: f64 = eng_vol(g, th0 + dth * ((s as f64) + 1.0) / (ns as f64))
+        let ai: f64 = eng_area_i(pr, ths)
+        let ae: f64 = eng_area_e(pr, ths)
+        let mut m: f64 = e.mF + e.mB
+        let gc: EngGasP = eng_gas_props(fl, e.mF, e.mB, e.T, e.p)
+        let gam: f64 = gc.cp / (gc.cp - gc.r)
+        let yF: f64 = e.mF / m
+        let mut dF: f64 = 0.0
+        let mut dB: f64 = 0.0
+        let mut dH: f64 = 0.0
+        # Intake valve (positive into the cylinder).
+        if ai > 0.0 {
+            if ctx.p_i > e.p {
+                let md: f64 = eng_orifice(ai, ctx.p_i, ctx.t_i, fi.r, gi, e.p) * dts
+                dF = dF + md * ctx.yf_i
+                dB = dB + md * (1.0 - ctx.yf_i)
+                dH = dH + md * fi.h
+                e.dmF_i = e.dmF_i - md * ctx.yf_i
+                e.dmB_i = e.dmB_i - md * (1.0 - ctx.yf_i)
+                e.dh_i = e.dh_i - md * fi.h
+                e.m_in = e.m_in + md
+                e.h_in = e.h_in + md * fi.h
+                e.fuel_in = e.fuel_in + md * ctx.yf_i * fl.fr.yf
+            } else {
+                let md: f64 = eng_orifice(ai, e.p, e.T, gc.r, gam, ctx.p_i) * dts
+                dF = dF - md * yF
+                dB = dB - md * (1.0 - yF)
+                dH = dH - md * gc.h
+                e.dmF_i = e.dmF_i + md * yF
+                e.dmB_i = e.dmB_i + md * (1.0 - yF)
+                e.dh_i = e.dh_i + md * gc.h
+                e.m_in = e.m_in - md
+                e.h_in = e.h_in - md * gc.h
+                e.fuel_in = e.fuel_in - md * yF * fl.fr.yf
+            }
+        }
+        # Exhaust valve (positive out of the cylinder; flows are signed into the manifold).
+        if ae > 0.0 {
+            if e.p > ctx.p_e {
+                let md: f64 = eng_orifice(ae, e.p, e.T, gc.r, gam, ctx.p_e) * dts
+                dF = dF - md * yF
+                dB = dB - md * (1.0 - yF)
+                dH = dH - md * gc.h
+                e.dmF_e = e.dmF_e + md * yF
+                e.dmB_e = e.dmB_e + md * (1.0 - yF)
+                e.dh_e = e.dh_e + md * gc.h
+                e.m_out = e.m_out + md
+                e.h_out = e.h_out + md * gc.h
+                e.fuel_out = e.fuel_out + md * yF * fl.fr.yf
+                e.tex_num = e.tex_num + md * e.T
+                e.tex_den = e.tex_den + md
+            } else {
+                let md: f64 = eng_orifice(ae, ctx.p_e, ctx.t_e, fe.r, ge, e.p) * dts
+                dF = dF + md * ctx.yf_e
+                dB = dB + md * (1.0 - ctx.yf_e)
+                dH = dH + md * fe.h
+                e.dmF_e = e.dmF_e - md * ctx.yf_e
+                e.dmB_e = e.dmB_e - md * (1.0 - ctx.yf_e)
+                e.dh_e = e.dh_e - md * fe.h
+                e.m_out = e.m_out - md
+                e.h_out = e.h_out - md * fe.h
+                e.fuel_out = e.fuel_out - md * ctx.yf_e * fl.fr.yf
+            }
+        }
+        # Wall heat transfer and work.
+        let xm: f64 = eng_x(g, ths)
+        let tw: f64 = eng_wall_temp(g, pr, ctx.t_cool, xm)
+        let aw: f64 = eng_wall_area(g, pr, xm)
+        let hc: f64 = eng_woschni_ge(g, pr, e.p, e.T, sp)
+        let q: f64 = hc * aw * (e.T - tw) * dts
+        let w: f64 = e.p * (vb - va)
+        let u_old: f64 = m * gc.u
+        let u_new: f64 = u_old + dH - w - q
+        let mF_new: f64 = e.mF + dF
+        let mB_new: f64 = e.mB + dB
+        let m_new: f64 = mF_new + mB_new
+        e.T = eng_gas_temp_from_u(fl, mF_new, mB_new, u_new / m_new, e.p, e.T)
+        let gn: EngGasP = eng_gas_props(fl, mF_new, mB_new, e.T, e.p)
+        e.mF = mF_new
+        e.mB = mB_new
+        e.p = m_new * gn.r * e.T / vb
+        e.w_cyc = e.w_cyc + w
+        e.q_ht = e.q_ht + q
+        if ths >= -180.0 and ths < 180.0 {
+            e.w_gross = e.w_gross + w
+        }
+        if e.p > e.p_max {
+            e.p_max = e.p
+        }
+    }
+}
+
+# Total internal energy of the gas in the cylinder, J (absolute, including formation energy).
+export function eng_cyl_u(e: ptr<EngCyl>, fl: EngFluid) -> f64 {
+    if e.mode == 0 {
+        let gp: EngGasP = eng_gas_props(fl, e.mF, e.mB, e.T, e.p)
+        return (e.mF + e.mB) * gp.u
+    }
+    let mu: f64 = e.mtot - e.mbd.v
+    let mut u: f64 = 0.0
+    if mu > 0.0 {
+        let ub: EngBP = eng_mix_d(fl, e.yfu, e.tud, e.pd)
+        u = u + mu * ub.u.v
+    }
+    if e.mbd.v > 0.0 {
+        let bb: EngBP = eng_bt_d(fl, e.tbd, e.pd, fl.phi)
+        u = u + e.mbd.v * bb.u.v
+    }
+    return u
+}
+
+# ---- Step dispatch ------------------------------------------------------------------------
+
+# Advance the cylinder one crank step from local angle th0. Opens or closes the valve state as
+# the valves dictate. Returns the pressure at the end of the step.
+export function eng_cyl_step(e: ptr<EngCyl>, g: EngGeom, pr: EngParams, fl: EngFluid, ctx: EngCtx, th0: f64) -> void {
+    let thm: f64 = th0 + pr.dtheta / 2.0
+    let ai: f64 = eng_area_i(pr, thm)
+    let ae: f64 = eng_area_e(pr, thm)
+    let open: bool = ai > 0.0 or ae > 0.0
+    e.dmF_i = 0.0
+    e.dmB_i = 0.0
+    e.dh_i = 0.0
+    e.dmF_e = 0.0
+    e.dmB_e = 0.0
+    e.dh_e = 0.0
+    if open {
+        if e.mode == 1 {
+            eng_cyl_open(e, g, fl, th0)
+        }
+        eng_gas_exchange_step(e, g, pr, fl, ctx, th0)
+    } else {
+        if e.mode == 0 {
+            eng_cyl_close(e, g, fl, ctx, th0)
+        }
+        eng_closed_step(e, g, pr, fl, ctx, th0)
+    }
+}

@@ -1,0 +1,327 @@
+# @module vehicle.brakesys
+# Brake system with hydraulic pressure lag, front and rear caliper geometry, pad friction versus
+# disc temperature with fade and slow recovery, disc heating, and three controllers: anti-lock
+# braking (ABS), traction control (TCS) and a simple stability control (ESC).
+#
+# Output torques are magnitudes. The caller applies each one against the wheel rotation and never
+# reverses a stopped wheel (see vehicle.wheelspin.spinSolve for that convention).
+# Wheel order 0 front left, 1 front right, 2 rear left, 3 rear right.
+# Yaw rate is about +Y: positive turns left. Steer is positive to the left.
+#
+# Equations (documented in docs/vehicle/drivetrain.md):
+#   disc torque      T = 2 mu(T_pad) p A r_eff              (Limpert, Brake Design and Safety;
+#                                                            Gillespie, Fundamentals of Vehicle
+#                                                            Dynamics, ch. 3)
+#   line pressure    dp/dt = (p_cmd - p) / tau
+#   pad friction     mu = mu0 g(T) (1 - dmax d),  g from cold, plateau and fade segments
+#   fade memory      dd/dt = ku max(0, (T - Tf) / 100) (1 - d) - kd d  for T < Tf (recovery)
+#   ABS              three-phase pressure modulation on the slip ratio with hysteresis: release
+#                    above the upper threshold, apply below the lower one, hold between. This is
+#                    the rule-based cycle described in the Bosch Automotive Handbook (ABS section)
+#                    and in Burckhardt, Fahrwerktechnik: Radschlupf-Regelsysteme.
+#   TCS              engine torque cut and brake torque on a spinning driven wheel
+#   ESC              neutral-steer reference yaw rate r_ref = v d / (L + K v^2), K the understeer
+#                    gradient (Gillespie ch. 6). Oversteer brakes the outer front wheel and
+#                    understeer brakes the inner rear wheel.
+# Parameter values are typical figures for a mid-size passenger car and are assumptions.
+
+import herbie.thermal { ThermalParameters, ThermalState, thermalStep }
+
+export struct BksParams {
+    frontArea: f64,
+    rearArea: f64,
+    frontRadius: f64,
+    rearRadius: f64,
+    maxLinePressure: f64,
+    rearPressureFactor: f64,
+    pressureLag: f64,
+    padMu: f64,
+    coldTemperature: f64,
+    coldDrop: f64,
+    fadeStart: f64,
+    fadeRange: f64,
+    fadeMinimum: f64,
+    damageRise: f64,
+    damageRecovery: f64,
+    damageMax: f64,
+    disc: ThermalParameters,
+    coolingSpeedGain: f64,
+    absSlip: f64,
+    absBand: f64,
+    absRelease: f64,
+    absApply: f64,
+    absMinSpeed: f64,
+    tcsSlip: f64,
+    tcsBrakeGain: f64,
+    tcsMaxBrake: f64,
+    tcsCutBand: f64,
+    wheelbase: f64,
+    understeerGradient: f64,
+    escDeadband: f64,
+    escGain: f64,
+    escMaxBrake: f64,
+    escMinSpeed: f64
+}
+
+export struct BksState {
+    pf: f64,
+    pr: f64,
+    m0: f64,
+    m1: f64,
+    m2: f64,
+    m3: f64,
+    d0: f64,
+    d1: f64,
+    d2: f64,
+    d3: f64,
+    c0: ThermalState,
+    c1: ThermalState,
+    c2: ThermalState,
+    c3: ThermalState
+}
+
+export struct BksIn {
+    pedal: f64,
+    throttle: f64,
+    frontShare: f64,
+    speed: f64,
+    w0: f64,
+    w1: f64,
+    w2: f64,
+    w3: f64,
+    k0: f64,
+    k1: f64,
+    k2: f64,
+    k3: f64,
+    yawRate: f64,
+    steer: f64,
+    ambient: f64,
+    absOn: i32,
+    tcsOn: i32,
+    escOn: i32
+}
+
+export struct BksOut {
+    state: BksState,
+    t0: f64,
+    t1: f64,
+    t2: f64,
+    t3: f64,
+    heat0: f64,
+    heat1: f64,
+    heat2: f64,
+    heat3: f64,
+    mu0: f64,
+    mu1: f64,
+    mu2: f64,
+    mu3: f64,
+    absActive: i32,
+    tcsActive: i32,
+    escActive: i32,
+    escWheel: i32,
+    engineCut: f64,
+    power: f64
+}
+
+# Mid-size passenger car, 1340 kg sprung: about 3000 N m front and 1000 N m rear at 100 bar,
+# matching the maxima used by vehicle.brakes. The disc lump is that of vehicle.presets.
+export function bksSaloon() -> BksParams {
+    return BksParams {
+        frontArea: 0.00251, rearArea: 0.00093, frontRadius: 0.14, rearRadius: 0.12,
+        maxLinePressure: 1.0e7, rearPressureFactor: 1.0, pressureLag: 0.04,
+        padMu: 0.45, coldTemperature: 150.0, coldDrop: 0.2,
+        fadeStart: 350.0, fadeRange: 300.0, fadeMinimum: 0.55,
+        damageRise: 0.002, damageRecovery: 0.0005, damageMax: 0.15,
+        disc: ThermalParameters { mass: 8.0, specificHeatCapacity: 460.0, heatTransferCoefficient: 40.0, exposedArea: 0.25 },
+        coolingSpeedGain: 0.04,
+        absSlip: 0.12, absBand: 0.03, absRelease: 25.0, absApply: 8.0, absMinSpeed: 3.0,
+        tcsSlip: 0.10, tcsBrakeGain: 4000.0, tcsMaxBrake: 600.0, tcsCutBand: 0.10,
+        wheelbase: 2.6, understeerGradient: 0.0023, escDeadband: 0.05, escGain: 4000.0, escMaxBrake: 1500.0, escMinSpeed: 5.0
+    }
+}
+
+# Copy with another rear pressure factor (brake bias) and ABS rates.
+export function bksWithBias(p: BksParams, rearPressureFactor: f64) -> BksParams {
+    return BksParams { frontArea: p.frontArea, rearArea: p.rearArea, frontRadius: p.frontRadius, rearRadius: p.rearRadius, maxLinePressure: p.maxLinePressure, rearPressureFactor: rearPressureFactor, pressureLag: p.pressureLag, padMu: p.padMu, coldTemperature: p.coldTemperature, coldDrop: p.coldDrop, fadeStart: p.fadeStart, fadeRange: p.fadeRange, fadeMinimum: p.fadeMinimum, damageRise: p.damageRise, damageRecovery: p.damageRecovery, damageMax: p.damageMax, disc: p.disc, coolingSpeedGain: p.coolingSpeedGain, absSlip: p.absSlip, absBand: p.absBand, absRelease: p.absRelease, absApply: p.absApply, absMinSpeed: p.absMinSpeed, tcsSlip: p.tcsSlip, tcsBrakeGain: p.tcsBrakeGain, tcsMaxBrake: p.tcsMaxBrake, tcsCutBand: p.tcsCutBand, wheelbase: p.wheelbase, understeerGradient: p.understeerGradient, escDeadband: p.escDeadband, escGain: p.escGain, escMaxBrake: p.escMaxBrake, escMinSpeed: p.escMinSpeed }
+}
+
+export function bksInit(p: BksParams, ambient: f64) -> BksState {
+    let t: ThermalState = ThermalState { temperature: ambient }
+    return BksState { pf: 0.0, pr: 0.0, m0: 1.0, m1: 1.0, m2: 1.0, m3: 1.0, d0: 0.0, d1: 0.0, d2: 0.0, d3: 0.0, c0: t, c1: t, c2: t, c3: t }
+}
+
+function bksClamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+function bksAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+function bksSmooth(x: f64) -> f64 {
+    let y: f64 = bksClamp(x, 0.0, 1.0)
+    return y * y * (3.0 - 2.0 * y)
+}
+
+# Pad friction factor g(T): a cold drop below coldTemperature (quadratic, full drop at 20 C),
+# a plateau, and a smooth fall to fadeMinimum over fadeRange above fadeStart.
+export function bksFrictionFactor(p: BksParams, temperature: f64) -> f64 {
+    let mut g: f64 = 1.0
+    if temperature < p.coldTemperature {
+        let x: f64 = (p.coldTemperature - temperature) / (p.coldTemperature - 20.0)
+        g = 1.0 - p.coldDrop * bksClamp(x, 0.0, 1.0) * bksClamp(x, 0.0, 1.0)
+    }
+    if temperature > p.fadeStart {
+        g = 1.0 - (1.0 - p.fadeMinimum) * bksSmooth((temperature - p.fadeStart) / p.fadeRange)
+    }
+    return g
+}
+
+export function bksPadMu(p: BksParams, temperature: f64, damage: f64) -> f64 {
+    return p.padMu * bksFrictionFactor(p, temperature) * (1.0 - p.damageMax * damage)
+}
+
+struct BksWheel {
+    mod: f64,
+    dmg: f64,
+    temp: ThermalState,
+    torque: f64,
+    heat: f64,
+    mu: f64,
+    abs: i32
+}
+
+function bksWheelStep(p: BksParams, front: bool, line: f64, mod0: f64, dmg0: f64, temp0: ThermalState, pedal: f64,
+                      slip: f64, w: f64, speed: f64, absOn: i32, extra: f64, ambient: f64, dt: f64) -> BksWheel {
+    # ABS modulation: proportional plus integral control of the slip ratio about absSlip. The integral
+    # state mod persists, the proportional term acts at once. The release and apply rates of the rule
+    # based version are kept as the rate limits of the integral state.
+    let mut m: f64 = mod0
+    let mut mEff: f64 = 1.0
+    let mut absFlag: i32 = 0
+    let lam: f64 = -slip
+    if absOn == 1 and speed > p.absMinSpeed and pedal > 0.02 {
+        let err: f64 = p.absSlip - lam
+        m = bksClamp(m + dt * bksClamp(p.absRelease * 20.0 * err, -p.absRelease, p.absApply), 0.0, 1.0)
+        mEff = bksClamp(m + p.absApply * 0.4 * err, 0.0, 1.0)
+    } else {
+        m = bksClamp(m + p.absApply * 4.0 * dt, 0.0, 1.0)
+        mEff = m
+    }
+    if mEff < 0.98 and pedal > 0.02 and absOn == 1 {
+        absFlag = 1
+    }
+    let area: f64 = if front { p.frontArea } else { p.rearArea }
+    let rad: f64 = if front { p.frontRadius } else { p.rearRadius }
+    let mu: f64 = bksPadMu(p, temp0.temperature, dmg0)
+    let driver: f64 = 2.0 * mu * line * area * rad * mEff
+    let torque: f64 = driver + extra
+    let heat: f64 = torque * bksAbs(w)
+    # Fade memory.
+    let tf: f64 = p.fadeStart
+    let mut dmg: f64 = dmg0
+    if temp0.temperature > tf {
+        dmg = dmg + dt * p.damageRise * (temp0.temperature - tf) / 100.0 * (1.0 - dmg0)
+    } else {
+        dmg = dmg - dt * p.damageRecovery * dmg0
+    }
+    dmg = bksClamp(dmg, 0.0, 1.0)
+    let cool: ThermalParameters = ThermalParameters {
+        mass: p.disc.mass, specificHeatCapacity: p.disc.specificHeatCapacity,
+        heatTransferCoefficient: p.disc.heatTransferCoefficient * (1.0 + p.coolingSpeedGain * speed),
+        exposedArea: p.disc.exposedArea
+    }
+    return BksWheel { mod: m, dmg: dmg, temp: thermalStep(temp0, cool, ambient, heat, dt), torque: torque, heat: heat, mu: mu, abs: absFlag }
+}
+
+# Extra brake torque on wheel i from the stability control. Returns the wheel index and torque.
+struct BksEsc {
+    wheel: i32,
+    torque: f64,
+    error: f64
+}
+
+export function bksEscDecision(p: BksParams, speed: f64, yawRate: f64, steer: f64) -> BksEsc {
+    if speed < p.escMinSpeed {
+        return BksEsc { wheel: -1, torque: 0.0, error: 0.0 }
+    }
+    let rRef: f64 = speed * steer / (p.wheelbase + p.understeerGradient * speed * speed)
+    let sg: f64 = if rRef < 0.0 { -1.0 } else { 1.0 }
+    let over: f64 = (yawRate - rRef) * sg
+    let under: f64 = (rRef - yawRate) * sg
+    if over > p.escDeadband {
+        let t: f64 = bksClamp(p.escGain * (over - p.escDeadband), 0.0, p.escMaxBrake)
+        # Outer front wheel: right front (1) in a left turn, left front (0) in a right turn.
+        let wheel: i32 = if sg > 0.0 { 1 } else { 0 }
+        return BksEsc { wheel: wheel, torque: t, error: over }
+    }
+    if under > p.escDeadband and bksAbs(rRef) > 0.02 {
+        let t: f64 = bksClamp(p.escGain * (under - p.escDeadband), 0.0, p.escMaxBrake)
+        # Inner rear wheel: left rear (2) in a left turn, right rear (3) in a right turn.
+        let wheel: i32 = if sg > 0.0 { 2 } else { 3 }
+        return BksEsc { wheel: wheel, torque: t, error: -under }
+    }
+    return BksEsc { wheel: -1, torque: 0.0, error: 0.0 }
+}
+
+function bksTcsTorque(p: BksParams, slip: f64, driven: bool, throttle: f64, speed: f64, on: i32) -> f64 {
+    if on == 1 and driven and throttle > 0.05 and speed > 0.5 and slip > p.tcsSlip + 0.02 {
+        return bksClamp(p.tcsBrakeGain * (slip - p.tcsSlip - 0.02), 0.0, p.tcsMaxBrake)
+    }
+    return 0.0
+}
+
+export function bksStep(p: BksParams, s: BksState, i: BksIn, dt: f64) -> BksOut {
+    let a: f64 = 1.0 - exp(-dt / p.pressureLag)
+    let cmd: f64 = bksClamp(i.pedal, 0.0, 1.0) * p.maxLinePressure
+    let pf: f64 = s.pf + (cmd - s.pf) * a
+    let pr: f64 = s.pr + (cmd * p.rearPressureFactor - s.pr) * a
+    let frontDriven: bool = i.frontShare > 0.0
+    let rearDriven: bool = i.frontShare < 1.0
+    let esc: BksEsc = if i.escOn == 1 { bksEscDecision(p, i.speed, i.yawRate, i.steer) } else { BksEsc { wheel: -1, torque: 0.0, error: 0.0 } }
+    let x0: f64 = bksTcsTorque(p, i.k0, frontDriven, i.throttle, i.speed, i.tcsOn) + (if esc.wheel == 0 { esc.torque } else { 0.0 })
+    let x1: f64 = bksTcsTorque(p, i.k1, frontDriven, i.throttle, i.speed, i.tcsOn) + (if esc.wheel == 1 { esc.torque } else { 0.0 })
+    let x2: f64 = bksTcsTorque(p, i.k2, rearDriven, i.throttle, i.speed, i.tcsOn) + (if esc.wheel == 2 { esc.torque } else { 0.0 })
+    let x3: f64 = bksTcsTorque(p, i.k3, rearDriven, i.throttle, i.speed, i.tcsOn) + (if esc.wheel == 3 { esc.torque } else { 0.0 })
+    let w0: BksWheel = bksWheelStep(p, true, pf, s.m0, s.d0, s.c0, i.pedal, i.k0, i.w0, i.speed, i.absOn, x0, i.ambient, dt)
+    let w1: BksWheel = bksWheelStep(p, true, pf, s.m1, s.d1, s.c1, i.pedal, i.k1, i.w1, i.speed, i.absOn, x1, i.ambient, dt)
+    let w2: BksWheel = bksWheelStep(p, false, pr, s.m2, s.d2, s.c2, i.pedal, i.k2, i.w2, i.speed, i.absOn, x2, i.ambient, dt)
+    let w3: BksWheel = bksWheelStep(p, false, pr, s.m3, s.d3, s.c3, i.pedal, i.k3, i.w3, i.speed, i.absOn, x3, i.ambient, dt)
+    let mut maxSlip: f64 = 0.0
+    if i.tcsOn == 1 and i.throttle > 0.05 and i.speed > 0.5 {
+        if frontDriven {
+            maxSlip = if i.k0 > i.k1 { i.k0 } else { i.k1 }
+        }
+        if rearDriven {
+            let r: f64 = if i.k2 > i.k3 { i.k2 } else { i.k3 }
+            if r > maxSlip {
+                maxSlip = r
+            }
+        }
+    }
+    let tcsCut: f64 = bksClamp((maxSlip - p.tcsSlip) / p.tcsCutBand, 0.0, 0.9)
+    let escCut: f64 = if esc.wheel >= 0 { bksClamp(0.4 * esc.torque / p.escMaxBrake, 0.0, 0.4) } else { 0.0 }
+    let tcsFlag: i32 = if tcsCut > 0.0 or x0 + x1 + x2 + x3 > esc.torque + 1.0e-9 { 1 } else { 0 }
+    return BksOut {
+        state: BksState {
+            pf: pf, pr: pr, m0: w0.mod, m1: w1.mod, m2: w2.mod, m3: w3.mod,
+            d0: w0.dmg, d1: w1.dmg, d2: w2.dmg, d3: w3.dmg, c0: w0.temp, c1: w1.temp, c2: w2.temp, c3: w3.temp
+        },
+        t0: w0.torque, t1: w1.torque, t2: w2.torque, t3: w3.torque,
+        heat0: w0.heat, heat1: w1.heat, heat2: w2.heat, heat3: w3.heat,
+        mu0: w0.mu, mu1: w1.mu, mu2: w2.mu, mu3: w3.mu,
+        absActive: if w0.abs + w1.abs + w2.abs + w3.abs > 0 { 1 } else { 0 },
+        tcsActive: tcsFlag, escActive: if esc.wheel >= 0 { 1 } else { 0 }, escWheel: esc.wheel,
+        engineCut: if tcsCut > escCut { tcsCut } else { escCut },
+        power: w0.heat + w1.heat + w2.heat + w3.heat
+    }
+}

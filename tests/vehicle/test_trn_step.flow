@@ -1,0 +1,81 @@
+import vehicle.metrics.transient { TrnStep, TrnBike, trnStepSteer, trnFindAmplitude, trnBike, trnBikeModes }
+import vehicle.hifipreset { hpSaloon }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.roadsurface { rsfFlat }
+import vehicle.vmath { absd }
+
+function rel(a: f64, b: f64) -> f64 {
+    return (a - b) / b
+}
+
+function main() -> i32 {
+    let p = hpSaloon(dtrCombustionSaloon(), false)
+    let road = rsfFlat()
+    let v: f64 = 100.0 / 3.6
+    let amp: f64 = trnFindAmplitude(p, road, v, 5, 4.0, 0.001)
+    let r: TrnStep = trnStepSteer(p, road, v, 5, amp, 0.15, 0.001, null)
+    println("steering wheel amplitude (rad), steady ay (m/s^2):")
+    println(amp)
+    println(r.lat.steady)
+    println("yaw gain sim, bicycle (1/s), error %:")
+    println(r.simGain)
+    println(r.bikeGain)
+    println(100.0 * rel(r.simGain, r.bikeGain))
+    println("yaw rate steady sim, bicycle (rad/s), error %:")
+    println(r.yaw.steady)
+    println(r.bikeYaw.steady)
+    println(100.0 * rel(r.yaw.steady, r.bikeYaw.steady))
+    println("rise time sim, bicycle (s):")
+    println(r.yaw.riseTime)
+    println(r.bikeYaw.riseTime)
+    println("overshoot sim, bicycle:")
+    println(r.yaw.overshoot)
+    println(r.bikeYaw.overshoot)
+    println("peak time sim, bicycle (s):")
+    println(r.yaw.peakTime)
+    println(r.bikeYaw.peakTime)
+    println("settling time sim, bicycle (s):")
+    println(r.yaw.settlingTime)
+    println(r.bikeYaw.settlingTime)
+    println("wn, zeta from overshoot, sim then bicycle response:")
+    println(r.yaw.wn)
+    println(r.yaw.zeta)
+    println(r.bikeYaw.wn)
+    println(r.bikeYaw.zeta)
+    println("bicycle eigen wn, zeta:")
+    println(r.bikeModes.wn)
+    println(r.bikeModes.zeta)
+    println("lat accel response time sim, bicycle (s):")
+    println(r.lat.responseTime)
+    println(r.bikeLat.responseTime)
+    println("sideslip (deg), roll (deg), speed change (m/s):")
+    println(r.sideslip * 57.29578)
+    println(r.roll * 57.29578)
+    println(r.speedEnd - r.speedStart)
+    if absd(r.lat.steady - 4.0) > 0.2 {
+        println("FAIL amplitude search")
+        return 1
+    }
+    if absd(rel(r.simGain, r.bikeGain)) > 0.08 {
+        println("FAIL yaw gain vs bicycle")
+        return 2
+    }
+    if absd(rel(r.yaw.riseTime, r.bikeYaw.riseTime)) > 0.25 {
+        println("FAIL rise time")
+        return 3
+    }
+    if absd(r.yaw.overshoot - r.bikeYaw.overshoot) > 0.08 {
+        println("FAIL overshoot")
+        return 4
+    }
+    if absd(r.speedEnd - r.speedStart) > 0.04 * v {
+        println("FAIL speed hold")
+        return 5
+    }
+    if r.roll * 57.29578 < 0.5 or r.roll * 57.29578 > 6.0 {
+        println("FAIL roll angle range")
+        return 6
+    }
+    println("PASS trn_step")
+    return 0
+}

@@ -1,0 +1,138 @@
+# Lifting thick wings with the panel method, ground effect, and the image method checked against
+# explicit mirror bodies.
+import aero.aero_solvers { aero_pi, aero_check_rel, aero_check_range, aero_check, aero_finish, aero_line, aero_num, aero_f64s, aero_abs, aero_clock }
+import aero.aero_solvers { AeroLoads, AeroLattice, aero_lat_new, aero_lat_add_trapezoid, aero_lat_pose, aero_lat_solve, aero_lat_loads }
+import aero.aero_solvers { AeroMesh, aero_mesh_new, aero_mesh_finalize, aero_mesh_pose, aero_pan_solve, aero_pan_loads, aero_mesh_node, aero_mesh_poly }
+import aero.aero_solvers { aero_mesh_wing, aero_mesh_sphere }
+import aero.aero_solvers { aero_llt }
+
+function wing_mesh(ar: f64, alpha: f64, t: f64, cm: f64, h: f64, nsec: i32, nhalf: i32) -> AeroMesh {
+    let n: i32 = nsec * (2 * nhalf) + 2 * (2 * nhalf) + 8
+    let m: AeroMesh = aero_mesh_new(n * 2, n, nsec + 2)
+    aero_mesh_wing(m, ar, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, t, cm, 0.4, 0.0, h, nsec, nhalf, 60.0)
+    aero_mesh_pose(m, 0.25, 0.0, h, 0.0, alpha, 0.0, 0.0, 0.0, 0.0)
+    aero_mesh_finalize(m)
+    return m
+}
+
+function panel_loads(ar: f64, alpha: f64, t: f64, cm: f64, h: f64, ground: i32, nsec: i32, nhalf: i32) -> AeroLoads {
+    let m: AeroMesh = wing_mesh(ar, alpha, t, cm, h, nsec, nhalf)
+    aero_pan_solve(m, ground)
+    return aero_pan_loads(m, ground, 1.225, 30.0, ar, 1.0, 0.25, 0.0, h)
+}
+
+function vlm_loads(ar: f64, alpha: f64, m: f64, h: f64, ground: i32) -> AeroLoads {
+    let l: AeroLattice = aero_lat_new(8 * 30 + 4, 2)
+    aero_lat_add_trapezoid(l, ar, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, m, 0.4, 0.0, h, 8, 30)
+    aero_lat_pose(l, 0.25, 0.0, h, 0.0, alpha, 0.0, 0.0, 0.0, 0.0)
+    aero_lat_solve(l, ground)
+    return aero_lat_loads(l, ground, 1.225, 30.0, ar, 1.0, 0.25, 0.0, h)
+}
+
+function main() -> i32 {
+    let a5: f64 = 5.0 * aero_pi() / 180.0
+    aero_line("== NACA 0012 rectangular wing, AR 6, alpha 5 deg: panel method against VLM and lifting line")
+    let t0: f64 = aero_clock()
+    let pw: AeroLoads = panel_loads(6.0, a5, 0.12, 0.0, 50.0, 0, 24, 12)
+    let t1: f64 = aero_clock()
+    let vw: AeroLoads = vlm_loads(6.0, a5, 0.0, 50.0, 0)
+    let ll = aero_llt(6.0, 1.0, 1.0, a5, 0.0, 40)
+    aero_num("panel CL", pw.cl)
+    aero_num("VLM CL (flat plate)", vw.cl)
+    aero_num("lifting line CL", ll.cl)
+    aero_num("panel solve + loads CPU seconds", t1 - t0)
+    # Thickness raises the lift slope slightly over a flat plate (Hoerner, Fluid-Dynamic Lift
+    # ch. 6 quotes up to about 10 percent for 12 percent thick sections), so the band is wide.
+    aero_check_rel("panel CL vs VLM", pw.cl, vw.cl, 10.0)
+    aero_check_rel("panel CL vs lifting line", pw.cl, ll.cl, 10.0)
+    aero_num("panel CDi (Trefftz)", pw.cdi)
+    aero_num("VLM CDi (Trefftz)", vw.cdi)
+    aero_check_rel("panel CDi vs VLM CDi", pw.cdi, vw.cdi, 15.0)
+    aero_check_rel("panel CDi vs CL^2/(pi e AR), LLT e", pw.cdi, pw.cl * pw.cl / (aero_pi() * ll.e * 6.0), 15.0)
+    aero_line("== Symmetry: zero lift at zero incidence, antisymmetric in alpha")
+    let p0: AeroLoads = panel_loads(6.0, 0.0, 0.12, 0.0, 50.0, 0, 24, 12)
+    let pm: AeroLoads = panel_loads(6.0, -a5, 0.12, 0.0, 50.0, 0, 24, 12)
+    aero_check_range("CL at alpha = 0", aero_abs(p0.cl), 0.0, 0.005)
+    aero_check_rel("CL(-alpha) = -CL(alpha)", pm.cl, -pw.cl, 2.0)
+    aero_line("== Mesh convergence of CL, AR 6")
+    let r1: AeroLoads = panel_loads(6.0, a5, 0.12, 0.0, 50.0, 0, 12, 8)
+    let r2: AeroLoads = panel_loads(6.0, a5, 0.12, 0.0, 50.0, 0, 24, 12)
+    let r3: AeroLoads = panel_loads(6.0, a5, 0.12, 0.0, 50.0, 0, 36, 16)
+    aero_num("CL 12x16", r1.cl)
+    aero_num("CL 24x24", r2.cl)
+    aero_num("CL 36x32", r3.cl)
+    aero_check("CL differences shrink", aero_abs(r3.cl - r2.cl) < aero_abs(r2.cl - r1.cl))
+    aero_line("== Kutta condition: pressure at the trailing edge, upper against lower")
+    let km: AeroMesh = wing_mesh(6.0, a5, 0.12, 0.0, 50.0, 24, 12)
+    aero_pan_solve(km, 0)
+    let mid: i32 = 12
+    let up: i32 = km.wup[mid]
+    let lo: i32 = km.wlo[mid]
+    aero_num("Cp upper TE panel", km.cp[up])
+    aero_num("Cp lower TE panel", km.cp[lo])
+    aero_check_range("Cp jump at the trailing edge", aero_abs(km.cp[up] - km.cp[lo]), 0.0, 0.15)
+    aero_line("== Ground effect, flat-plate-like wing AR 6 alpha 5 deg: lift gain, panel against VLM")
+    let pf: AeroLoads = panel_loads(6.0, a5, 0.06, 0.0, 50.0, 0, 20, 10)
+    let vf: AeroLoads = vlm_loads(6.0, a5, 0.0, 50.0, 0)
+    let mut hb: f64 = 0.1
+    while hb < 0.35 {
+        let pg: AeroLoads = panel_loads(6.0, a5, 0.06, 0.0, hb * 6.0, 1, 20, 10)
+        let vg: AeroLoads = vlm_loads(6.0, a5, 0.0, hb * 6.0, 1)
+        aero_num("h/b", hb)
+        aero_check_rel("  CL gain (ground/free): panel vs VLM", pg.cl / pf.cl, vg.cl / vf.cl, 6.0)
+        hb = hb + 0.1
+    }
+    aero_line("== Inverted cambered wing (NACA 4412 section), downforce against ride height, AR 4")
+    let mut prevd: f64 = 0.0
+    let mut mono: bool = true
+    let mut first: f64 = 0.0
+    let hs: ptr<f64> = aero_f64s(6)
+    hs[0] = 1.5
+    hs[1] = 0.8
+    hs[2] = 0.5
+    hs[3] = 0.3
+    hs[4] = 0.15
+    for i in 0 to 5 {
+        let h: f64 = hs[i]
+        # inverted: mirror the section by negative camber and a 3 degree nose-down incidence
+        let g: AeroLoads = panel_loads(4.0, -3.0 * aero_pi() / 180.0, 0.12, -0.04, h + 0.5, 1, 16, 10)
+        let dn: f64 = -g.cl
+        aero_num("h/c (leading edge height, chords)", h)
+        aero_num("  downforce coefficient -CL", dn)
+        if i == 0 {
+            first = dn
+        }
+        if i > 0 and dn < prevd {
+            mono = false
+        }
+        prevd = dn
+    }
+    aero_check("downforce rises monotonically as the wing nears the ground", mono)
+    aero_num("downforce at h/c 0.15 over h/c 1.5", prevd / first)
+    aero_line("== Image method against an explicit mirror body: sphere r 1 centre height 1.8")
+    let n1: i32 = 12 * 24
+    let sm: AeroMesh = aero_mesh_new(n1 + 8, n1 + 8, 1)
+    aero_mesh_sphere(sm, 0.0, 0.0, 1.8, 1.0, 12, 24)
+    aero_mesh_finalize(sm)
+    aero_pan_solve(sm, 1)
+    let dm: AeroMesh = aero_mesh_new(2 * n1 + 16, 2 * n1 + 16, 1)
+    aero_mesh_sphere(dm, 0.0, 0.0, 1.8, 1.0, 12, 24)
+    aero_mesh_sphere(dm, 0.0, 0.0, -1.8, 1.0, 12, 24)
+    aero_mesh_finalize(dm)
+    aero_pan_solve(dm, 0)
+    let mut worst: f64 = 0.0
+    let mut cmax: f64 = 0.0
+    for p in 0 to sm.cnt[1] {
+        let d: f64 = aero_abs(sm.cp[p] - dm.cp[p])
+        if d > worst {
+            worst = d
+        }
+        if aero_abs(sm.cp[p]) > cmax {
+            cmax = aero_abs(sm.cp[p])
+        }
+    }
+    aero_num("max |Cp image - Cp mirror body|", worst)
+    aero_num("max |Cp|", cmax)
+    aero_check_range("image method equals explicit mirror sphere", worst, 0.0, 1.0e-6)
+    return aero_finish()
+}

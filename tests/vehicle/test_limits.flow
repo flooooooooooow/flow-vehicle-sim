@@ -1,0 +1,98 @@
+# Limit behaviour: skidpad lateral g, braking distance, 0 to 100 km/h, determinism.
+import herbie.powertrain { LongitudinalParameters, LongitudinalState, longitudinalStep }
+import herbie.maps { table2DBilinearClamped }
+import herbie.mechanics { gearOutputTorque }
+import herbie.engine { angularVelocityToRpm }
+import herbie.control { PIDState, PIDParameters }
+import vehicle.vehicle { VehicleParams, VehicleState, VehicleInputs, StepResult, vehicleStep, vehicleAtRest, forwardSpeed, withVelocity, withWheelSpin, totalMass, restCgHeight }
+import vehicle.presets { combustionCar, combustionDriveState, electricCar, electricDriveState, withTire }
+import vehicle.tire { TireParams, tirePureFx, tireMuScale, tireWithLoadSensitivity }
+import vehicle.driver { PedalResult, speedController, speedPidInit, speedPidParams }
+import vehicle.driveline { gearRatio }
+import vehicle.terrain { Terrain, terrainPlane }
+import vehicle.vmath { vec, absd, qrotate, vdot, vlen, maxd }
+
+function skidpad() -> i32 {
+    let p: VehicleParams = withTire(combustionCar(), tireWithLoadSensitivity(combustionCar().tire, 0.0))
+    let t: Terrain = terrainPlane(20000.0, 0.0, 0.0, 0.0)
+    let mut s: VehicleState = withVelocity(vehicleAtRest(p, 0.0, 0.0, 0.0, t, combustionDriveState(p.drive), 20.0), vec(8.0, 0.0, 0.0))
+    let pid: PIDParameters = speedPidParams()
+    let mut ps: PIDState = speedPidInit()
+    let mut best: f64 = 0.0
+    for k in 0 to 9000 {
+        let time: f64 = (k as f64) * 0.002
+        let pr: PedalResult = speedController(ps, pid, 8.0 + time, forwardSpeed(s), 0.002)
+        ps = pr.state
+        let u: VehicleInputs = VehicleInputs { steer: 0.06, throttle: pr.pedals.throttle, brake: pr.pedals.brake, regen: 0.0, ambient: 20.0 }
+        s = vehicleStep(s, p, u, t, 0.002).state
+        let ay: f64 = absd(vdot(s.acceleration, qrotate(s.orientation, vec(0.0, 0.0, 1.0))))
+        if ay > best {
+            best = ay
+        }
+    }
+    let ratio: f64 = best / (p.tire.muY * 9.80665)
+    println("skidpad peak lateral acceleration (g), closed form mu_y (g), ratio:")
+    println(best / 9.80665)
+    println(p.tire.muY)
+    println(ratio)
+    if ratio < 0.95 or ratio > 1.02 {
+        println("FAIL skidpad lateral g outside 0.95 to 1.02 of mu g")
+        return 1
+    }
+    return 0
+}
+
+function braking() -> i32 {
+    let p: VehicleParams = withTire(combustionCar(), tireWithLoadSensitivity(combustionCar().tire, 0.0))
+    let t: Terrain = terrainPlane(20000.0, 0.0, 0.0, 0.0)
+    let v0: f64 = 100.0 / 3.6
+    let start: VehicleState = withVelocity(vehicleAtRest(p, 0.0, 0.0, 0.0, t, combustionDriveState(p.drive), 20.0), vec(v0, 0.0, 0.0))
+    let mut s: VehicleState = withWheelSpin(start, v0 / p.tire.radius)
+    let on: VehicleInputs = VehicleInputs { steer: 0.0, throttle: 0.0, brake: 1.0, regen: 0.0, ambient: 20.0 }
+    let x0: f64 = s.position.x
+    let mut k: i32 = 0
+    while forwardSpeed(s) > 0.05 and k < 5000 {
+        s = vehicleStep(s, p, on, t, 0.002).state
+        k = k + 1
+    }
+    let dist: f64 = s.position.x - x0
+    # Closed form with constant tire friction mu, rolling resistance Crr and quadratic drag.
+    let mass: f64 = totalMass(p)
+    let mut mu: f64 = 0.0
+    for i in 0 to 200 {
+        let f: f64 = tirePureFx(p.tire, 0.002 * (i as f64), 3700.0) / 3700.0
+        mu = maxd(mu, f)
+    }
+    let f0: f64 = (mu + p.tire.rollingResistance) * mass * 9.80665
+    let kd: f64 = 0.5 * p.aero.airDensity * p.aero.dragArea
+    let ideal: f64 = mass / (2.0 * kd) * log(1.0 + kd * v0 * v0 / f0)
+    println("braking from 100 km/h: distance (m), closed form (m), ratio, time (s):")
+    println(dist)
+    println(ideal)
+    println(dist / ideal)
+    println((k as f64) * 0.002)
+    println("peak front brake disc temperature rise (K):")
+    println(s.brake0.temperature - 20.0)
+    if dist < ideal * 0.99 or dist > ideal * 1.10 {
+        println("FAIL braking distance outside 0.99 to 1.10 of the closed form")
+        return 2
+    }
+    if s.brake0.temperature - 20.0 < 10.0 {
+        println("FAIL brake discs did not heat")
+        return 3
+    }
+    return 0
+}
+
+function main() -> i32 {
+    let a: i32 = skidpad()
+    if a != 0 {
+        return a
+    }
+    let b: i32 = braking()
+    if b != 0 {
+        return b
+    }
+    println("PASS limits")
+    return 0
+}

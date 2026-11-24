@@ -1,0 +1,695 @@
+# @module vehicle.metrics.ride
+# Ride metrics for vehicle.hifi: eigenvalues of the linearised one-step map (natural frequency and
+# damping of heave, pitch, roll and wheel hop), closed-form reference frequencies from the kinematic
+# motion ratios, and parameter copies used by the sensitivity runs. Names carry a rid prefix.
+#
+# Linearisation. The state is x = (y, phi, theta, q1..q4, vy, wx, wz, qd1..qd4): chassis height, roll
+# and pitch angle, wheel travels and the matching rates (14 states). F is the map of one hvStep with
+# zero inputs at the settled rest state. The Jacobian A = dF/dx comes from central differences. Its
+# eigenvalues mu give the continuous eigenvalues lambda = ln(mu) / dt (complex logarithm), the natural
+# frequency |lambda| / 2 pi and the damping ratio -Re(lambda) / |lambda|. Tire stretch states and the
+# steering and drive states are held at their rest values (frozen), so lateral tire coupling in roll is
+# approximated by the frozen stretch.
+
+import vehicle.vmath { Vec3d, Quatd, Mat3d, vec, vscale, vadd, qaxis, qmul, mfromq, mvec, mtranspose, minverse, absd, maxd }
+import vehicle.numeric { nmAlloc, nmEigen }
+import vehicle.kinematics { KinSpec, KinPose, KinJac, kinJacobian, kinSpringLength, kinPoseDesign }
+import vehicle.suspunit { SuspUnit, susArbWheelRate, susWheelRate }
+import vehicle.tiremodel { TmParams, tmVertical }
+import vehicle.mf62 { MfScale }
+import vehicle.aeromap { AeroMap }
+import vehicle.hifi { HvParams, HvState, HvInput, HvResult, HvCorner, HvContact, hvStep, hvGetCorner, hvKin, hvUnit, hvKinState, HvKinState, hvContact }
+import vehicle.hifipreset { hpAtRest }
+import vehicle.roadsurface { RoadSurface, rsfFlat }
+import vehicle.metrics.rig { rgInput, rgRoll, rgPitch, rgSpeedStep, RgSpeed, RgPedals }
+import vehicle.metrics.roadprofile { rdpGenerate, rdpClassGd, rdpVariance }
+import vehicle.metrics.comfort { cmfWeightedRms, cmfWkMagnitude }
+import vehicle.roadsurface { rsfWithProfile }
+import vehicle.vmath { vcross, vdot, vsub }
+import vehicle.hifipreset { hpAtSpeed }
+import vehicle.hifi { HvWheel, hvGetWheel }
+
+export struct RidEigen {
+    count: i32,
+    frequency: ptr<f64>,
+    damping: ptr<f64>,
+    maxModulus: f64
+}
+
+function ridCorner(c: HvCorner, dq: f64, dr: f64) -> HvCorner {
+    return HvCorner { travel: c.travel + dq, rate: c.rate + dr, spin: c.spin, spinAngle: c.spinAngle, pose: c.pose, tire: c.tire, brake: c.brake, rho: c.rho, brakePower: c.brakePower }
+}
+
+# State with x[k] changed by d.
+function ridPerturb(s: HvState, k: i32, d: f64) -> HvState {
+    let mut pos: Vec3d = s.position
+    let mut q: Quatd = s.orientation
+    let mut v: Vec3d = s.velocity
+    let mut w: Vec3d = s.angularVelocity
+    let mut c0: HvCorner = s.c0
+    let mut c1: HvCorner = s.c1
+    let mut c2: HvCorner = s.c2
+    let mut c3: HvCorner = s.c3
+    if k == 0 {
+        pos = vec(pos.x, pos.y + d, pos.z)
+    }
+    if k == 1 {
+        q = qmul(qaxis(vec(1.0, 0.0, 0.0), d), q)
+    }
+    if k == 2 {
+        q = qmul(qaxis(vec(0.0, 0.0, 1.0), d), q)
+    }
+    if k == 3 {
+        c0 = ridCorner(c0, d, 0.0)
+    }
+    if k == 4 {
+        c1 = ridCorner(c1, d, 0.0)
+    }
+    if k == 5 {
+        c2 = ridCorner(c2, d, 0.0)
+    }
+    if k == 6 {
+        c3 = ridCorner(c3, d, 0.0)
+    }
+    if k == 7 {
+        v = vec(v.x, v.y + d, v.z)
+    }
+    if k == 8 {
+        w = vec(w.x + d, w.y, w.z)
+    }
+    if k == 9 {
+        w = vec(w.x, w.y, w.z + d)
+    }
+    if k == 10 {
+        c0 = ridCorner(c0, 0.0, d)
+    }
+    if k == 11 {
+        c1 = ridCorner(c1, 0.0, d)
+    }
+    if k == 12 {
+        c2 = ridCorner(c2, 0.0, d)
+    }
+    if k == 13 {
+        c3 = ridCorner(c3, 0.0, d)
+    }
+    return HvState {
+        time: s.time, position: pos, orientation: q, velocity: v, angularVelocity: w, acceleration: s.acceleration,
+        steer: s.steer, c0: c0, c1: c1, c2: c2, c3: c3, drive: s.drive, brakes: s.brakes
+    }
+}
+
+# Write the 14 state values of s into out.
+function ridRead(s: HvState, out: ptr<f64>) -> void {
+    out[0] = s.position.y
+    out[1] = rgRoll(s)
+    out[2] = rgPitch(s)
+    out[3] = s.c0.travel
+    out[4] = s.c1.travel
+    out[5] = s.c2.travel
+    out[6] = s.c3.travel
+    out[7] = s.velocity.y
+    out[8] = s.angularVelocity.x
+    out[9] = s.angularVelocity.z
+    out[10] = s.c0.rate
+    out[11] = s.c1.rate
+    out[12] = s.c2.rate
+    out[13] = s.c3.rate
+}
+
+# Input that holds the car at rest: neutral, light brake so the wheels do not turn.
+export function ridRestInput() -> HvInput {
+    let mut u: HvInput = rgInput()
+    u.gearRequest = 0
+    u.brake = 0.3
+    u.absOn = 0
+    return u
+}
+
+# Settled rest state: run the car at rest for the given time.
+export function ridEquilibrium(p: HvParams, seconds: f64, dt: f64) -> HvState {
+    let road: RoadSurface = rsfFlat()
+    let u: HvInput = ridRestInput()
+    let mut s: HvState = hpAtRest(p, 0.0, 0.0, 0.0, 20.0, 1)
+    let n: i32 = (seconds / dt) as i32
+    for i in 0 to n {
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        s = r.state
+    }
+    return s
+}
+
+function ridMap(s: HvState, p: HvParams, dt: f64, out: ptr<f64>) -> void {
+    let r: HvResult = hvStep(s, p, ridRestInput(), rsfFlat(), dt)
+    ridRead(r.state, out)
+}
+
+# Jacobian of the one-step map, 14 x 14 row-major (row = output, column = input). hPos is the
+# perturbation of positions and angles, rates use 10 hPos.
+export function ridJacobian(s: HvState, p: HvParams, dt: f64, hPos: f64) -> ptr<f64> {
+    let a: ptr<f64> = nmAlloc(196)
+    let fp: ptr<f64> = nmAlloc(14)
+    let fm: ptr<f64> = nmAlloc(14)
+    for k in 0 to 14 {
+        let h: f64 = if k < 7 { hPos } else { 10.0 * hPos }
+        ridMap(ridPerturb(s, k, h), p, dt, fp)
+        ridMap(ridPerturb(s, k, -h), p, dt, fm)
+        for j in 0 to 14 {
+            a[j * 14 + k] = (fp[j] - fm[j]) / (2.0 * h)
+        }
+    }
+    return a
+}
+
+# Natural frequencies (Hz) and damping ratios of the complex pairs, ascending in frequency.
+export function ridEigen(s: HvState, p: HvParams, dt: f64, hPos: f64) -> RidEigen {
+    let a: ptr<f64> = ridJacobian(s, p, dt, hPos)
+    let re: ptr<f64> = nmAlloc(14)
+    let im: ptr<f64> = nmAlloc(14)
+    nmEigen(a, 14, re, im)
+    let f: ptr<f64> = nmAlloc(14)
+    let z: ptr<f64> = nmAlloc(14)
+    let mut n: i32 = 0
+    let mut maxMod: f64 = 0.0
+    for i in 0 to 14 {
+        let mod: f64 = sqrt(re[i] * re[i] + im[i] * im[i])
+        if mod > maxMod {
+            maxMod = mod
+        }
+        if im[i] > 1.0e-9 {
+            let lr: f64 = log(mod) / dt
+            let li: f64 = atan2(im[i], re[i]) / dt
+            let wn: f64 = sqrt(lr * lr + li * li)
+            f[n] = wn / 6.283185307179586
+            z[n] = -lr / wn
+            n = n + 1
+        }
+    }
+    # Sort ascending.
+    for i in 0 to n {
+        for j in (i + 1) to n {
+            if f[j] < f[i] {
+                let tf: f64 = f[i]
+                f[i] = f[j]
+                f[j] = tf
+                let tz: f64 = z[i]
+                z[i] = z[j]
+                z[j] = tz
+            }
+        }
+    }
+    return RidEigen { count: n, frequency: f, damping: z, maxModulus: maxMod }
+}
+
+# ---- Parameter copies ---------------------------------------------------------------------
+
+export function ridWithMass(p: HvParams, k: f64) -> HvParams {
+    let i: Mat3d = Mat3d { a: p.inertia.a * k, b: p.inertia.b * k, c: p.inertia.c * k, d: p.inertia.d * k, e: p.inertia.e * k, f: p.inertia.f * k, g: p.inertia.g * k, h: p.inertia.h * k, i: p.inertia.i * k }
+    return HvParams { sprungMass: p.sprungMass * k, inertia: i, inertiaInverse: minverse(i), k0: p.k0, k1: p.k1, k2: p.k2, k3: p.k3, unitFront: p.unitFront, unitRear: p.unitRear, unsprungMass: p.unsprungMass, wheelInertia: p.wheelInertia, arbY0: p.arbY0, arbRatio: p.arbRatio, tire: p.tire, coldPressure: p.coldPressure, aero: p.aero, steer: p.steer, steerGain: p.steerGain, drive: p.drive, brakes: p.brakes, wheelbase: p.wheelbase, underbodyY: p.underbodyY, work: p.work, gravity: p.gravity }
+}
+
+export function ridWithUnits(p: HvParams, uf: SuspUnit, ur: SuspUnit) -> HvParams {
+    return HvParams { sprungMass: p.sprungMass, inertia: p.inertia, inertiaInverse: p.inertiaInverse, k0: p.k0, k1: p.k1, k2: p.k2, k3: p.k3, unitFront: uf, unitRear: ur, unsprungMass: p.unsprungMass, wheelInertia: p.wheelInertia, arbY0: p.arbY0, arbRatio: p.arbRatio, tire: p.tire, coldPressure: p.coldPressure, aero: p.aero, steer: p.steer, steerGain: p.steerGain, drive: p.drive, brakes: p.brakes, wheelbase: p.wheelbase, underbodyY: p.underbodyY, work: p.work, gravity: p.gravity }
+}
+
+export function ridWithTire(p: HvParams, t: TmParams) -> HvParams {
+    return HvParams { sprungMass: p.sprungMass, inertia: p.inertia, inertiaInverse: p.inertiaInverse, k0: p.k0, k1: p.k1, k2: p.k2, k3: p.k3, unitFront: p.unitFront, unitRear: p.unitRear, unsprungMass: p.unsprungMass, wheelInertia: p.wheelInertia, arbY0: p.arbY0, arbRatio: p.arbRatio, tire: t, coldPressure: p.coldPressure, aero: p.aero, steer: p.steer, steerGain: p.steerGain, drive: p.drive, brakes: p.brakes, wheelbase: p.wheelbase, underbodyY: p.underbodyY, work: p.work, gravity: p.gravity }
+}
+
+export function ridWithColdPressure(p: HvParams, pr: f64) -> HvParams {
+    return HvParams { sprungMass: p.sprungMass, inertia: p.inertia, inertiaInverse: p.inertiaInverse, k0: p.k0, k1: p.k1, k2: p.k2, k3: p.k3, unitFront: p.unitFront, unitRear: p.unitRear, unsprungMass: p.unsprungMass, wheelInertia: p.wheelInertia, arbY0: p.arbY0, arbRatio: p.arbRatio, tire: p.tire, coldPressure: pr, aero: p.aero, steer: p.steer, steerGain: p.steerGain, drive: p.drive, brakes: p.brakes, wheelbase: p.wheelbase, underbodyY: p.underbodyY, work: p.work, gravity: p.gravity }
+}
+
+export function ridWithAero(p: HvParams, a: AeroMap) -> HvParams {
+    return HvParams { sprungMass: p.sprungMass, inertia: p.inertia, inertiaInverse: p.inertiaInverse, k0: p.k0, k1: p.k1, k2: p.k2, k3: p.k3, unitFront: p.unitFront, unitRear: p.unitRear, unsprungMass: p.unsprungMass, wheelInertia: p.wheelInertia, arbY0: p.arbY0, arbRatio: p.arbRatio, tire: p.tire, coldPressure: p.coldPressure, aero: a, steer: p.steer, steerGain: p.steerGain, drive: p.drive, brakes: p.brakes, wheelbase: p.wheelbase, underbodyY: p.underbodyY, work: p.work, gravity: p.gravity }
+}
+
+export function ridTireWithScale(t: TmParams, sc: MfScale) -> TmParams {
+    return TmParams { mf: t.mf, scale: sc, r0: t.r0, fnomin: t.fnomin, nomPressure: t.nomPressure, rimRadius: t.rimRadius, verticalStiffness: t.verticalStiffness, verticalDamping: t.verticalDamping, qfz1: t.qfz1, qfz2: t.qfz2, pfz1: t.pfz1, bottomOffset: t.bottomOffset, bottomStiffness: t.bottomStiffness, qre0: t.qre0, qv1: t.qv1, breff: t.breff, dreff: t.dreff, freff: t.freff, longVl: t.longVl, cfx: t.cfx, cfy: t.cfy, slipMax: t.slipMax, atmosphere: t.atmosphere, cSurface: t.cSurface, cCarcass: t.cCarcass, cGas: t.cGas, kSurfaceCarcass: t.kSurfaceCarcass, kCarcassGas: t.kCarcassGas, kSurfaceRoad: t.kSurfaceRoad, kSurfaceAir0: t.kSurfaceAir0, kSurfaceAir1: t.kSurfaceAir1, kCarcassAir0: t.kCarcassAir0, kCarcassAir1: t.kCarcassAir1, kGasAir: t.kGasAir, slipHeatShare: t.slipHeatShare, tempOptimum: t.tempOptimum, tempReference: t.tempReference, tempCurvature: t.tempCurvature, muFloor: t.muFloor }
+}
+
+export function ridTireWithNominalPressure(t: TmParams, pr: f64) -> TmParams {
+    return TmParams { mf: t.mf, scale: t.scale, r0: t.r0, fnomin: t.fnomin, nomPressure: pr, rimRadius: t.rimRadius, verticalStiffness: t.verticalStiffness, verticalDamping: t.verticalDamping, qfz1: t.qfz1, qfz2: t.qfz2, pfz1: t.pfz1, bottomOffset: t.bottomOffset, bottomStiffness: t.bottomStiffness, qre0: t.qre0, qv1: t.qv1, breff: t.breff, dreff: t.dreff, freff: t.freff, longVl: t.longVl, cfx: t.cfx, cfy: t.cfy, slipMax: t.slipMax, atmosphere: t.atmosphere, cSurface: t.cSurface, cCarcass: t.cCarcass, cGas: t.cGas, kSurfaceCarcass: t.kSurfaceCarcass, kCarcassGas: t.kCarcassGas, kSurfaceRoad: t.kSurfaceRoad, kSurfaceAir0: t.kSurfaceAir0, kSurfaceAir1: t.kSurfaceAir1, kCarcassAir0: t.kCarcassAir0, kCarcassAir1: t.kCarcassAir1, kGasAir: t.kGasAir, slipHeatShare: t.slipHeatShare, tempOptimum: t.tempOptimum, tempReference: t.tempReference, tempCurvature: t.tempCurvature, muFloor: t.muFloor }
+}
+
+# Damper coefficients multiplied by k (all four characteristic slopes).
+export function ridDamperScale(u: SuspUnit, k: f64) -> SuspUnit {
+    return SuspUnit { springRate: u.springRate, freeLength: u.freeLength, dampBumpLow: u.dampBumpLow * k, dampBumpHigh: u.dampBumpHigh * k, dampReboundLow: u.dampReboundLow * k, dampReboundHigh: u.dampReboundHigh * k, kneeSpeed: u.kneeSpeed, bumpGap: u.bumpGap, bumpStopRate: u.bumpStopRate, bumpStopCubic: u.bumpStopCubic, reboundGap: u.reboundGap, reboundStopRate: u.reboundStopRate, reboundStopCubic: u.reboundStopCubic, arbStiffness: u.arbStiffness, arbArm: u.arbArm, complianceLat: u.complianceLat, complianceLong: u.complianceLong }
+}
+
+export function ridSpringScale(u: SuspUnit, k: f64) -> SuspUnit {
+    return SuspUnit { springRate: u.springRate * k, freeLength: u.freeLength, dampBumpLow: u.dampBumpLow, dampBumpHigh: u.dampBumpHigh, dampReboundLow: u.dampReboundLow, dampReboundHigh: u.dampReboundHigh, kneeSpeed: u.kneeSpeed, bumpGap: u.bumpGap, bumpStopRate: u.bumpStopRate, bumpStopCubic: u.bumpStopCubic, reboundGap: u.reboundGap, reboundStopRate: u.reboundStopRate, reboundStopCubic: u.reboundStopCubic, arbStiffness: u.arbStiffness, arbArm: u.arbArm, complianceLat: u.complianceLat, complianceLong: u.complianceLong }
+}
+
+# Drag area scaled by k.
+export function ridAeroScaleDrag(a: AeroMap, k: f64) -> AeroMap {
+    let n: i32 = a.ni * a.nj
+    let c: ptr<f64> = nmAlloc(n)
+    for i in 0 to n {
+        c[i] = a.cdA[i] * k
+    }
+    return AeroMap { airDensity: a.airDensity, hf: a.hf, hr: a.hr, ni: a.ni, nj: a.nj, cdA: c, clfA: a.clfA, clrA: a.clrA, beta: a.beta, cyA: a.cyA, cnA: a.cnA, nb: a.nb, refLength: a.refLength }
+}
+
+# ---- Closed-form reference --------------------------------------------------------------
+
+export struct RidReference {
+    fHeave: f64,
+    fPitch: f64,
+    fRoll: f64,
+    fRollAboutCg: f64,
+    fHopFront: f64,
+    fHopRear: f64,
+    zHeave: f64,
+    zPitch: f64,
+    zRoll: f64,
+    zHopFront: f64,
+    zHopRear: f64,
+    kRideFront: f64,
+    kRideRear: f64,
+    kWheelFront: f64,
+    kWheelRear: f64,
+    cWheelFront: f64,
+    cWheelRear: f64,
+    kTireFront: f64,
+    kTireRear: f64
+}
+
+# Tire vertical stiffness at the equilibrium deflection of corner i, N/m.
+function ridTireStiffness(p: HvParams, s: HvState, i: i32) -> f64 {
+    let k: HvKinState = hvKinState(p, s, i, 0.0)
+    let ct: HvContact = hvContact(p, k, i, rsfFlat())
+    let c: HvCorner = hvGetCorner(s, i)
+    let h: f64 = 1.0e-4
+    return (tmVertical(p.tire, c.tire, ct.deflection + h, 0.0) - tmVertical(p.tire, c.tire, ct.deflection - h, 0.0)) / (2.0 * h)
+}
+
+function ridMotionRatio(p: HvParams, s: HvState, i: i32) -> f64 {
+    let k: HvKinState = hvKinState(p, s, i, 0.0)
+    return -k.jac.dLen
+}
+
+# Reference frequencies and damping ratios (see docs/vehicle/performance.md, section Ride).
+#   wheel rate    k_w = k_s mr^2,  ride rate  k_r = k_w k_t / (k_w + k_t)
+#   heave, pitch  eigenvalues of M^-1 K, M = diag(m_s, I_zz), K = [[2 kf + 2 kr, 2 kf a - 2 kr b], [., 2 kf a^2 + 2 kr b^2]]
+#   roll          K_phi = sum over axles 2 k_r,roll (t/2)^2 - m_s g h, I = I_xx + m_s h^2, h = CG height above the
+#                 roll axis, k_r,roll uses k_w plus the bar wheel rate
+#   roll (b)      the same K_phi with the inertia I_xx about the CG (fRollAboutCg). This variant was added after
+#                 the nonlinear decay result was known, so it is a diagnosis and not part of the validation.
+#   hop           sqrt((k_t + k_w) / m_u)
+#   damping       c_w = mean(c_low bump, c_low rebound) mr^2, a modal ratio C / (2 sqrt(K M)) with the damper in
+#                 series with the tire (factor (k_t / (k_w + k_t))^2) for the body modes
+export function ridReference(p: HvParams, s: HvState) -> RidReference {
+    let g: f64 = p.gravity
+    let ms: f64 = p.sprungMass
+    let mu: f64 = p.unsprungMass
+    let a: f64 = p.k0.wc0.x
+    let b: f64 = -p.k2.wc0.x
+    let half: f64 = absd(p.k0.wc0.z)
+    let halfR: f64 = absd(p.k2.wc0.z)
+    let ktf: f64 = ridTireStiffness(p, s, 0)
+    let ktr: f64 = ridTireStiffness(p, s, 2)
+    let mrf: f64 = ridMotionRatio(p, s, 0)
+    let mrr: f64 = ridMotionRatio(p, s, 2)
+    let uf: SuspUnit = p.unitFront
+    let ur: SuspUnit = p.unitRear
+    let kwf: f64 = uf.springRate * mrf * mrf
+    let kwr: f64 = ur.springRate * mrr * mrr
+    let kbf: f64 = susArbWheelRate(uf, p.arbRatio[0])
+    let kbr: f64 = susArbWheelRate(ur, p.arbRatio[2])
+    let krf: f64 = kwf * ktf / (kwf + ktf)
+    let krr: f64 = kwr * ktr / (kwr + ktr)
+    let cwf: f64 = 0.5 * (uf.dampBumpLow + uf.dampReboundLow) * mrf * mrf
+    let cwr: f64 = 0.5 * (ur.dampBumpLow + ur.dampReboundLow) * mrr * mrr
+    let sf: f64 = ktf / (kwf + ktf)
+    let sr: f64 = ktr / (kwr + ktr)
+    # Heave and pitch.
+    let kz: f64 = 2.0 * krf + 2.0 * krr
+    let kzt: f64 = 2.0 * krf * a - 2.0 * krr * b
+    let kt: f64 = 2.0 * krf * a * a + 2.0 * krr * b * b
+    let iy: f64 = p.inertia.i
+    let m: ptr<f64> = nmAlloc(4)
+    m[0] = kz / ms
+    m[1] = kzt / ms
+    m[2] = kzt / iy
+    m[3] = kt / iy
+    let re: ptr<f64> = nmAlloc(2)
+    let im: ptr<f64> = nmAlloc(2)
+    nmEigen(m, 2, re, im)
+    let w1: f64 = sqrt(maxd(re[0], 1.0e-12))
+    let w2: f64 = sqrt(maxd(re[1], 1.0e-12))
+    let wLow: f64 = if w1 < w2 { w1 } else { w2 }
+    let wHigh: f64 = if w1 < w2 { w2 } else { w1 }
+    # The lower mode is heave-dominated when the axle rates are close, labelled by the larger share of heave.
+    let cz: f64 = 2.0 * cwf * sf * sf + 2.0 * cwr * sr * sr
+    let ct: f64 = 2.0 * cwf * sf * sf * a * a + 2.0 * cwr * sr * sr * b * b
+    let zHeave: f64 = cz / (2.0 * sqrt(kz * ms))
+    let zPitch: f64 = ct / (2.0 * sqrt(kt * iy))
+    # Roll.
+    let kwRollF: f64 = kwf + kbf
+    let kwRollR: f64 = kwr + kbr
+    let krRollF: f64 = kwRollF * ktf / (kwRollF + ktf)
+    let krRollR: f64 = kwRollR * ktr / (kwRollR + ktr)
+    let hRc: f64 = 0.496 - (0.07 * (b / (a + b)) + 0.14 * (a / (a + b)))
+    let kphi: f64 = 2.0 * krRollF * half * half + 2.0 * krRollR * halfR * halfR - ms * g * hRc
+    let ir: f64 = p.inertia.a + ms * hRc * hRc
+    let cphi: f64 = 2.0 * cwf * sf * sf * half * half + 2.0 * cwr * sr * sr * halfR * halfR
+    let wRoll: f64 = sqrt(kphi / ir)
+    let zRoll: f64 = cphi / (2.0 * sqrt(kphi * ir))
+    let ctf: f64 = p.tire.verticalDamping
+    let hopF: f64 = sqrt((ktf + kwf) / mu)
+    let hopR: f64 = sqrt((ktr + kwr) / mu)
+    return RidReference {
+        fHeave: wLow / 6.283185307179586, fPitch: wHigh / 6.283185307179586, fRoll: wRoll / 6.283185307179586, fRollAboutCg: sqrt(kphi / p.inertia.a) / 6.283185307179586,
+        fHopFront: hopF / 6.283185307179586, fHopRear: hopR / 6.283185307179586,
+        zHeave: zHeave, zPitch: zPitch, zRoll: zRoll,
+        zHopFront: (cwf + ctf) / (2.0 * sqrt((ktf + kwf) * mu)), zHopRear: (cwr + ctf) / (2.0 * sqrt((ktr + kwr) * mu)),
+        kRideFront: krf, kRideRear: krr, kWheelFront: kwf, kWheelRear: kwr, cWheelFront: cwf, cWheelRear: cwr, kTireFront: ktf, kTireRear: ktr
+    }
+}
+
+# ---- Free decay in the nonlinear model ---------------------------------------------------
+
+export struct RidDecay {
+    frequency: f64,
+    damping: f64,
+    peaks: i32
+}
+
+# Excite one coordinate (k = 0 heave, 1 roll, 2 pitch) by amp from the rest state and read the
+# frequency from the upward zero crossings and the damping ratio from the logarithmic decrement of the
+# first two positive peaks. The signal is the deviation of the chosen coordinate from its rest value.
+export function ridDecay(s0: HvState, p: HvParams, k: i32, amp: f64, seconds: f64, dt: f64) -> RidDecay {
+    let road: RoadSurface = rsfFlat()
+    let u: HvInput = ridRestInput()
+    let out: ptr<f64> = nmAlloc(14)
+    ridRead(s0, out)
+    let base: f64 = out[k]
+    let mut s: HvState = ridPerturb(s0, k, amp)
+    let n: i32 = (seconds / dt) as i32
+    let mut prev: f64 = amp
+    let mut firstUp: f64 = -1.0
+    let mut lastUp: f64 = 0.0
+    let mut ups: i32 = 0
+    let mut peak1: f64 = 0.0
+    let mut peak2: f64 = 0.0
+    let mut peakIndex: i32 = 0
+    let mut cur: f64 = 0.0
+    let mut curPeak: f64 = 0.0
+    let mut inPositive: bool = true
+    for i in 0 to n {
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        s = r.state
+        ridRead(s, out)
+        cur = out[k] - base
+        if cur > curPeak {
+            curPeak = cur
+        }
+        if prev < 0.0 and cur >= 0.0 {
+            if ups == 0 {
+                firstUp = s.time
+            }
+            lastUp = s.time
+            ups = ups + 1
+            # A positive half-wave has just begun.
+            inPositive = true
+            curPeak = cur
+        }
+        if prev >= 0.0 and cur < 0.0 {
+            # Positive half-wave ended: record its peak.
+            if peakIndex == 0 {
+                peak1 = curPeak
+            }
+            if peakIndex == 1 {
+                peak2 = curPeak
+            }
+            peakIndex = peakIndex + 1
+        }
+        prev = cur
+    }
+    let mut f: f64 = 0.0
+    if ups >= 2 {
+        f = ((ups - 1) as f64) / (lastUp - firstUp)
+    }
+    let mut z: f64 = 0.0
+    if peak1 > 0.0 and peak2 > 0.0 {
+        let d: f64 = log(peak1 / peak2)
+        z = d / sqrt(39.47841760435743 + d * d)
+    }
+    return RidDecay { frequency: f, damping: z, peaks: peakIndex }
+}
+
+
+# ---- Quarter-car reference ---------------------------------------------------------------
+
+struct RidC {
+    re: f64,
+    im: f64
+}
+
+function ridCMul(a: RidC, b: RidC) -> RidC {
+    return RidC { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+}
+
+function ridCSub(a: RidC, b: RidC) -> RidC {
+    return RidC { re: a.re - b.re, im: a.im - b.im }
+}
+
+function ridCAbs2(a: RidC) -> f64 {
+    return a.re * a.re + a.im * a.im
+}
+
+# Weighted rms of the sprung-mass acceleration of a linear quarter car driven by an ISO 8608 road at
+# speed v (m/s): |W_k(f)|^2 |w^2 Zs/Zr|^2 G_z(f), G_z(f) = G_d(n0) n0^2 v / f^2, integrated from nMin v to
+# nMax v. Zs/Zr = k_t (c s + k) / D, D = (ms s^2 + c s + k)(mu s^2 + c s + k + k_t) - (c s + k)^2.
+export function ridQuarterCarRms(ms: f64, mu: f64, k: f64, c: f64, kt: f64, v: f64, gd0: f64, nMin: f64, nMax: f64) -> f64 {
+    let fLo: f64 = nMin * v
+    let fHi: f64 = nMax * v
+    let steps: i32 = 6000
+    let ratio: f64 = pow(fHi / fLo, 1.0 / ((steps - 1) as f64))
+    let mut f: f64 = fLo
+    let mut sum: f64 = 0.0
+    for i in 0 to steps {
+        let w: f64 = 6.283185307179586 * f
+        let s: RidC = RidC { re: 0.0, im: w }
+        let cs: RidC = RidC { re: k, im: c * w }
+        let a: RidC = RidC { re: k - ms * w * w, im: c * w }
+        let b: RidC = RidC { re: k + kt - mu * w * w, im: c * w }
+        let d: RidC = ridCSub(ridCMul(a, b), ridCMul(cs, cs))
+        let h2: f64 = kt * kt * ridCAbs2(cs) / ridCAbs2(d)
+        let ha2: f64 = w * w * w * w * h2
+        let wk: f64 = cmfWkMagnitude(f)
+        let gz: f64 = gd0 * 0.01 * v / (f * f)
+        sum = sum + wk * wk * ha2 * gz * f * (ratio - 1.0)
+        f = f * ratio
+    }
+    return sqrt(sum)
+}
+
+# Half-car reference (bounce, pitch, two axles) on a fully correlated road. The spring, damper, tire
+# stiffness, tire damping and unsprung mass arguments are PER AXLE (twice the per-wheel value): the rear wheel
+# sees the front profile delayed by tau = L / v. Weighted rms of the vertical acceleration at the body
+# point xs ahead of the CG (xs = 0 gives the CG). Damper and tire damper are linear (low-speed damper
+# slope). The complex 4 x 4 system is solved as a real 8 x 8 system at each frequency.
+export function ridHalfCarRms(ms: f64, iy: f64, mu: f64, a: f64, b: f64, kf: f64, cf: f64, ktf: f64, kr: f64, cr: f64, ktr: f64, ct: f64,
+                              v: f64, gd0: f64, nMin: f64, nMax: f64, xs: f64) -> f64 {
+    let fLo: f64 = nMin * v
+    let fHi: f64 = nMax * v
+    let steps: i32 = 5000
+    let ratio: f64 = pow(fHi / fLo, 1.0 / ((steps - 1) as f64))
+    let tau: f64 = (a + b) / v
+    let m: ptr<f64> = nmAlloc(64)
+    let rhs: ptr<f64> = nmAlloc(8)
+    let mut f: f64 = fLo
+    let mut sum: f64 = 0.0
+    for it in 0 to steps {
+        let w: f64 = 6.283185307179586 * f
+        for q in 0 to 64 {
+            m[q] = 0.0
+        }
+        # Complex entries as (re, im) at rows/cols 0..3; the real system is [[Re, -Im], [Im, Re]].
+        let kfr: f64 = kf
+        let kfi: f64 = cf * w
+        let krr: f64 = kr
+        let kri: f64 = cr * w
+        let tfr: f64 = ktf
+        let tfi: f64 = ct * w
+        let trr: f64 = ktr
+        let tri: f64 = ct * w
+        # Rows: eq1..eq4. Columns: z, theta, zuf, zur. Build Re (R) and Im (I) 4x4 blocks.
+        let rr: ptr<f64> = nmAlloc(16)
+        let ii: ptr<f64> = nmAlloc(16)
+        rr[0] = -ms * w * w + kfr + krr
+        ii[0] = kfi + kri
+        rr[1] = kfr * a - krr * b
+        ii[1] = kfi * a - kri * b
+        rr[2] = -kfr
+        ii[2] = -kfi
+        rr[3] = -krr
+        ii[3] = -kri
+        rr[4] = a * kfr - b * krr
+        ii[4] = a * kfi - b * kri
+        rr[5] = -iy * w * w + a * a * kfr + b * b * krr
+        ii[5] = a * a * kfi + b * b * kri
+        rr[6] = -a * kfr
+        ii[6] = -a * kfi
+        rr[7] = b * krr
+        ii[7] = b * kri
+        rr[8] = -kfr
+        ii[8] = -kfi
+        rr[9] = -a * kfr
+        ii[9] = -a * kfi
+        rr[10] = -mu * w * w + kfr + tfr
+        ii[10] = kfi + tfi
+        rr[11] = 0.0
+        ii[11] = 0.0
+        rr[12] = -krr
+        ii[12] = -kri
+        rr[13] = b * krr
+        ii[13] = b * kri
+        rr[14] = 0.0
+        ii[14] = 0.0
+        rr[15] = -mu * w * w + krr + trr
+        ii[15] = kri + tri
+        for r in 0 to 4 {
+            for c in 0 to 4 {
+                m[r * 8 + c] = rr[r * 4 + c]
+                m[r * 8 + c + 4] = -ii[r * 4 + c]
+                m[(r + 4) * 8 + c] = ii[r * 4 + c]
+                m[(r + 4) * 8 + c + 4] = rr[r * 4 + c]
+            }
+        }
+        # Right-hand side: tire forces from the road, rear delayed.
+        let cd: f64 = cos(w * tau)
+        let sd: f64 = -sin(w * tau)
+        rhs[0] = 0.0
+        rhs[1] = 0.0
+        rhs[2] = tfr
+        rhs[3] = trr * cd - tri * sd
+        rhs[4] = 0.0
+        rhs[5] = 0.0
+        rhs[6] = tfi
+        rhs[7] = trr * sd + tri * cd
+        nmSolve(m, rhs, 8)
+        let zr: f64 = rhs[0] + xs * rhs[1]
+        let zi: f64 = rhs[4] + xs * rhs[5]
+        let h2: f64 = w * w * w * w * (zr * zr + zi * zi)
+        let wk: f64 = cmfWkMagnitude(f)
+        let gz: f64 = gd0 * 0.01 * v / (f * f)
+        sum = sum + wk * wk * h2 * gz * f * (ratio - 1.0)
+        f = f * ratio
+    }
+    return sqrt(sum)
+}
+
+# ---- Random road run ---------------------------------------------------------------------
+
+export struct RidRoad {
+    wrmsSeat: f64,
+    wrmsCg: f64,
+    category: i32,
+    dlc: f64,
+    minLoadRatio: f64,
+    travelRms: f64,
+    bumpHits: i32,
+    rmsSeat: f64
+}
+
+export function ridCategory(w: f64) -> i32 {
+    if w < 0.315 {
+        return 0
+    }
+    if w < 0.63 {
+        return 1
+    }
+    if w < 1.0 {
+        return 2
+    }
+    if w < 1.6 {
+        return 3
+    }
+    if w < 2.5 {
+        return 4
+    }
+    return 5
+}
+
+# Drive at the given speed over a left and right profile (arrays of count samples at spacing dx) for
+# the given time. The seat point is 0.30 m ahead of the CG, 0.30 m above it and 0.35 m to the right
+# (driver of a left-hand-drive car sits on the left, z negative, here the right seat is used for the
+# passenger and the offset sign has little effect on the vertical value). Statistics skip the first 5 s.
+export function ridRoadRun(p: HvParams, left: ptr<f64>, right: ptr<f64>, count: i32, dx: f64, speed: f64, seconds: f64, dt: f64) -> RidRoad {
+    let road: RoadSurface = rsfWithProfile(rsfFlat(), left, right, count, dx)
+    let mut s: HvState = hpAtSpeed(p, 3.0, 0.0, 0.0, speed, 4, 20.0)
+    let n: i32 = (seconds / dt) as i32
+    let aSeat: ptr<f64> = nmAlloc(n)
+    let aCg: ptr<f64> = nmAlloc(n)
+    let sumFz: ptr<f64> = nmAlloc(4)
+    let sumFz2: ptr<f64> = nmAlloc(4)
+    let mut minFz: f64 = 1.0e9
+    let mut count2: i32 = 0
+    let mut sumQ2: f64 = 0.0
+    let mut hits: i32 = 0
+    let mut wasStop: bool = false
+    let mut ctl: RgSpeed = RgSpeed { integral: 0.0 }
+    let mut u: HvInput = rgInput()
+    u.absOn = 0
+    let off: Vec3d = vec(0.30, 0.30, 0.35)
+    let skip: i32 = (5.0 / dt) as i32
+    let q0: ptr<f64> = nmAlloc(4)
+    q0[0] = s.c0.travel
+    q0[1] = s.c1.travel
+    q0[2] = s.c2.travel
+    q0[3] = s.c3.travel
+    for i in 0 to n {
+        let vf: f64 = mvec(mtranspose(mfromq(s.orientation)), s.velocity).x
+        let pd: RgPedals = rgSpeedStep(ctl, speed, vf, dt)
+        ctl = pd.ctl
+        u.throttle = pd.throttle
+        u.brake = pd.brake
+        let r: HvResult = hvStep(s, p, u, road, dt)
+        let rot: Mat3d = mfromq(s.orientation)
+        let rs: Vec3d = mvec(rot, off)
+        let alpha: Vec3d = vscale(vsub(r.state.angularVelocity, s.angularVelocity), 1.0 / dt)
+        let w: Vec3d = s.angularVelocity
+        let aS: Vec3d = vadd(vadd(r.state.acceleration, vcross(alpha, rs)), vcross(w, vcross(w, rs)))
+        aSeat[i] = aS.y
+        aCg[i] = r.state.acceleration.y
+        if i >= skip {
+            count2 = count2 + 1
+            for k in 0 to 4 {
+                let wd: HvWheel = hvGetWheel(r.diag, k)
+                sumFz[k] = sumFz[k] + wd.fz
+                sumFz2[k] = sumFz2[k] + wd.fz * wd.fz
+                if wd.fz < minFz {
+                    minFz = wd.fz
+                }
+                let dq: f64 = wd.travel - q0[k]
+                sumQ2 = sumQ2 + dq * dq
+            }
+            let stop: bool = absd(r.diag.w0.stopForce) + absd(r.diag.w1.stopForce) + absd(r.diag.w2.stopForce) + absd(r.diag.w3.stopForce) > 0.0
+            if stop and not wasStop {
+                hits = hits + 1
+            }
+            wasStop = stop
+        }
+        s = r.state
+    }
+    let mut dlc: f64 = 0.0
+    let mut meanAll: f64 = 0.0
+    for k in 0 to 4 {
+        let m: f64 = sumFz[k] / (count2 as f64)
+        let v: f64 = sumFz2[k] / (count2 as f64) - m * m
+        dlc = dlc + sqrt(maxd(v, 0.0)) / m / 4.0
+        meanAll = meanAll + m / 4.0
+    }
+    let wSeat: f64 = cmfWeightedRms(aSeat, n, 1.0 / dt)
+    let wCg: f64 = cmfWeightedRms(aCg, n, 1.0 / dt)
+    let mut rs2: f64 = 0.0
+    for i in skip to n {
+        rs2 = rs2 + aSeat[i] * aSeat[i]
+    }
+    return RidRoad {
+        wrmsSeat: wSeat, wrmsCg: wCg, category: ridCategory(wSeat), dlc: dlc, minLoadRatio: minFz / meanAll,
+        travelRms: sqrt(sumQ2 / ((count2 * 4) as f64)), bumpHits: hits, rmsSeat: sqrt(rs2 / ((n - skip) as f64))
+    }
+}

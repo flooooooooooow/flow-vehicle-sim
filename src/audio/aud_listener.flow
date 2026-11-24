@@ -1,0 +1,309 @@
+# @module audio.aud_listener
+# Listener model: propagation from radiating sources to the listener, and the interior cabin
+# transfer. Each source has a delay line fed with its pressure at 1 m (Pa). The line is read
+# at the retarded-time delay, scaled by 1/r, low-passed by air absorption and panned.
+#
+# Propagation (Kinsler and Frey, chapter 5 for the 1/r spherical wave; Doppler from the retarded
+# time). For a source moving with constant velocity v and a listener at rest, the emission time
+# t_e satisfies |L - S(t) + v tau| = c tau with tau = t - t_e. With d = L - S(t) the positive
+# root is
+#     tau = [ d.v + sqrt((d.v)^2 + (c^2 - v^2) d.d) ] / (c^2 - v^2).
+# Reading the line at tau (fractional, 4-point Lagrange) gives the exact Doppler shift
+# f' = f c / (c - v_r) for the radial speed v_r. The pressure is scaled by 1 m / (c tau), the
+# distance at emission. The convective amplitude factor 1/(1 - M_r) of a moving monopole is not
+# applied (at 30 m/s it is 0.8 dB).
+# Air absorption: ISO 9613-1 (aud_air_absorption) evaluated at 4 kHz and realised as a one-pole
+# low-pass whose attenuation at 4 kHz matches. A single pole follows the f^2 law of the
+# absorption at frequencies well below its corner. Updated each block.
+# Ground reflection (optional): an image source below the road plane with a flat pressure
+# reflection coefficient (assumption 0.9, an asphalt surface at low frequency).
+# Stereo: constant-power pan from the azimuth of the emission point relative to the listener's
+# facing direction. No interaural time or level difference beyond the pan law.
+# Cabin (interior camera): airborne and structure-borne paths are lumped into a coupling gain per
+# source (assumptions), then one transfer filter: a one-pole low-pass at 800 Hz (a mass-law-like
+# 6 dB per octave fall) and four acoustic modes of a 2.8 m cabin at c n / (2 L) = 61, 123, 184,
+# 245 Hz with about 6 dB peaks (assumptions).
+
+import audio.aud_util { AUD_PI, aud_alloc, aud_clamp, aud_max, aud_min, aud_flush }
+import audio.aud_air { aud_air_absorption }
+import audio.aud_dsp { AudBank, aud_bank_new, aud_bank_set, aud_bank_tick, aud_lp_coef, aud_lp_tick }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const AUD_NV: i32 = 6
+export const AUD_DLN: i32 = 65536
+export const AUD_DLM: i32 = 65535
+
+export const AUD_V_EXH: i32 = 0
+export const AUD_V_INT: i32 = 1
+export const AUD_V_BLOCK: i32 = 2
+export const AUD_V_GEAR: i32 = 3
+export const AUD_V_TIRE: i32 = 4
+export const AUD_V_WIND: i32 = 5
+
+export struct AudListener {
+    fs: f64,
+    c0: f64,
+    w: i32,
+    buf: ptr<f64>,
+    # source offsets in the vehicle frame (x forward, y left, z up), 3 per voice
+    off: ptr<f64>,
+    # per voice: tau samples, gain, absorption coefficient (0 = none), image flags
+    lp: ptr<f64>,
+    lpa: ptr<f64>,
+    tau: ptr<f64>,
+    gl: ptr<f64>,
+    gr: ptr<f64>,
+    dtau: ptr<f64>,
+    dgl: ptr<f64>,
+    dgr: ptr<f64>,
+    primed: i32,
+    # vehicle state
+    pos: ptr<f64>,
+    vel: ptr<f64>,
+    yaw: f64,
+    lpos: ptr<f64>,
+    lyaw: f64,
+    ground: i32,
+    ground_r: f64,
+    interior: i32,
+    temp: f64,
+    rh: f64,
+    absorb: i32,
+    # interior
+    vgain: ptr<f64>,
+    cabin_gain: ptr<f64>,
+    cabin_lp: ptr<f64>,
+    cabin_a: f64,
+    cabin: ptr<AudBank>,
+    cabin_g: ptr<f64>
+}
+
+export function aud_listener_new(fs: f64) -> ptr<AudListener> {
+    let l: ptr<AudListener> = calloc(1, sizeof<AudListener>()) as ptr<AudListener>
+    let cb: ptr<AudBank> = aud_bank_new(4)
+    aud_bank_set(cb, 0, 61.0, 8.0, fs)
+    aud_bank_set(cb, 1, 123.0, 7.0, fs)
+    aud_bank_set(cb, 2, 184.0, 6.0, fs)
+    aud_bank_set(cb, 3, 245.0, 5.0, fs)
+    let cg: ptr<f64> = aud_alloc(4)
+    for i in 0 to 4 {
+        cg[i] = 1.0
+    }
+    l[0] = AudListener {
+        fs: fs, c0: 343.2, w: 0, buf: aud_alloc(AUD_NV * AUD_DLN), off: aud_alloc(3 * AUD_NV),
+        lp: aud_alloc(AUD_NV), lpa: aud_alloc(AUD_NV), tau: aud_alloc(2 * AUD_NV), gl: aud_alloc(2 * AUD_NV), gr: aud_alloc(2 * AUD_NV), dtau: aud_alloc(2 * AUD_NV), dgl: aud_alloc(2 * AUD_NV), dgr: aud_alloc(2 * AUD_NV), primed: 0,
+        pos: aud_alloc(3), vel: aud_alloc(3), yaw: 0.0, lpos: aud_alloc(3), lyaw: 0.0,
+        ground: 0, ground_r: 0.9, interior: 0, temp: 293.15, rh: 50.0, absorb: 1,
+        vgain: aud_alloc(AUD_NV), cabin_gain: aud_alloc(AUD_NV), cabin_lp: aud_alloc(1), cabin_a: aud_lp_coef(800.0, fs), cabin: cb, cabin_g: cg
+    }
+    # Default source positions (assumptions, a 4.5 m passenger car, origin at the centre of the
+    # wheelbase on the ground): tailpipe behind the rear axle, intake at the front, engine
+    # block ahead of the front axle, driveline under the floor, tyres at the rear axle, wind
+    # at the roof line.
+    aud_listener_set_offset(l, AUD_V_EXH, -2.3, 0.4, 0.3)
+    aud_listener_set_offset(l, AUD_V_INT, 1.9, 0.3, 0.6)
+    aud_listener_set_offset(l, AUD_V_BLOCK, 1.4, 0.0, 0.6)
+    aud_listener_set_offset(l, AUD_V_GEAR, 0.4, 0.0, 0.3)
+    aud_listener_set_offset(l, AUD_V_TIRE, -1.4, 0.8, 0.2)
+    aud_listener_set_offset(l, AUD_V_WIND, 0.5, 0.0, 1.2)
+    for v in 0 to AUD_NV {
+        l.vgain[v] = 1.0
+    }
+    # Engine bay shielding of the intake mouth, -8 dB (assumption: the mouth sits behind the
+    # radiator and under the bonnet, with no direct path to a roadside listener).
+    l.vgain[AUD_V_INT] = pow(10.0, -8.0 / 20.0)
+    # Interior coupling gains, linear amplitude relative to the 1 m source pressure
+    # (assumptions: transmission loss from source to driver's ear, dB): exhaust -24, intake -22,
+    # engine block -14, driveline -12, tyres -10, wind -14.
+    l.cabin_gain[AUD_V_EXH] = pow(10.0, -24.0 / 20.0)
+    l.cabin_gain[AUD_V_INT] = pow(10.0, -22.0 / 20.0)
+    l.cabin_gain[AUD_V_BLOCK] = pow(10.0, -14.0 / 20.0)
+    l.cabin_gain[AUD_V_GEAR] = pow(10.0, -12.0 / 20.0)
+    l.cabin_gain[AUD_V_TIRE] = pow(10.0, -10.0 / 20.0)
+    l.cabin_gain[AUD_V_WIND] = pow(10.0, -14.0 / 20.0)
+    return l
+}
+
+export function aud_listener_set_offset(l: ptr<AudListener>, v: i32, x: f64, y: f64, z: f64) -> void {
+    l.off[3 * v] = x
+    l.off[3 * v + 1] = y
+    l.off[3 * v + 2] = z
+}
+
+export function aud_listener_set_vehicle(l: ptr<AudListener>, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, yaw: f64) -> void {
+    l.pos[0] = x
+    l.pos[1] = y
+    l.pos[2] = z
+    l.vel[0] = vx
+    l.vel[1] = vy
+    l.vel[2] = vz
+    l.yaw = yaw
+}
+
+export function aud_listener_set_listener(l: ptr<AudListener>, x: f64, y: f64, z: f64, yaw: f64) -> void {
+    l.lpos[0] = x
+    l.lpos[1] = y
+    l.lpos[2] = z
+    l.lyaw = yaw
+}
+
+# World position of source v at the vehicle's present position. out[0..3).
+function src_pos(l: ptr<AudListener>, v: i32, out: ptr<f64>) -> void {
+    let ch: f64 = cos(l.yaw)
+    let sh: f64 = sin(l.yaw)
+    let ox: f64 = l.off[3 * v]
+    let oy: f64 = l.off[3 * v + 1]
+    out[0] = l.pos[0] + ox * ch - oy * sh
+    out[1] = l.pos[1] + ox * sh + oy * ch
+    out[2] = l.pos[2] + l.off[3 * v + 2]
+}
+
+# Retarded delay in seconds and the emission-time source position for one source and path
+# (image 0 direct, 1 ground image). out[0] = tau, out[1..4) = emission position.
+function retard(l: ptr<AudListener>, v: i32, image: i32, out: ptr<f64>, sp: ptr<f64>) -> void {
+    src_pos(l, v, sp)
+    let mut vz: f64 = l.vel[2]
+    if image == 1 {
+        sp[2] = 0.0 - sp[2]
+        vz = 0.0 - vz
+    }
+    let dx: f64 = l.lpos[0] - sp[0]
+    let dy: f64 = l.lpos[1] - sp[1]
+    let dz: f64 = l.lpos[2] - sp[2]
+    let vx: f64 = l.vel[0]
+    let vy: f64 = l.vel[1]
+    let dv: f64 = dx * vx + dy * vy + dz * vz
+    let vv: f64 = vx * vx + vy * vy + vz * vz
+    let dd: f64 = dx * dx + dy * dy + dz * dz
+    let c2: f64 = l.c0 * l.c0
+    let tau: f64 = (dv + sqrt(dv * dv + (c2 - vv) * dd)) / (c2 - vv)
+    out[0] = tau
+    out[1] = sp[0] - vx * tau
+    out[2] = sp[1] - vy * tau
+    out[3] = sp[2] - vz * tau
+}
+
+# Block-rate update of the propagation state of every voice for a block of nblk samples. The
+# delay and the gains are ramped linearly from their present values to the new targets across the
+# block (a linear ramp of the delay is a constant Doppler shift within the block). scratch has
+# 8 elements.
+export function aud_listener_update(l: ptr<AudListener>, nblk: i32, scratch: ptr<f64>) -> void {
+    let out: ptr<f64> = scratch
+    let sp: ptr<f64> = scratch + 4
+    l.c0 = sqrt(1.4 * 287.05 * l.temp)
+    let inv: f64 = 1.0 / (nblk as f64)
+    for v in 0 to AUD_NV {
+        let npath: i32 = 1 + l.ground
+        for path in 0 to npath {
+            retard(l, v, path, out, sp)
+            let tau: f64 = out[0] * l.fs
+            let r: f64 = aud_max(l.c0 * out[0], 0.3)
+            let g: f64 = 1.0 / r
+            let az: f64 = atan2(out[2] - l.lpos[1], out[1] - l.lpos[0]) - l.lyaw
+            let pan: f64 = 0.0 - sin(az)
+            let mut gm: f64 = g * l.vgain[v]
+            if path == 1 {
+                gm = g * l.ground_r * l.vgain[v]
+            }
+            let gl: f64 = gm * cos((pan + 1.0) * AUD_PI / 4.0)
+            let gr: f64 = gm * sin((pan + 1.0) * AUD_PI / 4.0)
+            let k: i32 = 2 * v + path
+            if l.primed == 0 {
+                l.tau[k] = tau
+                l.gl[k] = gl
+                l.gr[k] = gr
+            }
+            l.dtau[k] = (tau - l.tau[k]) * inv
+            l.dgl[k] = (gl - l.gl[k]) * inv
+            l.dgr[k] = (gr - l.gr[k]) * inv
+            if path == 0 {
+                l.lpa[v] = 1.0
+                if l.absorb == 1 {
+                    let a4: f64 = aud_air_absorption(4000.0, l.temp, l.rh, 101325.0) * r
+                    if a4 > 0.01 {
+                        let q: f64 = pow(10.0, a4 / 10.0) - 1.0
+                        let fc: f64 = 4000.0 / sqrt(q)
+                        l.lpa[v] = aud_lp_coef(aud_min(fc, 0.45 * l.fs), l.fs)
+                    }
+                }
+            }
+        }
+    }
+    l.primed = 1
+}
+
+# Advance the vehicle position by dt (constant velocity within the block).
+@lifetime(callback)
+export function aud_listener_advance(l: ptr<AudListener>, dt: f64) -> void {
+    l.pos[0] = l.pos[0] + l.vel[0] * dt
+    l.pos[1] = l.pos[1] + l.vel[1] * dt
+    l.pos[2] = l.pos[2] + l.vel[2] * dt
+}
+
+@lifetime(callback)
+function rd(l: ptr<AudListener>, v: i32, delay: f64) -> f64 {
+    let mut dl: f64 = delay
+    if dl < 3.0 {
+        dl = 3.0
+    }
+    if dl > ((AUD_DLM - 4) as f64) {
+        dl = ((AUD_DLM - 4) as f64)
+    }
+    let di: i32 = dl as i32
+    let f: f64 = 1.0 - (dl - (di as f64))
+    let k: i32 = l.w - 1 - di
+    let h0: f64 = 0.0 - f * (f - 1.0) * (f - 2.0) / 6.0
+    let h1: f64 = (f + 1.0) * (f - 1.0) * (f - 2.0) / 2.0
+    let h2: f64 = 0.0 - (f + 1.0) * f * (f - 2.0) / 2.0
+    let h3: f64 = (f + 1.0) * f * (f - 1.0) / 6.0
+    let b: i32 = v * AUD_DLN
+    return h0 * l.buf[b + ((k - 1) & AUD_DLM)] + h1 * l.buf[b + (k & AUD_DLM)] + h2 * l.buf[b + ((k + 1) & AUD_DLM)] + h3 * l.buf[b + ((k + 2) & AUD_DLM)]
+}
+
+# One sample. src holds the six source pressures at 1 m (Pa). out[0], out[1] receive the left and
+# right pressure at the listener (Pa). The delay and gains ramp by their per-sample increments.
+@lifetime(callback)
+export function aud_listener_tick(l: ptr<AudListener>, src: ptr<f64>, out: ptr<f64>) -> void {
+    for v in 0 to AUD_NV {
+        l.buf[v * AUD_DLN + (l.w & AUD_DLM)] = src[v]
+    }
+    l.w = l.w + 1
+    let mut sl: f64 = 0.0
+    let mut sr: f64 = 0.0
+    if l.interior == 1 {
+        let mut m: f64 = 0.0
+        for v in 0 to AUD_NV {
+            m = m + l.cabin_gain[v] * src[v]
+        }
+        let lpv: f64 = aud_lp_tick(l.cabin_lp, l.cabin_a, m)
+        let mut y: f64 = lpv
+        for q in 0 to 4 {
+            y = y + l.cabin_g[q] * aud_bank_tick(l.cabin, q, lpv)
+        }
+        out[0] = y
+        out[1] = y
+        return
+    }
+    for v in 0 to AUD_NV {
+        let x: f64 = rd(l, v, l.tau[2 * v])
+        let y: f64 = aud_lp_tick(l.lp + v, l.lpa[v], x)
+        sl = sl + l.gl[2 * v] * y
+        sr = sr + l.gr[2 * v] * y
+        l.tau[2 * v] = l.tau[2 * v] + l.dtau[2 * v]
+        l.gl[2 * v] = l.gl[2 * v] + l.dgl[2 * v]
+        l.gr[2 * v] = l.gr[2 * v] + l.dgr[2 * v]
+        if l.ground == 1 {
+            let xi: f64 = rd(l, v, l.tau[2 * v + 1])
+            sl = sl + l.gl[2 * v + 1] * xi
+            sr = sr + l.gr[2 * v + 1] * xi
+            l.tau[2 * v + 1] = l.tau[2 * v + 1] + l.dtau[2 * v + 1]
+            l.gl[2 * v + 1] = l.gl[2 * v + 1] + l.dgl[2 * v + 1]
+            l.gr[2 * v + 1] = l.gr[2 * v + 1] + l.dgr[2 * v + 1]
+        }
+    }
+    out[0] = sl
+    out[1] = sr
+}

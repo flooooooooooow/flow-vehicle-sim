@@ -1,0 +1,35 @@
+# Efficiency map of the electric drive (machine plus inverter) on a speed and torque grid.
+# Run: flow run examples/thermal/elec_effmap.flow > docs/media/elec_effmap.csv
+# Columns: rpm, shaft_torque_Nm, eta_drive, loss_cu_W, loss_fe_W, loss_mech_W, loss_inv_W, limited.
+# Negative torque is regeneration. DC link 350 V, winding and magnet at 90 C (assumption).
+import electric.drive { ElParams, ElDrive, el_params_default, el_drive, el_torque_limit, el_regen_limit }
+
+extern {
+    function printf(fmt: string, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64) -> i32
+}
+
+function main() -> i32 {
+    let mut p: ElParams = el_params_default()
+    println("rpm,torque_Nm,eta,loss_cu_W,loss_fe_W,loss_mech_W,loss_inv_W,limited")
+    let tw: f64 = 363.15
+    let ti: f64 = 333.15
+    for r in 1 to 25 {
+        let rpm: f64 = 500.0 * (r as f64)
+        let wm: f64 = rpm / 9.549296585513721
+        let tmax: f64 = el_torque_limit(&p, wm, 350.0, tw, tw, ti)
+        let treg: f64 = el_regen_limit(&p, wm, 350.0, tw, tw, ti, 1.0e9)
+        for j in 0 to 41 {
+            let f: f64 = ((j as f64) - 20.0) / 20.0
+            let mut tq: f64 = f * tmax
+            if f < 0.0 {
+                tq = f * treg
+            }
+            if j != 20 {
+                let d: ElDrive = el_drive(&p, tq, wm, 350.0, tw, tw)
+                printf("%.0f,%.2f,%.5f,%.1f,%.1f,%.1f,%.1f,%.0f", rpm, tq, d.eta, d.lossCu, d.lossFe, d.lossMech, d.lossInv, d.limited as f64)
+                println("")
+            }
+        }
+    }
+    return 0
+}

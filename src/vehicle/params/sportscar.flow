@@ -1,0 +1,132 @@
+# @module vehicle.params.sportscar
+# A sports car preset to match the concept car mesh of libraries/ui/src/carvis (assets/cars/concept_*.obj).
+#
+# Every number here is an assumption. The mesh gives the wheelbase (2.798 m), the track (1.958 m), the tyre
+# radius (0.384 m), the rim radius (0.3033 m) and the hub height, measured by tools/carvis_gltf.py. The rest
+# is typical of a mid-engine sports car of this size and is not data of any real car: 1560 kg sprung mass
+# with 44 percent of the weight on the front axle, centre of mass 0.46 m above the ground, springs of 95 and
+# 105 kN/m at the spring, stiff anti-roll bars, a tyre with the magic formula set of the saloon scaled to
+# the mesh tyre radius plus a 24 mm static deflection, so the loaded radius equals the mesh tyre radius.
+#
+# The linkage is the double wishbone of vehicle.kinpresets moved onto the new axles and widened to the new
+# track by an affine map: x shifted so the axle sits at the new position, z scaled by the track ratio,
+# y shifted so the hub sits at the new hub height. The kinematic metrics of the saloon (kingpin
+# inclination, caster, anti-dive) carry over with the scale of that map and are not tuned.
+#
+# Chassis frame: x forward, y up, z right, origin at the centre of mass. Front axle 1.567 m ahead of it and
+# the rear axle 1.231 m behind it.
+# Names carry an sp prefix.
+
+import vehicle.vmath { Vec3d, vec }
+import vehicle.kinematics { KinSpec, KinPose, KinMetrics, kinMakeSpec, kinPoseDesign, kinSpringLength, kinMetrics }
+import vehicle.suspunit { SuspUnit, susExample, susFreeLength }
+import vehicle.hifi { HvParams, HvState }
+import vehicle.hifipreset { hpSaloon, hpAtRest }
+import vehicle.drivetrain { DtrParams }
+import vehicle.tiremodel { TmParams }
+
+export const SP_WHEELBASE: f64 = 2.798
+export const SP_TRACK: f64 = 1.958
+export const SP_CG_HEIGHT: f64 = 0.46
+export const SP_FRONT_X: f64 = 1.567
+export const SP_REAR_X: f64 = -1.231
+export const SP_TYRE_R: f64 = 0.384
+export const SP_RIM_R: f64 = 0.3033
+export const SP_HUB_Y: f64 = -0.076
+
+# Affine map of a saloon point to the sports car. axle: 0 front, 1 rear.
+function spMap(p: Vec3d, axle: i32) -> Vec3d {
+    let zf: f64 = 0.979 / 0.775
+    if axle == 0 {
+        return vec(p.x - 1.2 + SP_FRONT_X, p.y + 0.124, p.z * zf)
+    }
+    return vec(p.x + 1.4 + SP_REAR_X, p.y + 0.122, p.z * zf)
+}
+
+# Front view line intersection of the arms, then the tie rod inner height that puts the rod on the line
+# from the tie rod outer point to that instant centre (same rule as vehicle.kinpresets).
+function spTieInnerHeight(ubj: Vec3d, up: Vec3d, lbj: Vec3d, lo: Vec3d, tro: Vec3d, triZ: f64) -> f64 {
+    let su: f64 = (up.y - ubj.y) / (up.z - ubj.z)
+    let sl: f64 = (lo.y - lbj.y) / (lo.z - lbj.z)
+    let z: f64 = (lbj.y - ubj.y + su * ubj.z - sl * lbj.z) / (su - sl)
+    let y: f64 = ubj.y + su * (z - ubj.z)
+    return tro.y + (y - tro.y) * (tro.z - triZ) / (tro.z - z)
+}
+
+export function spFront(side: f64) -> KinSpec {
+    let ubj: Vec3d = spMap(vec(1.188, -0.095, -0.675), 0)
+    let up: Vec3d = spMap(vec(1.080, -0.140, -0.440), 0)
+    let lbj: Vec3d = spMap(vec(1.205, -0.325, -0.715), 0)
+    let lo: Vec3d = spMap(vec(1.020, -0.330, -0.420), 0)
+    let tro: Vec3d = spMap(vec(1.100, -0.270, -0.677), 0)
+    let tri0: Vec3d = spMap(vec(1.100, 0.0, -0.250), 0)
+    let triY: f64 = spTieInnerHeight(ubj, up, lbj, lo, tro, tri0.z)
+    return kinMakeSpec(0, side,
+        spMap(vec(1.300, -0.130, -0.440), 0), up, ubj,
+        spMap(vec(1.380, -0.330, -0.420), 0), lo, lbj,
+        vec(tri0.x, triY, tri0.z), tro, spMap(vec(1.200, -0.200, -0.775), 0),
+        -0.6, 0.10,
+        spMap(vec(1.200, 0.300, -0.600), 0), spMap(vec(1.200, 0.000, -0.700), 0),
+        spMap(vec(1.200, 0.100, -0.500), 0), spMap(vec(1.200, -0.328, -0.600), 0),
+        spMap(vec(1.160, -0.310, -0.550), 0),
+        1.0, 0.380, SP_CG_HEIGHT, SP_WHEELBASE, 0.75, 0.0)
+}
+
+export function spRear(side: f64) -> KinSpec {
+    let ubj: Vec3d = spMap(vec(-1.400, -0.085, -0.705), 1)
+    let up: Vec3d = spMap(vec(-1.500, -0.100, -0.420), 1)
+    let lbj: Vec3d = spMap(vec(-1.395, -0.320, -0.725), 1)
+    let lo: Vec3d = spMap(vec(-1.520, -0.295, -0.380), 1)
+    let tro: Vec3d = spMap(vec(-1.560, -0.260, -0.700), 1)
+    let tri0: Vec3d = spMap(vec(-1.560, 0.0, -0.300), 1)
+    let triY: f64 = spTieInnerHeight(ubj, up, lbj, lo, tro, tri0.z)
+    return kinMakeSpec(0, side,
+        spMap(vec(-1.300, -0.095, -0.420), 1), up, ubj,
+        spMap(vec(-1.280, -0.285, -0.380), 1), lo, lbj,
+        vec(tri0.x, triY, tri0.z), tro, spMap(vec(-1.400, -0.198, -0.775), 1),
+        -1.2, 0.15,
+        spMap(vec(-1.400, 0.300, -0.600), 1), spMap(vec(-1.400, 0.000, -0.700), 1),
+        spMap(vec(-1.400, 0.050, -0.500), 1), spMap(vec(-1.400, -0.310, -0.580), 1),
+        spMap(vec(-1.360, -0.308, -0.540), 1),
+        0.0, 0.380, SP_CG_HEIGHT, SP_WHEELBASE, 0.25, 1.0)
+}
+
+# Parameters of the sports car. The saloon preset supplies the structure (steering, aero map, brakes, inertia
+# shape) and this function replaces the geometry, the mass, the springs and the tyre size.
+export function spSportsCar(drive: DtrParams) -> HvParams {
+    let mut p: HvParams = hpSaloon(drive, false)
+    let g: f64 = 9.80665
+    let ms: f64 = 1560.0
+    let k: f64 = ms / p.sprungMass
+    p.k0 = spFront(-1.0)
+    p.k1 = spFront(1.0)
+    p.k2 = spRear(-1.0)
+    p.k3 = spRear(1.0)
+    p.sprungMass = ms
+    p.unsprungMass = 34.0
+    p.wheelbase = SP_WHEELBASE
+    p.underbodyY = -0.37
+    let wb: f64 = SP_WHEELBASE
+    let wFront: f64 = 0.44 * ms * g * 0.5
+    let wRear: f64 = 0.56 * ms * g * 0.5
+    let mF: KinMetrics = kinMetrics(p.k0, 0.0, 0.0)
+    let mR: KinMetrics = kinMetrics(p.k2, 0.0, 0.0)
+    let kF: f64 = 95000.0
+    let kR: f64 = 105000.0
+    p.unitFront = susExample(kF, susFreeLength(kF, kinSpringLength(p.k0, kinPoseDesign(p.k0)), mF.motionRatio, wFront), 6000.0)
+    p.unitRear = susExample(kR, susFreeLength(kR, kinSpringLength(p.k2, kinPoseDesign(p.k2)), mR.motionRatio, wRear), 4000.0)
+    let mut t: TmParams = p.tire
+    t.r0 = SP_TYRE_R + 0.024
+    t.rimRadius = SP_RIM_R
+    t.fnomin = 4500.0
+    t.verticalStiffness = 320000.0
+    p.tire = t
+    return p
+}
+
+# The car at rest at (x, z) with the given yaw, at the preset centre of mass height.
+export function spAtRest(p: HvParams, x: f64, z: f64, yaw: f64, ambient: f64, gear: i32) -> HvState {
+    let mut s: HvState = hpAtRest(p, x, z, yaw, ambient, gear)
+    s.position = vec(x, SP_CG_HEIGHT, z)
+    return s
+}
