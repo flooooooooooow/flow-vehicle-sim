@@ -1,6 +1,6 @@
 [package]
 name = "flow-vehicle-sim"
-version = "0.1.3"
+version = "0.1.4"
 description = "Vehicle dynamics, tires, powertrains, thermal models, aerodynamics and engine sound in Flow"
 license = "MIT"
 
@@ -20,6 +20,6 @@ structure = "flow_packages/flow-physics/src/structure"
 deform = "flow_packages/flow-physics/src/deform"
 
 [dependencies]
-flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.3" }
+flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.4" }
 
 [dev-dependencies]

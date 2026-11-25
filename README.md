@@ -2,7 +2,7 @@
 
 Vehicle dynamics, tires, drivetrains, combustion and electric powertrains, thermal models, aerodynamics and engine sound, written in Flow.
 
-**Status.** Version 0.1.3. The models are checked against published references where one exists (Magic Formula 6.2 for the tire, EPA part-load data for the engine) and against their own conservation tests elsewhere. No model here is validated against a measured car. Not safety qualified.
+**Status.** Version 0.1.4. The models are checked against published references where one exists (Magic Formula 6.2 for the tire, EPA part-load data for the engine) and against their own conservation tests elsewhere. No model here is validated against a measured car. Not safety qualified.
 
 ## Install
 
@@ -24,8 +24,8 @@ audio = "flow_packages/flow-vehicle-sim/src/audio"
 herbie = "flow_packages/flow-vehicle-sim/third_party/herbie/src"
 
 [dependencies]
-flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.3" }
-flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.3" }
+flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.4" }
+flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.4" }
 ```
 
 Then run `flow pkg install`.
