@@ -137,7 +137,7 @@ rigid, so a pneumatic tire on firm soil sinks less than computed.
 | Parameter | Value | Unit | Source |
 |---|---|---|---|
 | MF 6.2 coefficients, cfx, cfy, thermal capacities and conductances | `tmPassenger205` | | docs/vehicle/tire.md (tire file, assumptions as listed there) |
-| scale, wetFactor per surface | asphalt 1.00 / 0.62, gravel 0.72 / 0.85, dirt 0.62 / 0.72, grass 0.55 / 0.65, sand 0.60 / 0.80, rock 0.80 / 0.70, snow 0.28 / 0.90, ice 0.12 / 1.00, water 0.20 / 1.00 | 1 | docs/world-interface.md (the world uses them) |
+| scale, wetFactor per surface | asphalt 1.00 / 0.62, gravel 0.72 / 0.85, dirt 0.62 / 0.72, grass 0.45 / 0.65, sand 0.60 / 0.80, rock 0.80 / 0.70, snow 0.28 / 0.90, ice 0.12 / 1.00, water 0.20 / 1.00 | 1 | docs/world-interface.md (the world uses them) |
 | scale, wetFactor, paint and kerb | 0.90 / 0.45 and 0.85 / 0.60 | 1 | assumption |
 | rk, hard surfaces | 0.713 asphalt, paint, kerb; 0.75 rock | 1 | asphalt: MF 6.2 `Fx(kappa = 1) / peak` at 3924 N, measured in `fric_test_mf`. Others assumption |
 | rk, loose surfaces | gravel 0.97, dirt 0.95, grass 0.95, sand 0.97, snow 0.80, ice 0.65, water 0.85 | 1 | assumption |
@@ -267,6 +267,51 @@ Each curve is a sweep of the slip ratio at a fixed slip angle. At 2 to 6 degrees
 and agrees with MF 6.2 (dashed). At 14 and 25 degrees the model has less force than MF. MF 6.2 gives a larger combined force there than the
 friction circle with the kinetic level allows. The sliding law causes this, and it leaves the model below MF at very
 large slip.
+
+## What the long drive found
+
+`tests/drive/drive_soak.flow` drives the car of the app for 15 minutes on the road, flat out on the road and across
+country, at the live step, and flags any frame in which the car gains more than 12 J/kg of kinetic and potential
+energy, turns faster than 12 rad/s or loses its position. It found two faults. Both threw the car.
+
+1. **A wheel far above its load range.** The friction coefficient of MF 6.2 is a straight line in the load,
+   `mu = pdx1 + pdx2 dfz` with `pdx2` below zero. A tire file is fitted up to about twice its nominal load. A wheel that
+   takes the landing of a jump carried 35 times the nominal load for a few steps, the coefficient went to -2.3, and the
+   sliding tire pushed the car forward: 114 to 144 km/h in five frames. `mfSteady` and `mfSlipStiffness` now read the
+   coefficients at 2.5 times the nominal load for any load above it (`MF_LOAD_RANGE`), and the forces grow with the
+   load from there. `tests/vehicle/test_mf_load_range.flow` loads the tire from 0.1 to 50 times its nominal load.
+2. **A suspension linkage that did not solve.** `kinSolve` took plain Newton steps from the pose of the step before
+   and returned whatever it had after 14 of them. From a guess on the far side of a toggle point the wheel centre
+   ended metres from the car, the tire saw 0.3 m of deflection and answered with 750 kN. The solve now halves a step
+   that does not lower the residual, falls back to a walk from the design pose, and when the linkage cannot reach the
+   travel and rack asked for it returns the last pose it could reach. `tests/vehicle/test_kin_robust.flow` solves every
+   corner of the sports car from far guesses. With the old solver the farthest wheel centre in that test is 392 m
+   from the car.
+
+After both fixes a 45 minute run of the three drives has no such frame.
+
+## What a driver would measure
+
+`tests/drive/full_realism.flow` measures the car of the app in the live step and holds each number to a band from road
+tests.
+
+| Measure | Value | Road tests |
+|---|---|---|
+| Stop from 100 km/h, assists on, dry | 40.7 m, 0.97 g | 33 to 40 m |
+| The same stop on a wet road | 1.43 times the dry distance | 1.2 to 1.6 times |
+| The same stop with the wheels locked | 1.18 times | 1.1 to 1.4 times |
+| Cornering at 70 km/h, steering key held, dry | 0.84 g | 0.9 to 1.1 g on a skidpad |
+| The same on a wet road | 0.78 of dry | 0.6 to 0.8 |
+| Stop from 50 km/h on grass | 0.48 g | 0.35 to 0.55 g |
+| 0 to 100 km/h | 15.5 s | 3.5 to 5.5 s for a sports car |
+
+Two things changed to get there. A full steering key used to ask for 7 m/s2 of lateral acceleration whatever the
+surface, without the understeer of the car, and reached 0.55 g on a dry road. It now asks for 0.88 of the friction
+scale of the surface under the car times g, with the understeer term (`drvSimStep`). And the dry friction scale of
+grass went from 0.55 to 0.45, in the world table and in the friction table.
+
+The launch is slow because the engine of the app is the 1.6 litre of the engine simulation: about 150 Nm and 75 kW at
+the wheels of a 1,500 kg car. The tires are not the limit there.
 
 ## Limits
 

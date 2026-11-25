@@ -288,44 +288,88 @@ function kinResidualNorm(s: KinSpec) -> f64 {
     return sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3] + r[4] * r[4] + r[5] * r[5])
 }
 
-export function kinSolve(s: KinSpec, travel: f64, rack: f64, guess: KinPose) -> KinPose {
+# One Newton solve from a guess. Each step is taken whole when it lowers the residual and is halved, up to
+# five times, when it does not. Plain Newton steps from a guess on the far side of a toggle point can
+# leave the wheel centre metres away with the links nowhere near their lengths.
+function kinNewton(s: KinSpec, travel: f64, rack: f64, guess: KinPose) -> KinPose {
     let mut wc: Vec3d = Vec3d { x: guess.wc.x, y: s.wc0.y + travel, z: guess.wc.z }
     let mut r: Mat3d = guess.rot
     let mut it: i32 = 0
-    let mut res: f64 = 1.0
-    let mut going: bool = true
-    while going {
-        kinAssemble(s, wc, r, travel, rack)
-        res = kinResidualNorm(s)
-        if res < 1.0e-13 or it >= 14 {
-            going = false
-        } else {
-            let sing: i32 = nmSolve(s.jac, s.rhs, 6)
-            if sing != 0 {
-                going = false
-                res = 1.0
-            } else {
-                let d: ptr<f64> = s.rhs
-                wc = Vec3d { x: wc.x + d[0], y: wc.y + d[1], z: wc.z + d[2] }
-                r = mmul(kinRotExp(Vec3d { x: d[3], y: d[4], z: d[5] }), r)
-                it = it + 1
-            }
+    kinAssemble(s, wc, r, travel, rack)
+    let mut res: f64 = kinResidualNorm(s)
+    while res >= 1.0e-13 and it < 14 {
+        let sing: i32 = nmSolve(s.jac, s.rhs, 6)
+        if sing != 0 {
+            res = 1.0
+            break
         }
+        let dx: f64 = s.rhs[0]
+        let dy: f64 = s.rhs[1]
+        let dz: f64 = s.rhs[2]
+        let ax: f64 = s.rhs[3]
+        let ay: f64 = s.rhs[4]
+        let az: f64 = s.rhs[5]
+        let mut k: f64 = 1.0
+        let mut tries: i32 = 0
+        let mut wcN: Vec3d = wc
+        let mut rN: Mat3d = r
+        let mut resN: f64 = res
+        while true {
+            wcN = Vec3d { x: wc.x + dx * k, y: wc.y + dy * k, z: wc.z + dz * k }
+            rN = mmul(kinRotExp(Vec3d { x: ax * k, y: ay * k, z: az * k }), r)
+            kinAssemble(s, wcN, rN, travel, rack)
+            resN = kinResidualNorm(s)
+            if resN < res or tries >= 5 {
+                break
+            }
+            k = k * 0.5
+            tries = tries + 1
+        }
+        it = it + 1
+        if resN >= res {
+            # no shorter step helps: the links cannot reach from here
+            break
+        }
+        wc = wcN
+        r = rN
+        res = resN
     }
-    return KinPose { wc: wc, rot: kinOrtho(r), travel: travel, rack: rack, residual: res, iterations: it, converged: res < 1.0e-11 }
+    return KinPose { wc: wc, rot: kinOrtho(r), travel: travel, rack: rack, residual: res, iterations: it, converged: res < 1.0e-9 }
+}
+
+# The pose of the linkage at a travel and a rack position, from a guess (the pose of the step before).
+# When the solve from the guess does not converge, the pose is found by walking from the design pose
+# (kinSolveFromDesign). When the linkage cannot reach the travel and rack asked for, the result is the
+# last pose it could reach on that walk, with converged false. A caller always gets a pose whose links
+# have their lengths.
+export function kinSolve(s: KinSpec, travel: f64, rack: f64, guess: KinPose) -> KinPose {
+    let p: KinPose = kinNewton(s, travel, rack, guess)
+    if p.converged {
+        return p
+    }
+    return kinSolveFromDesign(s, travel, rack)
 }
 
 # Solve from the design pose in steps of at most 15 mm of travel and 5 mm of rack, so the
-# result does not depend on a good initial guess.
+# result does not depend on a good initial guess. The walk stops at the first step the linkage cannot
+# make and returns the pose before it, marked as not converged.
 export function kinSolveFromDesign(s: KinSpec, travel: f64, rack: f64) -> KinPose {
     let mut p: KinPose = kinPoseDesign(s)
     let nq: i32 = (absd(travel) / 0.015) as i32 + 1
     let nr: i32 = (absd(rack) / 0.005) as i32 + 1
     for i in 1 to (nq + 1) {
-        p = kinSolve(s, travel * (i as f64) / (nq as f64), 0.0, p)
+        let q: KinPose = kinNewton(s, travel * (i as f64) / (nq as f64), 0.0, p)
+        if !q.converged {
+            return KinPose { wc: p.wc, rot: p.rot, travel: p.travel, rack: p.rack, residual: q.residual, iterations: q.iterations, converged: false }
+        }
+        p = q
     }
     for i in 1 to (nr + 1) {
-        p = kinSolve(s, travel, rack * (i as f64) / (nr as f64), p)
+        let q: KinPose = kinNewton(s, travel, rack * (i as f64) / (nr as f64), p)
+        if !q.converged {
+            return KinPose { wc: p.wc, rot: p.rot, travel: p.travel, rack: p.rack, residual: q.residual, iterations: q.iterations, converged: false }
+        }
+        p = q
     }
     return p
 }

@@ -1,0 +1,78 @@
+# The linkage solve never hands back a broken pose.
+# A car that was thrown into the air in the drive app traced to kinSolve: plain Newton steps from a guess
+# far from the answer left the front left wheel centre metres from the car with a residual of 24, and the
+# tire force that followed was 750 kN. Here every corner of the sports car is solved over travel and rack
+# well past their working ranges, each time from a guess at the other end of the range. Every pose that
+# comes back must have its links at their lengths (the pose is one the walk from the design pose reached)
+# and its wheel centre within 0.45 m of the design position.
+#   flow run tests/vehicle/test_kin_robust.flow
+import vehicle.kinematics { KinSpec, KinPose, kinSolve, kinSolveFromDesign, kinPoseDesign }
+import vehicle.hifi { HvParams, hvKin }
+import vehicle.drivetrain { dtrCombustionSaloon }
+import vehicle.params.sportscar { spSportsCar }
+import vehicle.vmath { Vec3d, vsub, vlen }
+
+function main() -> i32 {
+    let p: HvParams = spSportsCar(dtrCombustionSaloon())
+    let mut fails: i32 = 0
+    let mut solved: i32 = 0
+    let mut unreachable: i32 = 0
+    let mut worst: f64 = 0.0
+    let mut worstResidual: f64 = 0.0
+    for corner in 0 to 4 {
+        let spec: KinSpec = hvKin(p, corner)
+        let design: KinPose = kinPoseDesign(spec)
+        for a in 0 to 15 {
+            let travel: f64 = -0.21 + 0.03 * (a as f64)
+            for b in 0 to 13 {
+                let rack: f64 = -0.12 + 0.02 * (b as f64)
+                # the guess is the pose at the opposite travel and rack, where one exists
+                let far: KinPose = kinSolveFromDesign(spec, 0.0 - travel * 0.5, 0.0 - rack * 0.5)
+                let pose: KinPose = kinSolve(spec, travel, rack, far)
+                let off: f64 = vlen(vsub(pose.wc, design.wc))
+                if off > worst {
+                    worst = off
+                }
+                if pose.converged {
+                    solved = solved + 1
+                    if pose.residual > worstResidual {
+                        worstResidual = pose.residual
+                    }
+                } else {
+                    unreachable = unreachable + 1
+                }
+                if off > 0.45 or off != off {
+                    fails = fails + 1
+                }
+                # a pose that did not reach the target is one the walk did reach: solving for its own
+                # travel and rack from itself converges at once
+                if !pose.converged {
+                    let again: KinPose = kinSolve(spec, pose.travel, pose.rack, pose)
+                    if !again.converged or vlen(vsub(again.wc, pose.wc)) > 1.0e-6 {
+                        fails = fails + 1
+                    }
+                }
+            }
+        }
+    }
+    println("poses solved, targets the linkage cannot reach, farthest wheel centre from design (m), worst residual of a solved pose:")
+    println(solved)
+    println(unreachable)
+    println(worst)
+    println(worstResidual)
+    if solved < 400 {
+        println("FAIL too few targets were reachable for the test to mean anything")
+        fails = fails + 1
+    }
+    if worstResidual > 1.0e-9 {
+        println("FAIL a pose marked as solved has a residual")
+        fails = fails + 1
+    }
+    if fails == 0 {
+        println("PASS test_kin_robust")
+        return 0
+    }
+    println("FAIL a pose is broken or far from the car")
+    println(fails)
+    return 1
+}

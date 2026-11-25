@@ -116,7 +116,7 @@ export function fric_surface(id: i32) -> FricSurface {
     if id == FRIC_WATER {
         return fricRow(id, 0.20, 0.85, 0.85, 1.0, 1.00, 0.2)
     }
-    let g: FricSurface = fricSoil(fricRow(FRIC_GRASS, 0.55, 0.95, 0.90, 1.0, 0.65, 0.2), 0.9, 4000.0, 3000000.0, 5000.0, 27.0, 0.015)
+    let g: FricSurface = fricSoil(fricRow(FRIC_GRASS, 0.45, 0.95, 0.90, 1.0, 0.65, 0.2), 0.9, 4000.0, 3000000.0, 5000.0, 27.0, 0.015)
     return fricMark(g, 2, 0.20, 0.30, 0.10, 0.015, 0.55)
 }
 

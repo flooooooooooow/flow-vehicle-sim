@@ -362,6 +362,14 @@ function mfMin(a: f64, b: f64) -> f64 {
     return b
 }
 
+# The load range of the coefficients, as a multiple of the nominal load. A tire file is fitted to
+# measurements up to about twice its nominal load (FZMAX in a .tir file). The friction coefficient of the
+# formula is a straight line in the load, mu = pdx1 + pdx2 dfz with pdx2 below zero, and far past the range
+# the line crosses zero: at 35 times the nominal load, which a wheel sees for an instant when a car lands
+# on it, the coefficient was -2.3 and the sliding tire pushed the car forward. Loads above the range use
+# the coefficients of its top.
+export const MF_LOAD_RANGE: f64 = 2.5
+
 function mfFz0(p: MfParams, sc: MfScale) -> f64 {
     return p.fnomin * sc.lfzo
 }
@@ -468,6 +476,15 @@ export function mfCorneringStiffnessAD(p: MfParams, gamma: f64, fz: f64, pressur
 
 # Slopes at zero slip: Kx (dFx/dkappa) and Ky (dFy/dalpha), from the closed form B C D.
 export function mfSlipStiffness(p: MfParams, gamma: f64, fz: f64, pressure: f64, sc: MfScale) -> MfStiff {
+    let top: f64 = MF_LOAD_RANGE * mfFz0(p, sc)
+    if fz > top {
+        let m: MfStiff = mfSlipStiffnessIn(p, gamma, top, pressure, sc)
+        return MfStiff { kx: m.kx * fz / top, ky: m.ky * fz / top }
+    }
+    return mfSlipStiffnessIn(p, gamma, fz, pressure, sc)
+}
+
+function mfSlipStiffnessIn(p: MfParams, gamma: f64, fz: f64, pressure: f64, sc: MfScale) -> MfStiff {
     let gs: f64 = sin(gamma)
     let c: MfLat = mfLatCoef(p, gs, fz, pressure, 0.0, sc, 0.0)
     let l: MfLong = mfLongCoef(p, gs, fz, pressure, 0.0, sc, 0.0)
@@ -483,6 +500,18 @@ export struct MfStiff {
 # the inflation pressure in Pa (gauge as in the .tir file), vx the forward speed (for the rolling
 # resistance speed terms and the optional friction speed dependence). Valid for vx >= 0.
 export function mfSteady(p: MfParams, kappa: f64, alpha: f64, gamma: f64, fz: f64, pressure: f64, vx: f64, sc: MfScale) -> MfForces {
+    # Above the load range of the coefficients the formula is read at the top of the range and the forces
+    # and moments grow with the load, so the friction coefficients keep their values there (mfLoadRange).
+    let top: f64 = MF_LOAD_RANGE * mfFz0(p, sc)
+    if fz > top {
+        let m: MfForces = mfSteadyIn(p, kappa, alpha, gamma, top, pressure, vx, sc)
+        let k: f64 = fz / top
+        return MfForces { fx: m.fx * k, fy: m.fy * k, mz: m.mz * k, mx: m.mx * k, my: m.my * k, muX: m.muX, muY: m.muY, kx: m.kx * k, ky: m.ky * k, trail: m.trail, fx0: m.fx0 * k, fy0: m.fy0 * k }
+    }
+    return mfSteadyIn(p, kappa, alpha, gamma, fz, pressure, vx, sc)
+}
+
+function mfSteadyIn(p: MfParams, kappa: f64, alpha: f64, gamma: f64, fz: f64, pressure: f64, vx: f64, sc: MfScale) -> MfForces {
     if fz <= 0.0 {
         return MfForces { fx: 0.0, fy: 0.0, mz: 0.0, mx: 0.0, my: 0.0, muX: 0.0, muY: 0.0, kx: 0.0, ky: 0.0, trail: 0.0, fx0: 0.0, fy0: 0.0 }
     }

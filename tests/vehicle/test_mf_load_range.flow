@@ -1,0 +1,72 @@
+# The Magic Formula tire past the load range of its coefficients.
+# A sliding car gained 30 km/h in five frames in the drive app: a wheel that took the landing of a jump
+# carried 35 times its nominal load, the load term of the friction coefficient (pdx1 + pdx2 dfz, pdx2 below
+# zero) went to -2.3, and the braking tire pushed the car forward. Here the tire is loaded from a tenth of
+# its nominal load to 50 times it. At every load a braking slip must give a force that brakes, a slip angle
+# a force that opposes it, both friction coefficients must stay positive and under 2, and the forces must
+# not jump where the range ends.
+#   flow run tests/vehicle/test_mf_load_range.flow
+import vehicle.mf62 { MfParams, MfForces, MfScale, mfPassenger205, mfScaleOne, mfSteady, mfSlipStiffness, MfStiff, MF_LOAD_RANGE }
+
+function main() -> i32 {
+    let p: MfParams = mfPassenger205()
+    let sc: MfScale = mfScaleOne()
+    let f0: f64 = p.fnomin
+    let mut fails: i32 = 0
+    let mut worstMu: f64 = 10.0
+    let mut topMu: f64 = 0.0
+    for k in 0 to 60 {
+        # loads from 0.1 to about 50 times the nominal load, in equal ratios
+        let fz: f64 = f0 * 0.1 * exp(0.1053 * (k as f64))
+        let brake: MfForces = mfSteady(p, -0.3, 0.0, 0.0, fz, p.nomPressure, 20.0, sc)
+        let lock: MfForces = mfSteady(p, -1.0, 0.0, 0.0, fz, p.nomPressure, 20.0, sc)
+        let drive: MfForces = mfSteady(p, 0.2, 0.0, 0.0, fz, p.nomPressure, 20.0, sc)
+        let side: MfForces = mfSteady(p, 0.0, 0.12, 0.0, fz, p.nomPressure, 20.0, sc)
+        let st: MfStiff = mfSlipStiffness(p, 0.0, fz, p.nomPressure, sc)
+        if brake.fx >= 0.0 or lock.fx >= 0.0 or drive.fx <= 0.0 {
+            println("FAIL the longitudinal force has the wrong sign at this load over the nominal load:")
+            println(fz / f0)
+            fails = fails + 1
+        }
+        if side.fy * mfSteady(p, 0.0, -0.12, 0.0, fz, p.nomPressure, 20.0, sc).fy >= 0.0 {
+            println("FAIL the side force does not change sign with the slip angle at this load over the nominal load:")
+            println(fz / f0)
+            fails = fails + 1
+        }
+        if brake.muX <= 0.3 or brake.muX > 2.0 or side.muY <= 0.3 or side.muY > 2.0 {
+            println("FAIL a friction coefficient is outside 0.3 to 2 at this load over the nominal load:")
+            println(fz / f0)
+            println(brake.muX)
+            println(side.muY)
+            fails = fails + 1
+        }
+        if st.kx <= 0.0 {
+            println("FAIL the slip stiffness is not positive")
+            fails = fails + 1
+        }
+        if brake.muX < worstMu {
+            worstMu = brake.muX
+        }
+        if fz > f0 * 40.0 {
+            topMu = brake.muX
+        }
+    }
+    # no jump at the end of the range
+    let below: MfForces = mfSteady(p, -0.3, 0.05, 0.0, f0 * MF_LOAD_RANGE * 0.9999, p.nomPressure, 20.0, sc)
+    let above: MfForces = mfSteady(p, -0.3, 0.05, 0.0, f0 * MF_LOAD_RANGE * 1.0001, p.nomPressure, 20.0, sc)
+    println("smallest longitudinal friction coefficient over the loads, its value past 40 times the nominal load:")
+    println(worstMu)
+    println(topMu)
+    println("braking force just below and just above the end of the range (N):")
+    println(below.fx)
+    println(above.fx)
+    if (below.fx - above.fx) > 0.001 * (0.0 - below.fx) or (above.fx - below.fx) > 0.001 * (0.0 - below.fx) {
+        println("FAIL the force jumps where the range ends")
+        fails = fails + 1
+    }
+    if fails == 0 {
+        println("PASS test_mf_load_range")
+        return 0
+    }
+    return 1
+}
