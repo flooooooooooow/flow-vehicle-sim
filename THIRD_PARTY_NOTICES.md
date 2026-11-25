@@ -77,6 +77,16 @@ here, and the physics of the saloon stay those of `vehicle.hifipreset`.
 | Sketchfab models | Download needs a login. The only one of interest is the upstream of Car Concept above. |
 | Chrono `bmw` (42 MB) and other Chrono meshes | Brand named or over the size budget. |
 
+## EZ-Tree (nature.eztree)
+
+| Item | Value |
+|---|---|
+| Use | The tree skeleton generator `libraries/game-engine/src/nature/eztree.flow` is a port to Flow of the branch and leaf generation of `src/lib/tree.js` and `src/lib/rng.js`. The species use the numbers of six presets from `src/lib/presets` |
+| Source | https://github.com/dgreenheck/ez-tree |
+| Copyright | Copyright (c) 2024 Daniel Greenheck |
+| Licence | MIT, `libraries/game-engine/third_party/ez-tree/LICENSE` |
+| Not used | The textures, the leaf and bark materials, the trellis and the application |
+
 ## Herbie (third_party/herbie)
 
 | Item | Value |
