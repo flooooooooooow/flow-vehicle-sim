@@ -4,6 +4,9 @@ version = "0.1.4"
 description = "Vehicle dynamics, tires, powertrains, thermal models, aerodynamics and engine sound in Flow"
 license = "MIT"
 
+[toolchain]
+flow = "2.0.0"
+
 [paths]
 vehicle = "src/vehicle"
 engine = "src/engine"
