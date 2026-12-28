@@ -1,5 +1,4 @@
 flow_packages/
-flow.lock
 build/*
 !build/.gitkeep
 scratch/*
