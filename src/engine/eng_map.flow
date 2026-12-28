@@ -8,7 +8,7 @@
 # consumption, volumetric efficiency, spark advance, intake cam phase, intake manifold pressure
 # and exhaust temperature.
 #
-# Herbie's engine (libraries/vehicle-sim/third_party/herbie/src/engine.flow, mappedEngineStep) reads a Table2D with
+# Herbie's engine (flow_packages/herbie/src/engine.flow, mappedEngineStep) reads a Table2D with
 # x axis rpm, y axis throttle and values[xIndex * yCount + yIndex] in N m. eng_map_table returns
 # the indicated torque as such a table, so `mappedEngineStep(state, params, eng_map_table(m), ...)`
 # works with no change to libraries/vehicle-sim/src/vehicle. eng_torque_map(m, rpm, throttle) is the same lookup as a

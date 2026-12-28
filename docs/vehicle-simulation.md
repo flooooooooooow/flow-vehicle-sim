@@ -314,14 +314,14 @@ tire relaxation, the equal-split differential, the missing limited slip and stab
 | `libraries/vehicle-sim/src/vehicle/` | The model. One module per subsystem. |
 | `examples/vehicle/` | `lap.flow`, `corner.flow`, `brake.flow` (rendered with `render3d`), `drive.flow` (keyboard) and `drive_replay.flow` (recorded keys). |
 | `tests/vehicle/` | The tests of the standalone model (fifteen) and of the high-fidelity model. Each is a program whose `main` returns 0 on success. |
-| `libraries/vehicle-sim/third_party/herbie/` | A pinned copy of Herbie's `src/` with its MIT licence. `VERSION.md` names the upstream commit (318a75c). |
+| `flow_packages/herbie/` | Herbie at tag `v0.3.1` (commit 318a75c), installed by `flow pkg install`. |
 | `tools/run_vehicle_tests.sh` | Runs everything in `tests/vehicle/`. |
 | `tools/run_metrics.sh`, `tools/plot_report.py`, `tools/check_names.sh` | Metrics CSVs and figures, and the duplicate-name check. |
 | `docs/compiler-notes.md` | Compiler problems found along the way. |
 | `libraries/vehicle-sim/src/vehicle/drive*.flow` | The drivable example: `driveinput` (key mask, smoothing), `drivesession` (model, lap timer, assists), `drivescript` (recorded keys), `driveview` (window, camera, overlay). |
 | `tools/drive_script_gen.flow` | Generates the key table in `drivescript.flow`. |
 
-`flow.toml` maps `herbie = "libraries/vehicle-sim/third_party/herbie/src"` and `vehicle = "libraries/vehicle-sim/src/vehicle"` under
+`flow.toml` maps `herbie = "flow_packages/herbie/src"` and `vehicle = "libraries/vehicle-sim/src/vehicle"` under
 `[paths]`, so a module is imported with `import herbie.vehicle { quarterCarStep }` or
 `import vehicle.tire { tireForces }`. Import paths resolve through the nearest `flow.toml`.
 A `[paths]` root can point outside the repository with a relative path such as `../herbie/src`. An absolute path does not resolve. The repository carries a vendored copy so a plain clone builds with no sibling checkout. The copy is unmodified.

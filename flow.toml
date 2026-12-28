@@ -12,14 +12,15 @@ electric = "src/electric"
 thermal = "src/thermal"
 friction = "src/friction"
 audio = "src/audio"
-herbie = "third_party/herbie/src"
 # import roots of the dependencies
+herbie = "flow_packages/herbie/src"
 physics = "flow_packages/flow-physics/src/physics"
 softbody = "flow_packages/flow-physics/src/softbody"
 structure = "flow_packages/flow-physics/src/structure"
 deform = "flow_packages/flow-physics/src/deform"
 
 [dependencies]
+herbie = { git = "https://github.com/flooooooooooow/herbie", tag = "v0.3.1" }
 flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.4" }
 
 [dev-dependencies]

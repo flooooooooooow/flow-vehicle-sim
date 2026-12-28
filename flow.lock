@@ -12,6 +12,18 @@
         "tag": "v0.1.4",
         "rev": "f015555f8b5958c8180a5673406c9bb20a6f353d"
       }
+    },
+    "herbie": {
+      "version": {
+        "git": "https://github.com/flooooooooooow/herbie",
+        "tag": "v0.3.1"
+      },
+      "source": "git",
+      "resolved": {
+        "git": "https://github.com/flooooooooooow/herbie",
+        "tag": "v0.3.1",
+        "rev": "318a75c8bf43ef5b1ddb6f8830faab3439990ebd"
+      }
     }
   }
 }

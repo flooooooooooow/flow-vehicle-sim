@@ -21,9 +21,10 @@ electric = "flow_packages/flow-vehicle-sim/src/electric"
 thermal = "flow_packages/flow-vehicle-sim/src/thermal"
 friction = "flow_packages/flow-vehicle-sim/src/friction"
 audio = "flow_packages/flow-vehicle-sim/src/audio"
-herbie = "flow_packages/flow-vehicle-sim/third_party/herbie/src"
+herbie = "flow_packages/herbie/src"
 
 [dependencies]
+herbie = { git = "https://github.com/flooooooooooow/herbie", tag = "v0.3.1" }
 flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.4" }
 flow-vehicle-sim = { git = "https://github.com/flooooooooooow/flow-vehicle-sim", tag = "v0.1.4" }
 ```
@@ -68,14 +69,13 @@ function main() -> i32 {
 | `thermal` | A thermal network with brakes, tires, engine cooling, cabin and heat exchangers | 7 | 1401 |
 | `friction` | Tire to surface friction on asphalt, gravel, soil and snow, with a test rig | 7 | 1204 |
 | `audio` | Engine and exhaust sound from the cylinder pressure: ducts, waveguides, mechanical noise, rendering | 16 | 3278 |
-| `herbie` | A vendored copy of Herbie at commit 318a75c, unmodified, in `third_party/herbie` | 19 | 1621 |
 
 ## Depends on
 
 | Package | Why |
 |---|---|
 | `flow-physics` | `vehicle.enginecar` builds a car on the rigid-body world |
-| `herbie` | Vendored in `third_party/herbie`, so no download is needed. Engine, battery and structural formulas |
+| `herbie` | Engine, battery and structural formulas. Pinned at tag `v0.3.1` |
 
 ## Test
 
