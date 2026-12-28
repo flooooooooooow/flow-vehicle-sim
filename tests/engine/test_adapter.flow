@@ -1,5 +1,5 @@
 # The map adapter: table file round trip, bilinear lookups against hand calculation, and the swap
-# into Herbie's mapped engine (libraries/vehicle-sim/third_party/herbie/src/engine.flow) with no change to libraries/vehicle-sim/src/vehicle.
+# into Herbie's mapped engine (flow_packages/herbie/src/engine.flow) with no change to libraries/vehicle-sim/src/vehicle.
 import engine.eng_util { eng_alloc, eng_abs, eng_rpm_to_rads, eng_rads_to_rpm }
 import engine.eng_testkit { etk_check, etk_near, etk_rel, etk_finish }
 import engine.eng_params { EngParams, eng_params_skyactiv }

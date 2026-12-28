@@ -87,13 +87,14 @@ here, and the physics of the saloon stay those of `vehicle.hifipreset`.
 | Licence | MIT, `libraries/game-engine/third_party/ez-tree/LICENSE` |
 | Not used | The textures, the leaf and bark materials, the trellis and the application |
 
-## Herbie (third_party/herbie)
+## Herbie (dependency)
 
 | Item | Value |
 |---|---|
 | Use | Engine, battery, motor, thermal and map models of the vehicle code |
 | Copyright | Copyright (c) 2026 Herbie Contributors |
-| Licence | MIT, `third_party/herbie/LICENSE` |
+| Licence | MIT, `flow_packages/herbie/LICENSE` after `flow pkg install` |
+| Source | https://github.com/flooooooooooow/herbie at tag `v0.3.1` |
 
 ## DejaVu Sans fonts (src/hud)
 
